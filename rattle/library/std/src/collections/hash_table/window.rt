@@ -171,3 +171,72 @@ pub(super) fn set_lane(bytes: &mut [u8], lane: usize, byte: u8)
     );
     *chunk_at_mut(bytes, 0) = simd_to_array(window);
 }
+
+/// AArch64 NEON / scalar fallback design for hash-table window probing.
+///
+/// The x86-64 implementation above uses 16- and 32-byte SIMD intrinsics
+/// (`simd_eq`, `simd_to_bitmask`, `simd_select`, `simd_splat`). On
+/// `aarch64-apple-darwin`, these map cleanly to NEON as follows:
+///
+/// - `simd_splat(b)`     -> `dup vD.16b, wN`
+/// - `simd_eq(a, b)`     -> `cmeq vD.16b, vA.16b, vB.16b`
+/// - `simd_select(m,t,f)`-> `bsl vD.16b, vT.16b, vF.16b`
+/// - `simd_to_bitmask(m)`-> AArch64 has no single `pmovmskb` instruction; lower
+///   a 16-byte mask with `shrn vD.8b, vM.8h, #4` (4-bit-per-lane nibble mask,
+///   stepping `first_lane` via `ctz / 4`) or an `addv` / `mov` reduction into
+///   a compact 16-bit integer mask (and two 16-byte halves for `i8x32`).
+///
+/// Until the AArch64 backend lowers those SIMD intrinsics directly, the
+/// loop-free scalar helpers below provide exact bitmask equivalents matching
+/// the 16- and 32-lane contracts.
+#[inline(always)]
+pub(super) fn matching_scalar(bytes: &[u8], home: usize, wanted: [u8; 16]) -> u64
+    requires { home + 16 ≤ length bytes.now }
+{
+    ((bytes[home] == wanted[0]) as u64)
+        | (((bytes[home + 1] == wanted[1]) as u64) << 1)
+        | (((bytes[home + 2] == wanted[2]) as u64) << 2)
+        | (((bytes[home + 3] == wanted[3]) as u64) << 3)
+        | (((bytes[home + 4] == wanted[4]) as u64) << 4)
+        | (((bytes[home + 5] == wanted[5]) as u64) << 5)
+        | (((bytes[home + 6] == wanted[6]) as u64) << 6)
+        | (((bytes[home + 7] == wanted[7]) as u64) << 7)
+        | (((bytes[home + 8] == wanted[8]) as u64) << 8)
+        | (((bytes[home + 9] == wanted[9]) as u64) << 9)
+        | (((bytes[home + 10] == wanted[10]) as u64) << 10)
+        | (((bytes[home + 11] == wanted[11]) as u64) << 11)
+        | (((bytes[home + 12] == wanted[12]) as u64) << 12)
+        | (((bytes[home + 13] == wanted[13]) as u64) << 13)
+        | (((bytes[home + 14] == wanted[14]) as u64) << 14)
+        | (((bytes[home + 15] == wanted[15]) as u64) << 15)
+}
+
+#[inline(always)]
+pub(super) fn having_scalar(bytes: &[u8], home: usize, byte: u8) -> u64
+    requires { home + 16 ≤ length bytes.now }
+{
+    matching_scalar(bytes, home, [byte; 16])
+}
+
+#[inline(always)]
+pub(super) fn used_of_16_scalar(bytes: &[u8]) -> u64
+    requires { 16 ≤ length bytes.now }
+{
+    having_scalar(bytes, 0, EMPTY) ^ 0xffff
+}
+
+#[inline(always)]
+pub(super) fn used_of_32_scalar(bytes: &[u8], start: usize) -> u64
+    requires { start + 32 ≤ length bytes.now }
+{
+    let low = having_scalar(bytes, start, EMPTY) ^ 0xffff;
+    let high = having_scalar(bytes, start + 16, EMPTY) ^ 0xffff;
+    low | (high << 16)
+}
+
+#[inline(always)]
+pub(super) fn set_lane_scalar(bytes: &mut [u8], lane: usize, byte: u8)
+    requires { lane < 16 × 16 ≤ length bytes.old }
+{
+    bytes[lane] = byte;
+}

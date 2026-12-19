@@ -3,6 +3,7 @@
 
 //! What is particular to an operating system.
 
+pub mod darwin;
 pub mod fd;
 pub mod linux;
 pub mod raw;

@@ -1,0 +1,242 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Constants, struct layouts, and ABI notes for AArch64 Darwin (`aarch64-apple-darwin`).
+//!
+//! All struct sizes, field offsets, and constants in this module are verified
+//! against the macOS arm64 SDK headers (`__DARWIN_64_BIT_INO_T = 1`).
+//!
+//! ## `errno` and `___error()`
+//!
+//! Darwin does not expose a global `errno` symbol or direct syscall-return
+//! negative-errno convention. Instead, `libSystem` exports:
+//!
+//! ```text
+//! extern "C" fn ___error() -> *mut c_int;
+//! ```
+//!
+//! which returns a pointer to the calling thread's `errno` slot. A Darwin C
+//! syscall wrapper checks whether the return value is `-1` (or `MAP_FAILED` for
+//! `mmap`), and on failure reads `*___error()`. Note that Mach-O symbol names
+//! carry a leading underscore, so C's `___error` corresponds to the Mach-O
+//! symbol `____error` or `__error` depending on toolchain level; in C source
+//! the function is declared as `int *__error(void);` (Mach-O symbol `___error`).
+//!
+//! ## Variadic C ABI (`openat`, `fcntl`, `ioctl`)
+//!
+//! On Apple AAPCS64 (`aarch64-apple-darwin`), ALL variadic arguments (`...`)
+//! are passed on the 8-byte-aligned stack rather than in `x0`..`x7`, even when
+//! registers are still unused. Fixed parameters remain in `x0`..`x7`.
+//!
+//! To avoid ABI mismatches across variadic boundaries, Darwin callers should
+//! use non-variadic wrapper signatures whose call sites place the optional
+//! argument at the exact stack slot expected by `libSystem`:
+//!
+//! - `openat(dirfd: i32, path: *const u8, oflag: i32, mode: u32) -> i32`
+//!   (`mode` is passed in the variadic stack slot as a 32-bit unsigned value)
+//! - `fcntl(fd: i32, cmd: i32, arg: u64) -> i32`
+//!   (`arg` is passed in the variadic stack slot)
+//! - `ioctl(fd: i32, request: u64, arg: u64) -> i32`
+//!   (`arg` is passed in the variadic stack slot)
+//!
+//! Narrow integer arguments (`i8`/`u8`/`i16`/`u16`) must be sign- or
+//! zero-extended to 32 bits by the caller under Apple AAPCS64.
+
+/// Size of Darwin `struct stat` (with `__DARWIN_64_BIT_INO_T = 1`).
+pub const STAT_BYTES: usize = 144;
+pub const STAT_DEV_OFFSET: usize = 0; // i32 (4 bytes)
+pub const STAT_MODE_OFFSET: usize = 4; // u16 (2 bytes)
+pub const STAT_NLINK_OFFSET: usize = 6; // u16 (2 bytes)
+pub const STAT_INO_OFFSET: usize = 8; // u64 (8 bytes)
+pub const STAT_UID_OFFSET: usize = 16; // u32 (4 bytes)
+pub const STAT_GID_OFFSET: usize = 20; // u32 (4 bytes)
+pub const STAT_RDEV_OFFSET: usize = 24; // i32 (4 bytes)
+pub const STAT_ATIME_SEC_OFFSET: usize = 32; // i64 (8 bytes)
+pub const STAT_ATIME_NSEC_OFFSET: usize = 40; // i64 (8 bytes)
+pub const STAT_MTIME_SEC_OFFSET: usize = 48; // i64 (8 bytes)
+pub const STAT_MTIME_NSEC_OFFSET: usize = 56; // i64 (8 bytes)
+pub const STAT_CTIME_SEC_OFFSET: usize = 64; // i64 (8 bytes)
+pub const STAT_CTIME_NSEC_OFFSET: usize = 72; // i64 (8 bytes)
+pub const STAT_BIRTHTIME_SEC_OFFSET: usize = 80; // i64 (8 bytes)
+pub const STAT_BIRTHTIME_NSEC_OFFSET: usize = 88; // i64 (8 bytes)
+pub const STAT_SIZE_OFFSET: usize = 96; // i64 (8 bytes)
+pub const STAT_BLOCKS_OFFSET: usize = 104; // i64 (8 bytes)
+pub const STAT_BLKSIZE_OFFSET: usize = 112; // i32 (4 bytes)
+pub const STAT_FLAGS_OFFSET: usize = 116; // u32 (4 bytes)
+pub const STAT_GEN_OFFSET: usize = 120; // u32 (4 bytes)
+pub const STAT_LSPARE_OFFSET: usize = 124; // i32 (4 bytes)
+pub const STAT_QSPARE_OFFSET: usize = 128; // [i64; 2] (16 bytes)
+
+/// Size of Darwin `struct timespec`.
+pub const TIMESPEC_BYTES: usize = 16;
+pub const TIMESPEC_SEC_OFFSET: usize = 0; // i64 (8 bytes)
+pub const TIMESPEC_NSEC_OFFSET: usize = 8; // i64 (8 bytes)
+
+/// Size of Darwin `struct kevent` (32 bytes, 4-byte aligned on arm64).
+pub const KEVENT_BYTES: usize = 32;
+pub const KEVENT_IDENT_OFFSET: usize = 0; // usize / u64 (8 bytes)
+pub const KEVENT_FILTER_OFFSET: usize = 8; // i16 (2 bytes)
+pub const KEVENT_FLAGS_OFFSET: usize = 10; // u16 (2 bytes)
+pub const KEVENT_FFLAGS_OFFSET: usize = 12; // u32 (4 bytes)
+pub const KEVENT_DATA_OFFSET: usize = 16; // isize / i64 (8 bytes)
+pub const KEVENT_UDATA_OFFSET: usize = 24; // *mut c_void / u64 (8 bytes)
+
+/// Size of Darwin `struct sockaddr_in` (16 bytes, leading `sin_len` byte).
+pub const SOCKADDR_IN_BYTES: usize = 16;
+pub const SOCKADDR_IN_LEN_OFFSET: usize = 0; // u8 (1 byte)
+pub const SOCKADDR_IN_FAMILY_OFFSET: usize = 1; // u8 (1 byte)
+pub const SOCKADDR_IN_PORT_OFFSET: usize = 2; // u16, network byte order (2 bytes)
+pub const SOCKADDR_IN_ADDR_OFFSET: usize = 4; // u32, network byte order (4 bytes)
+pub const SOCKADDR_IN_ZERO_OFFSET: usize = 8; // [u8; 8] (8 bytes)
+
+/// Darwin `errno` constants (`<sys/errno.h>`).
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const ESRCH: i32 = 3;
+pub const EINTR: i32 = 4;
+pub const EIO: i32 = 5;
+pub const ENXIO: i32 = 6;
+pub const E2BIG: i32 = 7;
+pub const EBADF: i32 = 9;
+pub const ECHILD: i32 = 10;
+pub const EDEADLK: i32 = 11;
+pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
+pub const EFAULT: i32 = 14;
+pub const EBUSY: i32 = 16;
+pub const EEXIST: i32 = 17;
+pub const EXDEV: i32 = 18;
+pub const ENODEV: i32 = 19;
+pub const ENOTDIR: i32 = 20;
+pub const EISDIR: i32 = 21;
+pub const EINVAL: i32 = 22;
+pub const ENFILE: i32 = 23;
+pub const EMFILE: i32 = 24;
+pub const ENOTTY: i32 = 25;
+pub const ETXTBSY: i32 = 26;
+pub const EFBIG: i32 = 27;
+pub const ENOSPC: i32 = 28;
+pub const ESPIPE: i32 = 29;
+pub const EROFS: i32 = 30;
+pub const EMLINK: i32 = 31;
+pub const EPIPE: i32 = 32;
+pub const ERANGE: i32 = 34;
+pub const EAGAIN: i32 = 35;
+pub const EWOULDBLOCK: i32 = 35;
+pub const EINPROGRESS: i32 = 36;
+pub const EALREADY: i32 = 37;
+pub const ENOTSOCK: i32 = 38;
+pub const EMSGSIZE: i32 = 40;
+pub const EPROTONOSUPPORT: i32 = 43;
+pub const EADDRINUSE: i32 = 48;
+pub const EADDRNOTAVAIL: i32 = 49;
+pub const ENETDOWN: i32 = 50;
+pub const ENETUNREACH: i32 = 51;
+pub const ECONNABORTED: i32 = 53;
+pub const ECONNRESET: i32 = 54;
+pub const ENOBUFS: i32 = 55;
+pub const EISCONN: i32 = 56;
+pub const ENOTCONN: i32 = 57;
+pub const ETIMEDOUT: i32 = 60;
+pub const ECONNREFUSED: i32 = 61;
+pub const ELOOP: i32 = 62;
+pub const ENAMETOOLONG: i32 = 63;
+pub const EHOSTUNREACH: i32 = 65;
+pub const ENOTEMPTY: i32 = 66;
+pub const ENOSYS: i32 = 78;
+pub const ECANCELED: i32 = 89;
+
+/// Darwin socket constants (`<sys/socket.h>`, `<netinet/in.h>`, `<netinet/tcp.h>`).
+pub const AF_UNIX: i32 = 1;
+pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 30;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOL_SOCKET: i32 = 0xffff;
+pub const SO_REUSEADDR: i32 = 0x0004;
+pub const SO_REUSEPORT: i32 = 0x0200;
+pub const SO_ERROR: i32 = 0x1007;
+pub const IPPROTO_TCP: i32 = 6;
+pub const TCP_NODELAY: i32 = 1;
+
+/// Darwin `openat` / `fcntl` / `ioctl` constants (`<fcntl.h>`, `<sys/ioctl.h>`).
+pub const AT_FDCWD: i32 = -2;
+pub const O_RDONLY: i32 = 0x0000;
+pub const O_WRONLY: i32 = 0x0001;
+pub const O_RDWR: i32 = 0x0002;
+pub const O_NONBLOCK: i32 = 0x0004;
+pub const O_APPEND: i32 = 0x0008;
+pub const O_NOFOLLOW: i32 = 0x0100;
+pub const O_CREAT: i32 = 0x0200;
+pub const O_TRUNC: i32 = 0x0400;
+pub const O_EXCL: i32 = 0x0800;
+pub const O_DIRECTORY: i32 = 0x0010_0000;
+pub const O_CLOEXEC: i32 = 0x0100_0000;
+pub const F_DUPFD: i32 = 0;
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const F_DUPFD_CLOEXEC: i32 = 67;
+pub const FD_CLOEXEC: i32 = 1;
+pub const FIONBIO: u64 = 0x8004_667e;
+
+/// Darwin `kqueue` / `kevent` constants (`<sys/event.h>`).
+pub const EVFILT_READ: i16 = -1;
+pub const EVFILT_WRITE: i16 = -2;
+pub const EVFILT_TIMER: i16 = -7;
+pub const EV_ADD: u16 = 0x0001;
+pub const EV_DELETE: u16 = 0x0002;
+pub const EV_ENABLE: u16 = 0x0004;
+pub const EV_DISABLE: u16 = 0x0008;
+pub const EV_ONESHOT: u16 = 0x0010;
+pub const EV_CLEAR: u16 = 0x0020;
+pub const EV_ERROR: u16 = 0x4000;
+pub const EV_EOF: u16 = 0x8000;
+
+/// Encodes a Darwin 16-byte `struct sockaddr_in` from host-order port and IPv4 address.
+pub fn encode_sockaddr_in(port: u16, addr: u32) -> [u8; 16] {
+    [
+        SOCKADDR_IN_BYTES as u8,
+        AF_INET as u8,
+        (port >> 8) as u8,
+        (port & 0xff) as u8,
+        ((addr >> 24) & 0xff) as u8,
+        ((addr >> 16) & 0xff) as u8,
+        ((addr >> 8) & 0xff) as u8,
+        (addr & 0xff) as u8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Encodes a Darwin 32-byte `struct kevent` in little-endian wire layout.
+pub fn encode_kevent(
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: i64,
+    udata: u64,
+) -> [u8; 32] {
+    let i = ident.to_le_bytes();
+    let flt = filter.to_le_bytes();
+    let flg = flags.to_le_bytes();
+    let ff = fflags.to_le_bytes();
+    let d = data.to_le_bytes();
+    let u = udata.to_le_bytes();
+    [
+        i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7],
+        flt[0], flt[1],
+        flg[0], flg[1],
+        ff[0], ff[1], ff[2], ff[3],
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+    ]
+}

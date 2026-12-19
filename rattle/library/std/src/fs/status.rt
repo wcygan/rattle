@@ -12,6 +12,30 @@ use crate::time::SystemTime;
 /// The size of an x86-64 `struct stat`.
 pub(super) const STATUS_BYTES: usize = 144;
 
+/// The size and field offsets of an `aarch64-apple-darwin` `struct stat`
+/// (`__DARWIN_64_BIT_INO_T = 1`, verified against macOS arm64 SDK headers).
+pub(super) const DARWIN_STATUS_BYTES: usize = 144;
+pub(super) const DARWIN_ST_DEV_OFFSET: usize = 0;
+pub(super) const DARWIN_ST_MODE_OFFSET: usize = 4;
+pub(super) const DARWIN_ST_NLINK_OFFSET: usize = 6;
+pub(super) const DARWIN_ST_INO_OFFSET: usize = 8;
+pub(super) const DARWIN_ST_UID_OFFSET: usize = 16;
+pub(super) const DARWIN_ST_GID_OFFSET: usize = 20;
+pub(super) const DARWIN_ST_RDEV_OFFSET: usize = 24;
+pub(super) const DARWIN_ST_ATIME_SEC_OFFSET: usize = 32;
+pub(super) const DARWIN_ST_ATIME_NSEC_OFFSET: usize = 40;
+pub(super) const DARWIN_ST_MTIME_SEC_OFFSET: usize = 48;
+pub(super) const DARWIN_ST_MTIME_NSEC_OFFSET: usize = 56;
+pub(super) const DARWIN_ST_CTIME_SEC_OFFSET: usize = 64;
+pub(super) const DARWIN_ST_CTIME_NSEC_OFFSET: usize = 72;
+pub(super) const DARWIN_ST_BIRTHTIME_SEC_OFFSET: usize = 80;
+pub(super) const DARWIN_ST_BIRTHTIME_NSEC_OFFSET: usize = 88;
+pub(super) const DARWIN_ST_SIZE_OFFSET: usize = 96;
+pub(super) const DARWIN_ST_BLOCKS_OFFSET: usize = 104;
+pub(super) const DARWIN_ST_BLKSIZE_OFFSET: usize = 112;
+pub(super) const DARWIN_ST_FLAGS_OFFSET: usize = 116;
+pub(super) const DARWIN_ST_GEN_OFFSET: usize = 120;
+
 /// Bits 12 to 15 of a mode are the kind of file.
 pub(super) const REGULAR: u32 = 8;
 pub(super) const DIRECTORY: u32 = 4;
@@ -133,6 +157,39 @@ impl Metadata {
             modified_nanoseconds: u32_at(bytes, 120) as i64,
             changed_seconds: i64_at(bytes, 96),
             changed_nanoseconds: u32_at(bytes, 104) as i64,
+            others,
+        }
+    }
+
+    /// Decodes an `aarch64-apple-darwin` 144-byte `struct stat`
+    /// (`__DARWIN_64_BIT_INO_T = 1`).
+    pub(super) fn of_darwin(bytes: &[u8]) -> Metadata
+        requires { length bytes.now ≡ 144 }
+    {
+        let others = Others {
+            links: u16_at(bytes, DARWIN_ST_NLINK_OFFSET) as u64,
+            owner: u32_at(bytes, DARWIN_ST_UID_OFFSET),
+            group: u32_at(bytes, DARWIN_ST_GID_OFFSET),
+            special_device: u32_at(bytes, DARWIN_ST_RDEV_OFFSET) as u64,
+            block_size: u32_at(bytes, DARWIN_ST_BLKSIZE_OFFSET) as u64,
+            blocks: u64_at(bytes, DARWIN_ST_BLOCKS_OFFSET),
+            accessed_seconds: i64_at(bytes, DARWIN_ST_ATIME_SEC_OFFSET),
+            accessed_nanoseconds: i64_at(bytes, DARWIN_ST_ATIME_NSEC_OFFSET),
+            created: Some((
+                i64_at(bytes, DARWIN_ST_BIRTHTIME_SEC_OFFSET),
+                u32_at(bytes, DARWIN_ST_BIRTHTIME_NSEC_OFFSET),
+            )),
+        };
+
+        Metadata {
+            device: u32_at(bytes, DARWIN_ST_DEV_OFFSET) as u64,
+            inode: u64_at(bytes, DARWIN_ST_INO_OFFSET),
+            mode: u16_at(bytes, DARWIN_ST_MODE_OFFSET) as u32,
+            size: u64_at(bytes, DARWIN_ST_SIZE_OFFSET),
+            modified_seconds: i64_at(bytes, DARWIN_ST_MTIME_SEC_OFFSET),
+            modified_nanoseconds: i64_at(bytes, DARWIN_ST_MTIME_NSEC_OFFSET),
+            changed_seconds: i64_at(bytes, DARWIN_ST_CTIME_SEC_OFFSET),
+            changed_nanoseconds: i64_at(bytes, DARWIN_ST_CTIME_NSEC_OFFSET),
             others,
         }
     }
@@ -267,6 +324,15 @@ impl MetadataExt for Metadata {
 fn device(major: u32, minor: u32) -> u64 {
     let (major, minor) = (major as u64, minor as u64);
     major >> 12 << 44 | minor >> 8 << 20 | (major & 0xfff) << 8 | minor & 0xff
+}
+
+fn u16_at(bytes: &[u8], start: usize) -> u16
+    requires { start + 2 ≤ 144 × (length bytes.now ≡ 144) }
+{
+    let first = bytes[start];
+    let second = bytes[start + 1];
+
+    first as u16 + second as u16 * 0x100
 }
 
 fn u32_at(bytes: &[u8], start: usize) -> u32
