@@ -1,0 +1,36 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "runtime_darwin",
+    proved = False,
+    srcs = [
+        "src/abi.rt",
+        "src/asm.rt",
+        "src/futex.rt",
+        "src/lib.rt",
+        "src/macho_emit.rt",
+        "src/mem.rt",
+        "src/pages.rt",
+        "src/sys.rt",
+        "src/thread.rt",
+    ],
+    deps = [
+        "//compiler/backend/object",
+        "//compiler/base",
+        "//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "emit_runtime_darwin",
+    proved = False,
+    root = "src/main.rt",
+    srcs = ["src/main.rt"],
+    deps = [
+        ":runtime_darwin",
+        "//library/std",
+    ],
+)

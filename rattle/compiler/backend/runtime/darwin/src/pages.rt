@@ -1,0 +1,161 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin virtual memory routines: `MapPages`, `UnmapPages`, and `RemapPages`.
+//!
+//! Uses 16 KiB (`PAGE_SIZE = 16384`, `PAGE_SHIFT = 14`) rounding and calls `libSystem.B.dylib`
+//! (`_mmap`, `_munmap`, `_madvise`, `_memcpy`) instead of raw `svc #0x80`.
+
+use crate::abi::{
+    FEWEST_DISCARDED_BYTES, MADV_FREE, MAP_FAILED, MAP_PRIVATE_ANON, PAGE_MASK, PAGE_SHIFT,
+    PROT_READ_WRITE,
+};
+use crate::asm::{Asm, Cond, Reg};
+
+/// Emits `_map_pages(size: u64) -> *mut u8`.
+///
+/// Rounds `size` up to a multiple of 16 KiB (minimum 1 page), calls `_mmap`, and returns `NULL`
+/// on `MAP_FAILED`.
+pub fn emit_map_pages(a: &mut Asm) {
+    a.export("_map_pages");
+    let non_zero = a.new_label();
+    let failed = a.new_label();
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16);
+    a.mov_reg(Reg::X29, Reg::SP);
+
+    // Ensure size >= 1 (MIR allows empty mapping, Darwin mmap rejects len == 0).
+    a.cbnz(Reg::X0, non_zero);
+    a.movz(Reg::X0, 1, 0);
+    a.bind(non_zero);
+
+    // Round up to 16 KiB page boundary: (x0 + 16383) & ~16383.
+    a.mov_imm64(Reg::X9, PAGE_MASK);
+    a.add_reg(Reg::X1, Reg::X0, Reg::X9);
+    a.and_imm_clear_low(Reg::X1, Reg::X1, PAGE_SHIFT);
+
+    // _mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
+    a.movz(Reg::X0, 0, 0);
+    a.mov_imm64(Reg::X2, PROT_READ_WRITE);
+    a.mov_imm64(Reg::X3, MAP_PRIVATE_ANON);
+    a.mov_imm64(Reg::X4, 0xffff_ffff_ffff_ffff);
+    a.movz(Reg::X5, 0, 0);
+    a.bl_sym("_mmap");
+
+    // If result == MAP_FAILED (-1), return NULL (0).
+    a.cmn_imm(Reg::X0, 1);
+    a.b_cond(Cond::EQ, failed);
+
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16);
+    a.ret();
+
+    a.bind(failed);
+    a.movz(Reg::X0, 0, 0);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16);
+    a.ret();
+}
+
+/// Emits `_unmap_pages(addr: *mut u8, size: u64)`.
+///
+/// Rounds `size` up to 16 KiB; if >= 256 KiB advises `MADV_FREE` before calling `_munmap`.
+pub fn emit_unmap_pages(a: &mut Asm) {
+    a.export("_unmap_pages");
+    let done = a.new_label();
+    let skip_madvise = a.new_label();
+
+    a.cbz(Reg::X1, done);
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -32);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+
+    // Round size up to 16 KiB.
+    a.mov_imm64(Reg::X9, PAGE_MASK);
+    a.add_reg(Reg::X20, Reg::X1, Reg::X9);
+    a.and_imm_clear_low(Reg::X20, Reg::X20, PAGE_SHIFT);
+    a.mov_reg(Reg::X19, Reg::X0);
+
+    // Advise MADV_FREE for large unmaps.
+    a.mov_imm64(Reg::X9, FEWEST_DISCARDED_BYTES);
+    a.cmp_reg(Reg::X20, Reg::X9);
+    a.b_cond(Cond::CC, skip_madvise);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.mov_reg(Reg::X1, Reg::X20);
+    a.mov_imm64(Reg::X2, MADV_FREE);
+    a.bl_sym("_madvise");
+
+    a.bind(skip_madvise);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.mov_reg(Reg::X1, Reg::X20);
+    a.bl_sym("_munmap");
+
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 32);
+
+    a.bind(done);
+    a.ret();
+}
+
+/// Emits `_remap_pages(addr: *mut u8, old_size: u64, new_size: u64) -> *mut u8`.
+///
+/// Darwin has no `mremap` syscall, so this emulates growth via `_mmap` + `_memcpy` + `_munmap`.
+/// Returns `NULL` if `old_size == 0`, `new_size < old_size`, or `_mmap` fails.
+pub fn emit_remap_pages(a: &mut Asm) {
+    a.export("_remap_pages");
+    let fail = a.new_label();
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -48);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.stp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+
+    // Reject empty old mapping or shrinking.
+    a.cbz(Reg::X1, fail);
+    a.cmp_reg(Reg::X2, Reg::X1);
+    a.b_cond(Cond::CC, fail);
+
+    a.mov_reg(Reg::X19, Reg::X0); // old_addr
+    a.mov_reg(Reg::X20, Reg::X1); // old_size
+    a.mov_reg(Reg::X21, Reg::X2); // new_size
+
+    // Allocate new mapping via _mmap(NULL, round_up_16k(new_size), RW, PRIVATE|ANON, -1, 0).
+    a.mov_imm64(Reg::X9, PAGE_MASK);
+    a.add_reg(Reg::X1, Reg::X21, Reg::X9);
+    a.and_imm_clear_low(Reg::X1, Reg::X1, PAGE_SHIFT);
+    a.movz(Reg::X0, 0, 0);
+    a.mov_imm64(Reg::X2, PROT_READ_WRITE);
+    a.mov_imm64(Reg::X3, MAP_PRIVATE_ANON);
+    a.mov_imm64(Reg::X4, MAP_FAILED);
+    a.movz(Reg::X5, 0, 0);
+    a.bl_sym("_mmap");
+
+    a.cmn_imm(Reg::X0, 1);
+    a.b_cond(Cond::EQ, fail);
+    a.mov_reg(Reg::X22, Reg::X0); // new_addr
+
+    // Copy old_size bytes into new mapping.
+    a.mov_reg(Reg::X0, Reg::X22);
+    a.mov_reg(Reg::X1, Reg::X19);
+    a.mov_reg(Reg::X2, Reg::X20);
+    a.bl_sym("_memcpy");
+
+    // Unmap old mapping (rounded up to 16 KiB).
+    a.mov_imm64(Reg::X9, PAGE_MASK);
+    a.add_reg(Reg::X1, Reg::X20, Reg::X9);
+    a.and_imm_clear_low(Reg::X1, Reg::X1, PAGE_SHIFT);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.bl_sym("_munmap");
+
+    a.mov_reg(Reg::X0, Reg::X22);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 48);
+    a.ret();
+
+    a.bind(fail);
+    a.movz(Reg::X0, 0, 0);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 48);
+    a.ret();
+}

@@ -1,0 +1,222 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin process startup (`Start` / `Starter::Libc`) and thread creation (`Spawn`).
+//!
+//! - `_main(argc, argv, envp)` preserves all callee-saved GPRs including `x28`, maintains
+//!   16-byte `sp` alignment, never touches `x18`, records `_input_bounds` and `_settings`,
+//!   ignores `SIGPIPE`, sets `x28 = 0` (TLS delta), invokes the Rattle entry point, and
+//!   returns its exit code in `w0`.
+//! - `_spawn(entry, arg, stack_size)` uses `libpthread` (`_pthread_attr_init`,
+//!   `_pthread_attr_setstacksize`, `_pthread_create`, `_pthread_detach`, `_pthread_exit`).
+
+use crate::abi::{
+    DEFAULT_STACK_SIZE, INPUT_ARGC_OFF, INPUT_ARGV_OFF, INPUT_ENVP_OFF, MIN_THREAD_STACK_SIZE,
+    PAGE_MASK, PAGE_SHIFT, RLIMIT_STACK, SETTINGS_MEMSIZE_OFF, SETTINGS_RLIMIT_OFF,
+    SETTINGS_STACK_OFF, SIG_IGN, SIGPIPE,
+};
+use crate::asm::{Asm, Cond, Reg};
+
+/// Emits `_main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32`.
+///
+/// Stack frame layout (144 bytes, 16-byte aligned):
+/// - `[sp +  0.. 16]`: saved `x29, x30`
+/// - `[sp + 16.. 32]`: saved `x19, x20`
+/// - `[sp + 32.. 48]`: saved `x21, x22`
+/// - `[sp + 48.. 64]`: saved `x23, x24`
+/// - `[sp + 64.. 80]`: saved `x25, x26`
+/// - `[sp + 80.. 96]`: saved `x27, x28`
+/// - `[sp + 96..112]`: `struct rlimit` (16 bytes)
+/// - `[sp +112..128]`: `struct sigaction` (16 bytes)
+/// - `[sp +128..136]`: `size_t len` for `sysctlbyname`
+/// - `[sp +136..144]`: alignment padding
+pub fn emit_start(a: &mut Asm, main_sym: &str) {
+    a.export("_main");
+    let use_default_stack = a.new_label();
+    let store_stack = a.new_label();
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -144);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.stp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.stp_off(Reg::X23, Reg::X24, Reg::SP, 48);
+    a.stp_off(Reg::X25, Reg::X26, Reg::SP, 64);
+    a.stp_off(Reg::X27, Reg::X28, Reg::SP, 80);
+
+    // Record argc, argv, envp into _input_bounds.
+    a.uxtw(Reg::X19, Reg::X0); // argc
+    a.mov_reg(Reg::X20, Reg::X1); // argv
+    a.mov_reg(Reg::X21, Reg::X2); // envp
+
+    a.adrp_add_sym(Reg::X9, "_input_bounds");
+    a.str64(Reg::X19, Reg::X9, INPUT_ARGC_OFF);
+    a.str64(Reg::X20, Reg::X9, INPUT_ARGV_OFF);
+    a.str64(Reg::X21, Reg::X9, INPUT_ENVP_OFF);
+
+    // Query physical memory via _sysctlbyname("hw.memsize", &_settings.memsize, &len, NULL, 0).
+    a.movz(Reg::X9, 8, 0);
+    a.str64(Reg::X9, Reg::SP, 128);
+    a.adrp_add_sym(Reg::X0, "_rt_str_hw_memsize");
+    a.adrp_add_sym(Reg::X1, "_settings");
+    a.add_imm(Reg::X2, Reg::SP, 128);
+    a.movz(Reg::X3, 0, 0);
+    a.movz(Reg::X4, 0, 0);
+    a.bl_sym("_sysctlbyname");
+
+    // Query RLIMIT_STACK via _getrlimit(RLIMIT_STACK=3, &rlimit).
+    a.mov_imm64(Reg::X0, RLIMIT_STACK);
+    a.add_imm(Reg::X1, Reg::SP, 96);
+    a.bl_sym("_getrlimit");
+
+    a.adrp_add_sym(Reg::X22, "_settings");
+    a.cbnz32(Reg::X0, use_default_stack);
+    a.ldr64(Reg::X9, Reg::SP, 96); // rlim_cur
+    a.str64(Reg::X9, Reg::X22, SETTINGS_RLIMIT_OFF);
+    a.cbz(Reg::X9, use_default_stack);
+    a.mov_imm64(Reg::X10, DEFAULT_STACK_SIZE);
+    a.cmp_reg(Reg::X9, Reg::X10);
+    a.csel(Reg::X9, Reg::X10, Reg::X9, Cond::HI);
+    a.b(store_stack);
+
+    a.bind(use_default_stack);
+    a.mov_imm64(Reg::X9, DEFAULT_STACK_SIZE);
+    a.bind(store_stack);
+    a.str64(Reg::X9, Reg::X22, SETTINGS_STACK_OFF);
+
+    // Ignore SIGPIPE: struct sigaction { sa_handler = SIG_IGN (1), sa_mask = 0, sa_flags = 0 }.
+    a.mov_imm64(Reg::X9, SIG_IGN);
+    a.str64(Reg::X9, Reg::SP, 112);
+    a.str64(Reg::XZR, Reg::SP, 120);
+    a.mov_imm64(Reg::X0, SIGPIPE);
+    a.add_imm(Reg::X1, Reg::SP, 112);
+    a.movz(Reg::X2, 0, 0);
+    a.bl_sym("_sigaction");
+
+    // Initialize Rattle TLS delta register x28 = 0 and call main entry.
+    a.movz(Reg::X28, 0, 0);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.mov_reg(Reg::X1, Reg::X20);
+    a.mov_reg(Reg::X2, Reg::X21);
+    a.bl_sym(main_sym);
+
+    // Zero-extend exit code to 32-bit int in w0, restore callee-saved regs + x28, return.
+    a.uxtb(Reg::X0, Reg::X0);
+    a.ldp_off(Reg::X27, Reg::X28, Reg::SP, 80);
+    a.ldp_off(Reg::X25, Reg::X26, Reg::SP, 64);
+    a.ldp_off(Reg::X23, Reg::X24, Reg::SP, 48);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 144);
+    a.ret();
+}
+
+/// Emits `_rt_thread_trampoline(pair: *mut u64) -> *mut u8`.
+///
+/// Unpacks `{ entry, arg }`, frees the pair, initializes `x28 = 0`, invokes `entry(arg)`,
+/// restores `x28`, and exits the thread cleanly via `_pthread_exit(NULL)`.
+pub fn emit_thread_trampoline(a: &mut Asm) {
+    a.export("_rt_thread_trampoline");
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -48);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.str64(Reg::X28, Reg::SP, 32);
+
+    a.ldr64(Reg::X19, Reg::X0, 0); // entry
+    a.ldr64(Reg::X20, Reg::X0, 8); // arg
+    a.bl_sym("_free");
+
+    a.movz(Reg::X28, 0, 0);
+    a.mov_reg(Reg::X0, Reg::X20);
+    a.blr(Reg::X19);
+
+    a.ldr64(Reg::X28, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 48);
+    a.movz(Reg::X0, 0, 0);
+    a.bl_sym("_pthread_exit");
+}
+
+/// Emits `_spawn(entry: fn(*mut u8), arg: *mut u8, stack_size: u64) -> bool`.
+///
+/// Returns `1` on success, `0` on allocation or `pthread_create` failure.
+///
+/// Stack frame layout (128 bytes, 16-byte aligned):
+/// - `[sp +  0.. 16]`: saved `x29, x30`
+/// - `[sp + 16.. 32]`: saved `x19, x20`
+/// - `[sp + 32.. 48]`: saved `x21, x22`
+/// - `[sp + 48.. 56]`: `pthread_t tid` (8 bytes)
+/// - `[sp + 56.. 64]`: padding
+/// - `[sp + 64..128]`: `pthread_attr_t attr` (64 bytes)
+pub fn emit_spawn(a: &mut Asm) {
+    a.export("_spawn");
+    let skip_stack_size = a.new_label();
+    let create_failed = a.new_label();
+    let malloc_failed = a.new_label();
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -128);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.stp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+
+    a.mov_reg(Reg::X19, Reg::X0); // entry
+    a.mov_reg(Reg::X20, Reg::X1); // arg
+    a.mov_reg(Reg::X21, Reg::X2); // stack_size
+
+    // Allocate 16-byte closure pair { entry, arg }.
+    a.movz(Reg::X0, 16, 0);
+    a.bl_sym("_malloc");
+    a.cbz(Reg::X0, malloc_failed);
+    a.mov_reg(Reg::X22, Reg::X0);
+    a.stp_off(Reg::X19, Reg::X20, Reg::X22, 0);
+
+    // _pthread_attr_init(&attr)
+    a.add_imm(Reg::X0, Reg::SP, 64);
+    a.bl_sym("_pthread_attr_init");
+
+    // If stack_size != 0, round up to 16 KiB and enforce MIN_THREAD_STACK_SIZE.
+    a.cbz(Reg::X21, skip_stack_size);
+    a.mov_imm64(Reg::X9, PAGE_MASK);
+    a.add_reg(Reg::X1, Reg::X21, Reg::X9);
+    a.and_imm_clear_low(Reg::X1, Reg::X1, PAGE_SHIFT);
+    a.mov_imm64(Reg::X9, MIN_THREAD_STACK_SIZE);
+    a.cmp_reg(Reg::X1, Reg::X9);
+    a.csel(Reg::X1, Reg::X9, Reg::X1, Cond::CC);
+    a.add_imm(Reg::X0, Reg::SP, 64);
+    a.bl_sym("_pthread_attr_setstacksize");
+
+    a.bind(skip_stack_size);
+    // _pthread_create(&tid, &attr, _rt_thread_trampoline, pair)
+    a.add_imm(Reg::X0, Reg::SP, 48);
+    a.add_imm(Reg::X1, Reg::SP, 64);
+    a.adrp_add_sym(Reg::X2, "_rt_thread_trampoline");
+    a.mov_reg(Reg::X3, Reg::X22);
+    a.bl_sym("_pthread_create");
+    a.mov_reg(Reg::X19, Reg::X0); // save return code
+
+    // Always destroy attr.
+    a.add_imm(Reg::X0, Reg::SP, 64);
+    a.bl_sym("_pthread_attr_destroy");
+
+    a.cbnz32(Reg::X19, create_failed);
+
+    // Detach created thread so resources are reclaimed on exit.
+    a.ldr64(Reg::X0, Reg::SP, 48);
+    a.bl_sym("_pthread_detach");
+
+    a.movz(Reg::X0, 1, 0);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 128);
+    a.ret();
+
+    a.bind(create_failed);
+    a.mov_reg(Reg::X0, Reg::X22);
+    a.bl_sym("_free");
+
+    a.bind(malloc_failed);
+    a.movz(Reg::X0, 0, 0);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 128);
+    a.ret();
+}

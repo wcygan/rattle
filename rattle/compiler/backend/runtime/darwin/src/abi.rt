@@ -1,0 +1,104 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Verified Apple Silicon (`aarch64-apple-darwin`) ABI constants and struct layouts.
+//!
+//! All values below are verified against the macOS SDK headers on arm64:
+//! - `struct rlimit`:   16 bytes (`rlim_cur` @ 0, `rlim_max` @ 8)
+//! - `struct sigaction`: 16 bytes (`__sigaction_u` @ 0, `sa_mask` @ 8, `sa_flags` @ 12)
+//! - `struct timespec`: 16 bytes (`tv_sec` @ 0, `tv_nsec` @ 8)
+//! - `pthread_t`: 8 bytes, `pthread_attr_t`: 64 bytes
+//! - `pthread_mutex_t`: 64 bytes (align 8), `pthread_cond_t`: 48 bytes (align 8)
+//! - `os_unfair_lock`: 4 bytes (`OS_UNFAIR_LOCK_INIT` = 0)
+
+/// Apple Silicon virtual memory page size (16 KiB).
+pub const PAGE_SIZE: u64 = 16384;
+/// Base-2 log of [`PAGE_SIZE`].
+pub const PAGE_SHIFT: u32 = 14;
+/// Mask for offset within a 16 KiB page.
+pub const PAGE_MASK: u64 = 16383;
+
+/// `mmap` / `munmap` / `madvise` constants.
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_READ_WRITE: u64 = 0x3;
+pub const MAP_PRIVATE: u64 = 0x0002;
+pub const MAP_ANON: u64 = 0x1000;
+pub const MAP_PRIVATE_ANON: u64 = 0x1002;
+pub const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff;
+pub const MADV_DONTNEED: u64 = 4;
+pub const MADV_FREE: u64 = 5;
+
+/// Threshold above which `unmap` advises `MADV_FREE` before `munmap` (256 KiB).
+pub const FEWEST_DISCARDED_BYTES: u64 = 0x4_0000;
+
+/// Maximum usable virtual address space (2^47 bytes).
+pub const ADDRESS_SPACE_BYTES: u64 = 1u64 << 47;
+
+/// Resource limits (`getrlimit`).
+pub const RLIMIT_STACK: u64 = 3;
+pub const RLIMIT_BYTES: u64 = 16;
+
+/// Signals (`sigaction`).
+pub const SIGPIPE: u64 = 13;
+pub const SIG_IGN: u64 = 1;
+pub const SIGACTION_BYTES: u64 = 16;
+
+/// Clocks (`clock_gettime`).
+pub const CLOCK_REALTIME: u64 = 0;
+pub const CLOCK_MONOTONIC: u64 = 6;
+pub const CLOCK_UPTIME_RAW: u64 = 8;
+pub const TIMESPEC_BYTES: u64 = 16;
+pub const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
+
+/// Standard file descriptors.
+pub const STDERR_FILENO: u64 = 2;
+
+/// Darwin `errno` codes.
+pub const EINVAL: u64 = 22;
+pub const EAGAIN: u64 = 35;
+pub const ETIMEDOUT: u64 = 60;
+
+/// `pthread` / `os_unfair_lock` object sizes (arm64 macOS SDK).
+pub const PTHREAD_ATTR_SIZE: u64 = 64;
+pub const PTHREAD_MUTEX_SIZE: u64 = 64;
+pub const PTHREAD_COND_SIZE: u64 = 48;
+pub const OS_UNFAIR_LOCK_SIZE: u64 = 4;
+
+/// Default stack size used when `RLIMIT_STACK` is unlimited or zero (8 MiB).
+pub const DEFAULT_STACK_SIZE: u64 = 8 * 1024 * 1024;
+/// Minimum pthread stack size enforced by `_spawn` (64 KiB, multiple of 16 KiB).
+pub const MIN_THREAD_STACK_SIZE: u64 = 65536;
+
+/// Layout of `_settings` (in `__DATA,__bss`, 8-byte aligned):
+/// - offset 0:  `hw.memsize` (u64)
+/// - offset 8:  `rlim_cur` for `RLIMIT_STACK` (u64)
+/// - offset 16: `default_stack_size` (u64)
+/// - offset 24: reserved (u64)
+pub const SETTINGS_MEMSIZE_OFF: u32 = 0;
+pub const SETTINGS_RLIMIT_OFF: u32 = 8;
+pub const SETTINGS_STACK_OFF: u32 = 16;
+pub const SETTINGS_SIZE: u64 = 32;
+
+/// Layout of `_input_bounds` (in `__DATA,__bss`, 8-byte aligned):
+/// - offset 0:  `argc` (u64)
+/// - offset 8:  `argv` (`char **`)
+/// - offset 16: `envp` (`char **`)
+/// - offset 24: reserved (u64)
+pub const INPUT_ARGC_OFF: u32 = 0;
+pub const INPUT_ARGV_OFF: u32 = 8;
+pub const INPUT_ENVP_OFF: u32 = 16;
+pub const INPUT_BOUNDS_SIZE: u64 = 32;
+
+/// Hashed wait table for `Wait` / `Wake` (100% public SDK API: `os_unfair_lock` +
+/// `pthread_mutex_t` + `pthread_cond_t` with `pthread_cond_timedwait_relative_np`).
+pub const WAIT_BUCKETS: u64 = 64;
+pub const WAIT_BUCKET_MASK: u64 = 63;
+pub const WAIT_BUCKET_MUTEX_OFF: u64 = 0;
+pub const WAIT_BUCKET_COND_OFF: u64 = PTHREAD_MUTEX_SIZE;
+pub const WAIT_BUCKET_SIZE: u64 = PTHREAD_MUTEX_SIZE + PTHREAD_COND_SIZE; // 112 bytes
+pub const WAIT_TABLE_BYTES: u64 = WAIT_BUCKETS * WAIT_BUCKET_SIZE; // 7168 bytes
+
+/// Exit status used by `_panic` and `_overflow`.
+pub const PANIC_EXIT_STATUS: u64 = 101;
+pub const OVERFLOW_EXIT_STATUS: u64 = 101;

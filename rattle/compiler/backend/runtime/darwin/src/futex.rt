@@ -1,0 +1,261 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Parking primitives (`Wait` / `Wake`) built on 100% public macOS SDK APIs:
+//! - `os_unfair_lock` guards lazy one-time initialization of the wait table.
+//! - Hashed table of 64 `(pthread_mutex_t, pthread_cond_t)` buckets in `__DATA,__bss`.
+//! - `pthread_cond_timedwait_relative_np` handles relative nanosecond timeouts without clock drift.
+
+use crate::abi::{
+    EAGAIN, ETIMEDOUT, NANOSECONDS_PER_SECOND, WAIT_BUCKETS, WAIT_BUCKET_COND_OFF,
+    WAIT_BUCKET_SIZE,
+};
+use crate::asm::{Asm, Cond, Reg};
+
+/// Emits lazy wait-table initialization helper `_rt_wait_ensure_init()`.
+///
+/// Uses acquire load on `_rt_wait_init`; on the cold path acquires `_rt_wait_lock` via
+/// `_os_unfair_lock_lock`, initializes all 64 mutex/cond pairs via `_pthread_mutex_init` and
+/// `_pthread_cond_init`, stores `1` with release semantics, and unlocks.
+pub fn emit_wait_init(a: &mut Asm) {
+    a.export("_rt_wait_ensure_init");
+    let already_init = a.new_label();
+    let already_init_locked = a.new_label();
+    let init_loop = a.new_label();
+
+    // Fast path: atomic acquire load of _rt_wait_init.
+    a.adrp_add_sym(Reg::X9, "_rt_wait_init");
+    a.ldar32(Reg::X10, Reg::X9);
+    a.cbnz32(Reg::X10, already_init);
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -48);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.str64(Reg::X21, Reg::SP, 32);
+
+    a.adrp_add_sym(Reg::X0, "_rt_wait_lock");
+    a.bl_sym("_os_unfair_lock_lock");
+
+    // Re-check under lock.
+    a.adrp_add_sym(Reg::X9, "_rt_wait_init");
+    a.ldar32(Reg::X10, Reg::X9);
+    a.cbnz32(Reg::X10, already_init_locked);
+
+    a.adrp_add_sym(Reg::X19, "_rt_wait_buckets");
+    a.mov_imm64(Reg::X20, WAIT_BUCKETS);
+
+    a.bind(init_loop);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.movz(Reg::X1, 0, 0);
+    a.bl_sym("_pthread_mutex_init");
+
+    a.mov_imm64(Reg::X21, WAIT_BUCKET_COND_OFF);
+    a.add_reg(Reg::X0, Reg::X19, Reg::X21);
+    a.movz(Reg::X1, 0, 0);
+    a.bl_sym("_pthread_cond_init");
+
+    a.add_imm(Reg::X19, Reg::X19, WAIT_BUCKET_SIZE as u16);
+    a.sub_imm(Reg::X20, Reg::X20, 1);
+    a.cbnz(Reg::X20, init_loop);
+
+    // Publish initialized flag with release semantics.
+    a.adrp_add_sym(Reg::X9, "_rt_wait_init");
+    a.movz(Reg::X10, 1, 0);
+    a.stlr32(Reg::X10, Reg::X9);
+
+    a.bind(already_init_locked);
+    a.adrp_add_sym(Reg::X0, "_rt_wait_lock");
+    a.bl_sym("_os_unfair_lock_unlock");
+
+    a.ldr64(Reg::X21, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 48);
+
+    a.bind(already_init);
+    a.ret();
+}
+
+/// Computes bucket address from `word` in `addr_reg`, clobbering `tmp1` and `tmp2`,
+/// writing the bucket base pointer into `out_reg`.
+fn emit_bucket_addr(a: &mut Asm, addr_reg: Reg, out_reg: Reg, tmp1: Reg, tmp2: Reg) {
+    // hash = ((addr >> 2) ^ (addr >> 14)) & 63
+    a.lsr_imm(tmp1, addr_reg, 2);
+    a.lsr_imm(tmp2, addr_reg, 14);
+    a.eor_reg(tmp1, tmp1, tmp2);
+    a.and_imm_low_mask(tmp1, tmp1, 5); // imms = 5 -> mask 0x3f (63)
+    a.mov_imm64(tmp2, WAIT_BUCKET_SIZE);
+    a.mul(tmp1, tmp1, tmp2);
+    a.adrp_add_sym(out_reg, "_rt_wait_buckets");
+    a.add_reg(out_reg, out_reg, tmp1);
+}
+
+/// Emits `_wait(word: *const u32, expected: u32, has_timeout: bool, nanoseconds: u64) -> i64`.
+///
+/// Returns:
+/// - `0` on normal wake or zero-timeout yield
+/// - `-EAGAIN` (-35) if `*word != expected`
+/// - `-ETIMEDOUT` (-60) if timed wait expired
+pub fn emit_wait(a: &mut Asm) {
+    a.export("_wait");
+    let do_wait = a.new_label();
+    let do_yield = a.new_label();
+    let mismatch = a.new_label();
+    let timed_wait = a.new_label();
+    let after_wait = a.new_label();
+    let ret_timeout = a.new_label();
+    let ret_zero = a.new_label();
+
+    // Zero-extend narrow bool arg (has_timeout) in w2.
+    a.uxtb(Reg::X2, Reg::X2);
+    // Zero-extend expected (u32) in w1.
+    a.uxtw(Reg::X1, Reg::X1);
+
+    // If has_timeout != 0 && nanoseconds == 0 -> sched_yield and return 0.
+    a.cbz(Reg::X2, do_wait);
+    a.cbz(Reg::X3, do_yield);
+
+    a.bind(do_wait);
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -80);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.stp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.str64(Reg::X23, Reg::SP, 48);
+    // [sp + 64]..[sp + 80] holds struct timespec { tv_sec, tv_nsec } (16 bytes).
+
+    a.mov_reg(Reg::X19, Reg::X0); // word
+    a.mov_reg(Reg::X20, Reg::X1); // expected
+    a.mov_reg(Reg::X21, Reg::X2); // has_timeout
+    a.mov_reg(Reg::X22, Reg::X3); // nanoseconds
+
+    a.bl_sym("_rt_wait_ensure_init");
+
+    emit_bucket_addr(a, Reg::X19, Reg::X23, Reg::X9, Reg::X10);
+
+    // pthread_mutex_lock(bucket + 0)
+    a.mov_reg(Reg::X0, Reg::X23);
+    a.bl_sym("_pthread_mutex_lock");
+
+    // Re-check *(volatile uint32_t *)word == expected.
+    a.ldar32(Reg::X9, Reg::X19);
+    a.cmp_reg32(Reg::X9, Reg::X20);
+    a.b_cond(Cond::NE, mismatch);
+
+    // Wait with or without relative timeout.
+    a.cbnz(Reg::X21, timed_wait);
+    a.mov_imm64(Reg::X9, WAIT_BUCKET_COND_OFF);
+    a.add_reg(Reg::X0, Reg::X23, Reg::X9); // cond
+    a.mov_reg(Reg::X1, Reg::X23); // mutex
+    a.bl_sym("_pthread_cond_wait");
+    a.b(after_wait);
+
+    a.bind(timed_wait);
+    // Split nanoseconds into tv_sec = ns / 1e9, tv_nsec = ns % 1e9.
+    a.mov_imm64(Reg::X10, NANOSECONDS_PER_SECOND);
+    a.udiv(Reg::X11, Reg::X22, Reg::X10); // tv_sec
+    a.msub(Reg::X12, Reg::X11, Reg::X10, Reg::X22); // tv_nsec
+    a.stp_off(Reg::X11, Reg::X12, Reg::SP, 64);
+
+    a.mov_imm64(Reg::X9, WAIT_BUCKET_COND_OFF);
+    a.add_reg(Reg::X0, Reg::X23, Reg::X9); // cond
+    a.mov_reg(Reg::X1, Reg::X23); // mutex
+    a.add_imm(Reg::X2, Reg::SP, 64); // &timespec
+    a.bl_sym("_pthread_cond_timedwait_relative_np");
+
+    a.bind(after_wait);
+    a.mov_reg(Reg::X19, Reg::X0); // save wait status
+    a.mov_reg(Reg::X0, Reg::X23);
+    a.bl_sym("_pthread_mutex_unlock");
+
+    a.mov_imm64(Reg::X9, ETIMEDOUT);
+    a.cmp_reg32(Reg::X19, Reg::X9);
+    a.b_cond(Cond::EQ, ret_timeout);
+    a.b(ret_zero);
+
+    a.bind(mismatch);
+    a.mov_reg(Reg::X0, Reg::X23);
+    a.bl_sym("_pthread_mutex_unlock");
+    a.mov_imm64(Reg::X0, (0u64).wrapping_sub(EAGAIN));
+    a.ldr64(Reg::X23, Reg::SP, 48);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 80);
+    a.ret();
+
+    a.bind(ret_timeout);
+    a.mov_imm64(Reg::X0, (0u64).wrapping_sub(ETIMEDOUT));
+    a.ldr64(Reg::X23, Reg::SP, 48);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 80);
+    a.ret();
+
+    a.bind(ret_zero);
+    a.movz(Reg::X0, 0, 0);
+    a.ldr64(Reg::X23, Reg::SP, 48);
+    a.ldp_off(Reg::X21, Reg::X22, Reg::SP, 32);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 80);
+    a.ret();
+
+    a.bind(do_yield);
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.bl_sym("_sched_yield");
+    a.movz(Reg::X0, 0, 0);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16);
+    a.ret();
+}
+
+/// Emits `_wake(word: *const u32, count: u32) -> i64`.
+///
+/// Signals one waiter if `count == 1`, broadcasts if `count > 1`, does nothing if `count == 0`.
+pub fn emit_wake(a: &mut Asm) {
+    a.export("_wake");
+    let done_no_lock = a.new_label();
+    let do_broadcast = a.new_label();
+    let unlock = a.new_label();
+
+    a.uxtw(Reg::X1, Reg::X1);
+    a.cbz32(Reg::X1, done_no_lock);
+
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -32);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.stp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+
+    a.mov_reg(Reg::X19, Reg::X0); // word
+    a.mov_reg(Reg::X20, Reg::X1); // count
+
+    a.bl_sym("_rt_wait_ensure_init");
+
+    emit_bucket_addr(a, Reg::X19, Reg::X19, Reg::X9, Reg::X10);
+
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.bl_sym("_pthread_mutex_lock");
+
+    a.cmp_imm32(Reg::X20, 1);
+    a.b_cond(Cond::HI, do_broadcast);
+
+    // count == 1 -> pthread_cond_signal
+    a.mov_imm64(Reg::X9, WAIT_BUCKET_COND_OFF);
+    a.add_reg(Reg::X0, Reg::X19, Reg::X9);
+    a.bl_sym("_pthread_cond_signal");
+    a.b(unlock);
+
+    a.bind(do_broadcast);
+    a.mov_imm64(Reg::X9, WAIT_BUCKET_COND_OFF);
+    a.add_reg(Reg::X0, Reg::X19, Reg::X9);
+    a.bl_sym("_pthread_cond_broadcast");
+
+    a.bind(unlock);
+    a.mov_reg(Reg::X0, Reg::X19);
+    a.bl_sym("_pthread_mutex_unlock");
+
+    a.movz(Reg::X0, 0, 0);
+    a.ldp_off(Reg::X19, Reg::X20, Reg::SP, 16);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 32);
+    a.ret();
+
+    a.bind(done_no_lock);
+    a.movz(Reg::X0, 0, 0);
+    a.ret();
+}

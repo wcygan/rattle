@@ -1,0 +1,101 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Darwin termination, reporting, and `libSystem.B.dylib` wrappers (`Overflow`, `Panic`,
+//! `SystemCall` / clock / limits / signal / errno).
+
+use crate::abi::{OVERFLOW_EXIT_STATUS, PANIC_EXIT_STATUS, STDERR_FILENO};
+use crate::asm::{Asm, Reg};
+
+/// Emits `_overflow()`: writes `"overflow\n"` to stderr and calls `__exit(101)`.
+pub fn emit_overflow(a: &mut Asm) {
+    a.export("_overflow");
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.mov_imm64(Reg::X0, STDERR_FILENO);
+    a.adrp_add_sym(Reg::X1, "_rt_str_overflow");
+    a.movz(Reg::X2, 9, 0); // "overflow\n"
+    a.bl_sym("_write");
+    a.mov_imm64(Reg::X0, OVERFLOW_EXIT_STATUS);
+    a.bl_sym("__exit");
+    a.brk(1);
+}
+
+/// Emits `_panic()`: writes `"panic\n"` to stderr and calls `__exit(101)`.
+pub fn emit_panic(a: &mut Asm) {
+    a.export("_panic");
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.mov_imm64(Reg::X0, STDERR_FILENO);
+    a.adrp_add_sym(Reg::X1, "_rt_str_panic");
+    a.movz(Reg::X2, 6, 0); // "panic\n"
+    a.bl_sym("_write");
+    a.mov_imm64(Reg::X0, PANIC_EXIT_STATUS);
+    a.bl_sym("__exit");
+    a.brk(1);
+}
+
+/// Emits `_rt_errno() -> i32`: reads `*___error()`.
+pub fn emit_errno(a: &mut Asm) {
+    a.export("_rt_errno");
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.bl_sym("___error");
+    a.ldr32(Reg::X0, Reg::X0, 0);
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16);
+    a.ret();
+}
+
+/// Emits `_rt_report(text: *const u8, len: u64) -> i64`: writes `len` bytes to stderr.
+pub fn emit_report(a: &mut Asm) {
+    a.export("_rt_report");
+    a.mov_reg(Reg::X2, Reg::X1);
+    a.mov_reg(Reg::X1, Reg::X0);
+    a.mov_imm64(Reg::X0, STDERR_FILENO);
+    a.b_sym("_write");
+}
+
+/// Emits `_rt_clock_gettime(clk_id: u32, tp: *mut timespec) -> i32`.
+pub fn emit_clock_gettime(a: &mut Asm) {
+    a.export("_rt_clock_gettime");
+    a.uxtw(Reg::X0, Reg::X0);
+    a.b_sym("_clock_gettime");
+}
+
+/// Emits `_rt_getrlimit(resource: u32, rlp: *mut rlimit) -> i32`.
+pub fn emit_getrlimit(a: &mut Asm) {
+    a.export("_rt_getrlimit");
+    a.uxtw(Reg::X0, Reg::X0);
+    a.b_sym("_getrlimit");
+}
+
+/// Emits `_rt_sigaction(sig: i32, act: *const sigaction, oact: *mut sigaction) -> i32`.
+pub fn emit_sigaction(a: &mut Asm) {
+    a.export("_rt_sigaction");
+    a.uxtw(Reg::X0, Reg::X0);
+    a.b_sym("_sigaction");
+}
+
+/// Emits `_rt_sched_yield() -> i32`.
+pub fn emit_sched_yield(a: &mut Asm) {
+    a.export("_rt_sched_yield");
+    a.b_sym("_sched_yield");
+}
+
+/// Emits `_rt_sysctl_memsize(out: *mut u64) -> i32`.
+/// Queries `sysctlbyname("hw.memsize", out, &len, NULL, 0)`.
+pub fn emit_sysctl_memsize(a: &mut Asm) {
+    a.export("_rt_sysctl_memsize");
+    a.stp_pre(Reg::X29, Reg::X30, Reg::SP, -32);
+    a.mov_reg(Reg::X29, Reg::SP);
+    a.mov_reg(Reg::X1, Reg::X0);
+    a.movz(Reg::X9, 8, 0);
+    a.str64(Reg::X9, Reg::SP, 16);
+    a.adrp_add_sym(Reg::X0, "_rt_str_hw_memsize");
+    a.add_imm(Reg::X2, Reg::SP, 16);
+    a.movz(Reg::X3, 0, 0);
+    a.movz(Reg::X4, 0, 0);
+    a.bl_sym("_sysctlbyname");
+    a.ldp_post(Reg::X29, Reg::X30, Reg::SP, 32);
+    a.ret();
+}

@@ -1,0 +1,39 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory and float-remainder runtime ops forwarded to `libSystem.B.dylib`:
+//! - `Copy` (`_rt_copy` -> `_memmove`)
+//! - `Fill` (`_rt_fill` -> `_memset`)
+//! - `Compare` (`_rt_compare` -> `_memcmp`)
+//! - `Remainder` (`_rt_remainder` -> `_fmod`)
+
+use crate::asm::{Asm, Reg};
+
+/// Emits `_rt_copy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8`.
+/// Tail-calls `_memmove` so overlapping ranges are handled safely.
+pub fn emit_copy(a: &mut Asm) {
+    a.export("_rt_copy");
+    a.b_sym("_memmove");
+}
+
+/// Emits `_rt_fill(dst: *mut u8, value: u8, len: usize) -> *mut u8`.
+/// Zero-extends `value` to 32 bits (Apple AAPCS64 narrow-arg rule) and tail-calls `_memset`.
+pub fn emit_fill(a: &mut Asm) {
+    a.export("_rt_fill");
+    a.uxtb(Reg::X1, Reg::X1);
+    a.b_sym("_memset");
+}
+
+/// Emits `_rt_compare(a: *const u8, b: *const u8, len: usize) -> i32`.
+/// Tail-calls `_memcmp`.
+pub fn emit_compare(a: &mut Asm) {
+    a.export("_rt_compare");
+    a.b_sym("_memcmp");
+}
+
+/// Emits `_rt_remainder(x: f64, y: f64) -> f64`.
+/// Arguments arrive in `d0`, `d1` and return in `d0`; tail-calls `_fmod`.
+pub fn emit_remainder(a: &mut Asm) {
+    a.export("_rt_remainder");
+    a.b_sym("_fmod");
+}

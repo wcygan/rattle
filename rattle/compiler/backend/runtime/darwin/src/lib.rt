@@ -1,0 +1,175 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Apple Silicon (`aarch64-apple-darwin`) runtime emitter backed by `libSystem.B.dylib`.
+//!
+//! Covers all 15 `object::Runtime` operations (`Start`, `Overflow`, `Panic`, `MapPages`,
+//! `UnmapPages`, `RemapPages`, `Spawn`, `Wait`, `Wake`, `Copy`, `Fill`, `Compare`, `Remainder`,
+//! `Settings`, and `SystemCall` wrappers) plus `Starter::Libc` `_main` entry.
+//!
+//! Enforces Apple AAPCS64 invariants:
+//! - Strictly omits `x18`/`w18` from all register definitions and emitted code.
+//! - Maintains 16-byte `sp` alignment at every instruction and call site.
+//! - Uses `x28` as Rattle's TLS delta register (saved/restored across C/pthread boundaries).
+//! - Leading `_` on all Mach-O symbols.
+
+pub mod abi;
+pub mod asm;
+pub mod futex;
+pub mod macho_emit;
+pub mod mem;
+pub mod pages;
+pub mod sys;
+pub mod thread;
+
+use abi::{INPUT_BOUNDS_SIZE, OS_UNFAIR_LOCK_SIZE, SETTINGS_SIZE, WAIT_TABLE_BYTES};
+use asm::Asm;
+use macho_emit::{ObjReloc, ObjSym, build_runtime_object};
+
+/// Appends a NUL-terminated string literal to `cstring` and records its offset.
+fn add_cstring(cstring: &mut Vec<u8>, s: &[u8]) -> u64 {
+    let off = cstring.len() as u64;
+    cstring.extend_from_slice(s);
+    cstring.push(0);
+    off
+}
+
+/// Finds the symbol index for `name` in `symbols`, appending an undefined external symbol if absent.
+fn intern_undef(symbols: &mut Vec<ObjSym>, name: &str) -> u32 {
+    let mut i = 0usize;
+    while i < symbols.len() {
+        if symbols[i].name.as_str() == name {
+            return i as u32;
+        }
+        i += 1;
+    }
+    let idx = symbols.len() as u32;
+    symbols.push(ObjSym::ext_undef(String::from(name)));
+    idx
+}
+
+/// Emits a complete, linkable ARM64 Mach-O `MH_OBJECT` containing the Darwin runtime.
+///
+/// `main_sym` is the Mach-O symbol name of the Rattle entry point called by `_main`
+/// (typically `"_rattle_main"`).
+pub fn build_darwin_runtime_object(main_sym: &str) -> Option<Vec<u8>> {
+    let mut a = Asm::new();
+
+    // All 15 Runtime ops + helpers
+    thread::emit_start(&mut a, main_sym);
+    thread::emit_thread_trampoline(&mut a);
+    thread::emit_spawn(&mut a);
+
+    pages::emit_map_pages(&mut a);
+    pages::emit_unmap_pages(&mut a);
+    pages::emit_remap_pages(&mut a);
+
+    futex::emit_wait_init(&mut a);
+    futex::emit_wait(&mut a);
+    futex::emit_wake(&mut a);
+
+    mem::emit_copy(&mut a);
+    mem::emit_fill(&mut a);
+    mem::emit_compare(&mut a);
+    mem::emit_remainder(&mut a);
+
+    sys::emit_overflow(&mut a);
+    sys::emit_panic(&mut a);
+    sys::emit_errno(&mut a);
+    sys::emit_report(&mut a);
+    sys::emit_clock_gettime(&mut a);
+    sys::emit_getrlimit(&mut a);
+    sys::emit_sigaction(&mut a);
+    sys::emit_sched_yield(&mut a);
+    sys::emit_sysctl_memsize(&mut a);
+
+    if !a.resolve_fixups() {
+        return None;
+    }
+
+    // Section 2: __TEXT,__cstring
+    let mut cstring: Vec<u8> = Vec::new();
+    let off_hw_memsize = add_cstring(&mut cstring, b"hw.memsize");
+    let off_panic = add_cstring(&mut cstring, b"panic\n");
+    let off_overflow = add_cstring(&mut cstring, b"overflow\n");
+    let cstring_base = a.code.len() as u64;
+
+    // Section 3: __DATA,__bss (S_ZEROFILL, 8-byte aligned)
+    let bss_base = object::macho::align_up(a.code.len() + cstring.len(), 8) as u64;
+    let mut bss_cursor = 0u64;
+
+    let off_settings = bss_cursor;
+    bss_cursor += SETTINGS_SIZE; // 32 bytes
+
+    let off_input_bounds = bss_cursor;
+    bss_cursor += INPUT_BOUNDS_SIZE; // 32 bytes
+
+    let off_wait_lock = bss_cursor;
+    bss_cursor += OS_UNFAIR_LOCK_SIZE; // 4 bytes
+    let off_wait_init = bss_cursor;
+    bss_cursor += 4; // 4 bytes (keeps 8-byte alignment for wait buckets)
+
+    let off_wait_buckets = bss_cursor;
+    bss_cursor += WAIT_TABLE_BYTES; // 64 * 112 = 7168 bytes
+
+    // Build symbol table: defined __text, defined __cstring, defined __bss, then undefined imports.
+    let mut symbols: Vec<ObjSym> = Vec::new();
+    for def in &a.defs {
+        symbols.push(ObjSym::ext_sect(def.name.clone(), 1, def.offset));
+    }
+
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_str_hw_memsize"),
+        2,
+        cstring_base + off_hw_memsize,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_str_panic"),
+        2,
+        cstring_base + off_panic,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_str_overflow"),
+        2,
+        cstring_base + off_overflow,
+    ));
+
+    symbols.push(ObjSym::ext_sect(
+        String::from("_settings"),
+        3,
+        bss_base + off_settings,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_input_bounds"),
+        3,
+        bss_base + off_input_bounds,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_wait_lock"),
+        3,
+        bss_base + off_wait_lock,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_wait_init"),
+        3,
+        bss_base + off_wait_init,
+    ));
+    symbols.push(ObjSym::ext_sect(
+        String::from("_rt_wait_buckets"),
+        3,
+        bss_base + off_wait_buckets,
+    ));
+
+    // Resolve all relocations against defined or newly-interned undefined external symbols.
+    let mut relocs: Vec<ObjReloc> = Vec::with_capacity(a.relocs.len());
+    for r in &a.relocs {
+        let sym_index = intern_undef(&mut symbols, r.symbol.as_str());
+        relocs.push(ObjReloc {
+            offset: r.offset,
+            sym_index,
+            kind: r.kind,
+        });
+    }
+
+    build_runtime_object(&a.code, &cstring, bss_cursor, &relocs, &symbols)
+}
