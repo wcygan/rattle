@@ -1,0 +1,158 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 128-bit wide arithmetic, bit manipulation, and conditional select helpers.
+
+use arm64::{Assembler, Cond, Reg, VReg};
+
+/// Emits 128-bit addition `(dst_hi:dst_lo) = (a_hi:a_lo) + (b_hi:b_lo)`.
+///
+/// `dst_lo` must not alias `a_hi` or `b_hi`.
+pub fn emit_u128_add(
+    asm: &mut Assembler,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    a_lo: Reg,
+    a_hi: Reg,
+    b_lo: Reg,
+    b_hi: Reg,
+) {
+    asm.adds_reg(dst_lo, a_lo, b_lo);
+    asm.adcs_reg(dst_hi, a_hi, b_hi);
+}
+
+/// Emits 128-bit subtraction `(dst_hi:dst_lo) = (a_hi:a_lo) - (b_hi:b_lo)`.
+///
+/// `dst_lo` must not alias `a_hi` or `b_hi`.
+pub fn emit_u128_sub(
+    asm: &mut Assembler,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    a_lo: Reg,
+    a_hi: Reg,
+    b_lo: Reg,
+    b_hi: Reg,
+) {
+    asm.subs_reg(dst_lo, a_lo, b_lo);
+    asm.sbcs_reg(dst_hi, a_hi, b_hi);
+}
+
+/// Emits unsigned 64x64 -> 128 widening multiply `(dst_hi:dst_lo) = lhs * rhs`.
+///
+/// Handles `dst_lo` aliasing `lhs` or `rhs` by computing `UMULH` first.
+/// `dst_hi` must not alias `lhs` or `rhs`.
+pub fn emit_u128_widening_mul(
+    asm: &mut Assembler,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    lhs: Reg,
+    rhs: Reg,
+) {
+    asm.umulh(dst_hi, lhs, rhs);
+    asm.mul(dst_lo, lhs, rhs);
+}
+
+/// Emits signed 64x64 -> 128 widening multiply `(dst_hi:dst_lo) = lhs * rhs`.
+///
+/// Handles `dst_lo` aliasing `lhs` or `rhs` by computing `SMULH` first.
+/// `dst_hi` must not alias `lhs` or `rhs`.
+pub fn emit_i128_widening_mul(
+    asm: &mut Assembler,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    lhs: Reg,
+    rhs: Reg,
+) {
+    asm.smulh(dst_hi, lhs, rhs);
+    asm.mul(dst_lo, lhs, rhs);
+}
+
+/// Emits full wrapping 128-bit multiply `(dst_hi:dst_lo) = (a_hi:a_lo) * (b_hi:b_lo)`.
+///
+/// `tmp1` and `tmp2` are scratch registers distinct from operands and outputs.
+pub fn emit_u128_mul(
+    asm: &mut Assembler,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    a_lo: Reg,
+    a_hi: Reg,
+    b_lo: Reg,
+    b_hi: Reg,
+    tmp1: Reg,
+    tmp2: Reg,
+) {
+    asm.umulh(dst_hi, a_lo, b_lo);
+    asm.mul(tmp1, a_lo, b_hi);
+    asm.mul(tmp2, a_hi, b_lo);
+    asm.add_reg(dst_hi, dst_hi, tmp1);
+    asm.add_reg(dst_hi, dst_hi, tmp2);
+    asm.mul(dst_lo, a_lo, b_lo);
+}
+
+/// Emits count leading zeros (`CLZ`) on 32-bit or 64-bit register.
+pub fn emit_clz(asm: &mut Assembler, is_64: bool, rd: Reg, rn: Reg) {
+    if is_64 {
+        asm.clz(rd, rn);
+    } else {
+        asm.clz_w(rd, rn);
+    }
+}
+
+/// Emits count trailing zeros via `RBIT` followed by `CLZ`.
+pub fn emit_ctz(asm: &mut Assembler, is_64: bool, rd: Reg, rn: Reg) {
+    if is_64 {
+        asm.rbit(rd, rn);
+        asm.clz(rd, rd);
+    } else {
+        asm.rbit_w(rd, rn);
+        asm.clz_w(rd, rd);
+    }
+}
+
+/// Emits bit-reversal (`RBIT`) on 32-bit or 64-bit register.
+pub fn emit_rbit(asm: &mut Assembler, is_64: bool, rd: Reg, rn: Reg) {
+    if is_64 {
+        asm.rbit(rd, rn);
+    } else {
+        asm.rbit_w(rd, rn);
+    }
+}
+
+/// Emits byte-swap (`REV16`/`REV`) for 2, 4, or 8 byte widths.
+pub fn emit_bswap(asm: &mut Assembler, bytes: u32, rd: Reg, rn: Reg) -> Result<(), String> {
+    match bytes {
+        2 => {
+            asm.rev16_w(rd, rn);
+            asm.uxth(rd, rd);
+            Ok(())
+        }
+        4 => {
+            asm.rev_w(rd, rn);
+            Ok(())
+        }
+        8 => {
+            asm.rev(rd, rn);
+            Ok(())
+        }
+        _ => Err(format!("unsupported byte-swap width {bytes}")),
+    }
+}
+
+/// Emits 64-bit population count (`popcnt`) using NEON `CNT V.8B` + `ADDV B, V.8B`.
+pub fn emit_popcnt64(asm: &mut Assembler, rd: Reg, rn: Reg, v_tmp: VReg) {
+    asm.fmov_d_x(v_tmp, rn);
+    asm.cnt_v8b(v_tmp, v_tmp);
+    asm.addv_b8(v_tmp, v_tmp);
+    asm.fmov_x_d(rd, v_tmp);
+    asm.uxtb(rd, rd);
+}
+
+/// Emits conditional select (`CSEL Xd, Xn, Xm, cond`).
+pub fn emit_csel(asm: &mut Assembler, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
+    asm.csel(rd, rn, rm, cond);
+}
+
+/// Emits conditional set (`CSET Xd, cond`).
+pub fn emit_cset(asm: &mut Assembler, rd: Reg, cond: Cond) {
+    asm.cset(rd, cond);
+}

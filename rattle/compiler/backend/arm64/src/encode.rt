@@ -643,3 +643,516 @@ pub fn enc_fmov_x_d(rd: Reg, vn: VReg) -> u32 {
 pub fn enc_fmov_d_x(vd: VReg, rn: Reg) -> u32 {
     0x9e67_0000 | (rn.code() << 5) | vd.code()
 }
+
+// --- Atomics (Load-Acquire / Store-Release / Exclusive / Barriers) ---
+
+/// `LDAR Xt, [Xn]` (64-bit load-acquire).
+#[inline]
+pub fn enc_ldar(rt: Reg, rn: Reg) -> u32 {
+    0xc8df_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDAR Wt, [Xn]` (32-bit load-acquire).
+#[inline]
+pub fn enc_ldar_w(rt: Reg, rn: Reg) -> u32 {
+    0x88df_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDARH Wt, [Xn]` (16-bit load-acquire).
+#[inline]
+pub fn enc_ldarh(rt: Reg, rn: Reg) -> u32 {
+    0x48df_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDARB Wt, [Xn]` (8-bit load-acquire).
+#[inline]
+pub fn enc_ldarb(rt: Reg, rn: Reg) -> u32 {
+    0x08df_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `STLR Xt, [Xn]` (64-bit store-release).
+#[inline]
+pub fn enc_stlr(rt: Reg, rn: Reg) -> u32 {
+    0xc89f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `STLR Wt, [Xn]` (32-bit store-release).
+#[inline]
+pub fn enc_stlr_w(rt: Reg, rn: Reg) -> u32 {
+    0x889f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `STLRH Wt, [Xn]` (16-bit store-release).
+#[inline]
+pub fn enc_stlrh(rt: Reg, rn: Reg) -> u32 {
+    0x489f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `STLRB Wt, [Xn]` (8-bit store-release).
+#[inline]
+pub fn enc_stlrb(rt: Reg, rn: Reg) -> u32 {
+    0x089f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDAXR Xt, [Xn]` (64-bit load-acquire exclusive).
+#[inline]
+pub fn enc_ldaxr(rt: Reg, rn: Reg) -> u32 {
+    0xc85f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDAXR Wt, [Xn]` (32-bit load-acquire exclusive).
+#[inline]
+pub fn enc_ldaxr_w(rt: Reg, rn: Reg) -> u32 {
+    0x885f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDAXRH Wt, [Xn]` (16-bit load-acquire exclusive).
+#[inline]
+pub fn enc_ldaxrh(rt: Reg, rn: Reg) -> u32 {
+    0x485f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `LDAXRB Wt, [Xn]` (8-bit load-acquire exclusive).
+#[inline]
+pub fn enc_ldaxrb(rt: Reg, rn: Reg) -> u32 {
+    0x085f_fc00 | (rn.code() << 5) | rt.code()
+}
+
+/// `STLXR Ws, Xt, [Xn]` (64-bit store-release exclusive; `Ws = 0` on success).
+#[inline]
+pub fn enc_stlxr(rs: Reg, rt: Reg, rn: Reg) -> u32 {
+    0xc800_fc00 | (rs.code() << 16) | (rn.code() << 5) | rt.code()
+}
+
+/// `STLXR Ws, Wt, [Xn]` (32-bit store-release exclusive; `Ws = 0` on success).
+#[inline]
+pub fn enc_stlxr_w(rs: Reg, rt: Reg, rn: Reg) -> u32 {
+    0x8800_fc00 | (rs.code() << 16) | (rn.code() << 5) | rt.code()
+}
+
+/// `STLXRH Ws, Wt, [Xn]` (16-bit store-release exclusive; `Ws = 0` on success).
+#[inline]
+pub fn enc_stlxrh(rs: Reg, rt: Reg, rn: Reg) -> u32 {
+    0x4800_fc00 | (rs.code() << 16) | (rn.code() << 5) | rt.code()
+}
+
+/// `STLXRB Ws, Wt, [Xn]` (8-bit store-release exclusive; `Ws = 0` on success).
+#[inline]
+pub fn enc_stlxrb(rs: Reg, rt: Reg, rn: Reg) -> u32 {
+    0x0800_fc00 | (rs.code() << 16) | (rn.code() << 5) | rt.code()
+}
+
+/// `DMB ISH` — inner-shareable full memory barrier.
+#[inline]
+pub fn enc_dmb_ish() -> u32 {
+    0xd503_3bbf
+}
+
+/// `YIELD` — spin-wait loop hint.
+#[inline]
+pub fn enc_yield() -> u32 {
+    0xd503_203f
+}
+
+// --- Scalar Floating Point (Single `S` / Double `D`) ---
+
+/// `FMOV Sd, Wn` — move 32-bit GPR `Wn` to scalar single `Sd`.
+#[inline]
+pub fn enc_fmov_s_w(vd: VReg, rn: Reg) -> u32 {
+    0x1e27_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `FMOV Wd, Sn` — move scalar single `Sn` to 32-bit GPR `Wd`.
+#[inline]
+pub fn enc_fmov_w_s(rd: Reg, vn: VReg) -> u32 {
+    0x1e26_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `LDR St, [Xn, #offset]` (4-byte scaled unsigned offset).
+#[inline]
+pub fn enc_ldr_s(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 4)?;
+    Ok(0xbd40_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `STR St, [Xn, #offset]` (4-byte scaled unsigned offset).
+#[inline]
+pub fn enc_str_s(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 4)?;
+    Ok(0xbd00_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `LDR Dt, [Xn, #offset]` (8-byte scaled unsigned offset).
+#[inline]
+pub fn enc_ldr_d(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 8)?;
+    Ok(0xfd40_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `STR Dt, [Xn, #offset]` (8-byte scaled unsigned offset).
+#[inline]
+pub fn enc_str_d(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 8)?;
+    Ok(0xfd00_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `FADD Sd, Sn, Sm`.
+#[inline]
+pub fn enc_fadd_s(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e20_2800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FADD Dd, Dn, Dm`.
+#[inline]
+pub fn enc_fadd_d(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e60_2800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FSUB Sd, Sn, Sm`.
+#[inline]
+pub fn enc_fsub_s(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e20_3800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FSUB Dd, Dn, Dm`.
+#[inline]
+pub fn enc_fsub_d(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e60_3800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FMUL Sd, Sn, Sm`.
+#[inline]
+pub fn enc_fmul_s(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e20_0800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FMUL Dd, Dn, Dm`.
+#[inline]
+pub fn enc_fmul_d(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e60_0800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FDIV Sd, Sn, Sm`.
+#[inline]
+pub fn enc_fdiv_s(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e20_1800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FDIV Dd, Dn, Dm`.
+#[inline]
+pub fn enc_fdiv_d(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x1e60_1800 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `FNEG Sd, Sn`.
+#[inline]
+pub fn enc_fneg_s(vd: VReg, vn: VReg) -> u32 {
+    0x1e21_4000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FNEG Dd, Dn`.
+#[inline]
+pub fn enc_fneg_d(vd: VReg, vn: VReg) -> u32 {
+    0x1e61_4000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FABS Sd, Sn`.
+#[inline]
+pub fn enc_fabs_s(vd: VReg, vn: VReg) -> u32 {
+    0x1e20_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FABS Dd, Dn`.
+#[inline]
+pub fn enc_fabs_d(vd: VReg, vn: VReg) -> u32 {
+    0x1e60_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FSQRT Sd, Sn`.
+#[inline]
+pub fn enc_fsqrt_s(vd: VReg, vn: VReg) -> u32 {
+    0x1e21_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FSQRT Dd, Dn`.
+#[inline]
+pub fn enc_fsqrt_d(vd: VReg, vn: VReg) -> u32 {
+    0x1e61_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FCMP Sn, Sm`.
+#[inline]
+pub fn enc_fcmp_s(vn: VReg, vm: VReg) -> u32 {
+    0x1e20_2000 | (vm.code() << 16) | (vn.code() << 5)
+}
+
+/// `FCMP Dn, Dm`.
+#[inline]
+pub fn enc_fcmp_d(vn: VReg, vm: VReg) -> u32 {
+    0x1e60_2000 | (vm.code() << 16) | (vn.code() << 5)
+}
+
+/// `SCVTF Sd, Wn`.
+#[inline]
+pub fn enc_scvtf_s_w(vd: VReg, rn: Reg) -> u32 {
+    0x1e22_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `SCVTF Sd, Xn`.
+#[inline]
+pub fn enc_scvtf_s_x(vd: VReg, rn: Reg) -> u32 {
+    0x9e22_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `SCVTF Dd, Wn`.
+#[inline]
+pub fn enc_scvtf_d_w(vd: VReg, rn: Reg) -> u32 {
+    0x1e62_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `SCVTF Dd, Xn`.
+#[inline]
+pub fn enc_scvtf_d_x(vd: VReg, rn: Reg) -> u32 {
+    0x9e62_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `UCVTF Sd, Wn`.
+#[inline]
+pub fn enc_ucvtf_s_w(vd: VReg, rn: Reg) -> u32 {
+    0x1e23_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `UCVTF Sd, Xn`.
+#[inline]
+pub fn enc_ucvtf_s_x(vd: VReg, rn: Reg) -> u32 {
+    0x9e23_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `UCVTF Dd, Wn`.
+#[inline]
+pub fn enc_ucvtf_d_w(vd: VReg, rn: Reg) -> u32 {
+    0x1e63_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `UCVTF Dd, Xn`.
+#[inline]
+pub fn enc_ucvtf_d_x(vd: VReg, rn: Reg) -> u32 {
+    0x9e63_0000 | (rn.code() << 5) | vd.code()
+}
+
+/// `FCVTZS Wd, Sn`.
+#[inline]
+pub fn enc_fcvtzs_w_s(rd: Reg, vn: VReg) -> u32 {
+    0x1e38_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZS Xd, Sn`.
+#[inline]
+pub fn enc_fcvtzs_x_s(rd: Reg, vn: VReg) -> u32 {
+    0x9e38_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZS Wd, Dn`.
+#[inline]
+pub fn enc_fcvtzs_w_d(rd: Reg, vn: VReg) -> u32 {
+    0x1e78_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZS Xd, Dn`.
+#[inline]
+pub fn enc_fcvtzs_x_d(rd: Reg, vn: VReg) -> u32 {
+    0x9e78_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZU Wd, Sn`.
+#[inline]
+pub fn enc_fcvtzu_w_s(rd: Reg, vn: VReg) -> u32 {
+    0x1e39_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZU Xd, Sn`.
+#[inline]
+pub fn enc_fcvtzu_x_s(rd: Reg, vn: VReg) -> u32 {
+    0x9e39_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZU Wd, Dn`.
+#[inline]
+pub fn enc_fcvtzu_w_d(rd: Reg, vn: VReg) -> u32 {
+    0x1e79_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVTZU Xd, Dn`.
+#[inline]
+pub fn enc_fcvtzu_x_d(rd: Reg, vn: VReg) -> u32 {
+    0x9e79_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FCVT Dd, Sn` (f32 -> f64).
+#[inline]
+pub fn enc_fcvt_d_s(vd: VReg, vn: VReg) -> u32 {
+    0x1e22_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FCVT Sd, Dn` (f64 -> f32).
+#[inline]
+pub fn enc_fcvt_s_d(vd: VReg, vn: VReg) -> u32 {
+    0x1e62_4000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FRINTZ Sd, Sn` (round toward zero).
+#[inline]
+pub fn enc_frintz_s(vd: VReg, vn: VReg) -> u32 {
+    0x1e25_c000 | (vn.code() << 5) | vd.code()
+}
+
+/// `FRINTZ Dd, Dn` (round toward zero).
+#[inline]
+pub fn enc_frintz_d(vd: VReg, vn: VReg) -> u32 {
+    0x1e65_c000 | (vn.code() << 5) | vd.code()
+}
+
+// --- 128-bit Wide Arithmetic, Bit Ops, & Conditional Select ---
+
+/// `ADDS Xd, Xn, Xm`.
+#[inline]
+pub fn enc_adds_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xab00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `ADCS Xd, Xn, Xm`.
+#[inline]
+pub fn enc_adcs_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xba00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `SUBS Xd, Xn, Xm`.
+#[inline]
+pub fn enc_subs_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xeb00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `SBCS Xd, Xn, Xm`.
+#[inline]
+pub fn enc_sbcs_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xfa00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `UMULH Xd, Xn, Xm`.
+#[inline]
+pub fn enc_umulh(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9bc0_7c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `SMULH Xd, Xn, Xm`.
+#[inline]
+pub fn enc_smulh(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9b40_7c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+/// `CLZ Xd, Xn`.
+#[inline]
+pub fn enc_clz(rd: Reg, rn: Reg) -> u32 {
+    0xdac0_1000 | (rn.code() << 5) | rd.code()
+}
+
+/// `CLZ Wd, Wn`.
+#[inline]
+pub fn enc_clz_w(rd: Reg, rn: Reg) -> u32 {
+    0x5ac0_1000 | (rn.code() << 5) | rd.code()
+}
+
+/// `RBIT Xd, Xn`.
+#[inline]
+pub fn enc_rbit(rd: Reg, rn: Reg) -> u32 {
+    0xdac0_0000 | (rn.code() << 5) | rd.code()
+}
+
+/// `RBIT Wd, Wn`.
+#[inline]
+pub fn enc_rbit_w(rd: Reg, rn: Reg) -> u32 {
+    0x5ac0_0000 | (rn.code() << 5) | rd.code()
+}
+
+/// `REV Xd, Xn` (64-bit byte swap).
+#[inline]
+pub fn enc_rev(rd: Reg, rn: Reg) -> u32 {
+    0xdac0_0c00 | (rn.code() << 5) | rd.code()
+}
+
+/// `REV Wd, Wn` (32-bit byte swap).
+#[inline]
+pub fn enc_rev_w(rd: Reg, rn: Reg) -> u32 {
+    0x5ac0_0800 | (rn.code() << 5) | rd.code()
+}
+
+/// `REV16 Xd, Xn` (byte swap each 16-bit halfword in 64-bit register).
+#[inline]
+pub fn enc_rev16(rd: Reg, rn: Reg) -> u32 {
+    0xdac0_0400 | (rn.code() << 5) | rd.code()
+}
+
+/// `REV16 Wd, Wn` (byte swap each 16-bit halfword in 32-bit register).
+#[inline]
+pub fn enc_rev16_w(rd: Reg, rn: Reg) -> u32 {
+    0x5ac0_0400 | (rn.code() << 5) | rd.code()
+}
+
+/// `CNT Vd.8B, Vn.8B` (per-byte population count on low 64 bits).
+#[inline]
+pub fn enc_cnt_v8b(vd: VReg, vn: VReg) -> u32 {
+    0x0e20_5800 | (vn.code() << 5) | vd.code()
+}
+
+/// `ADDV Bd, Vn.8B` (horizontal byte sum across low 64 bits).
+#[inline]
+pub fn enc_addv_b8(vd: VReg, vn: VReg) -> u32 {
+    0x0e31_b800 | (vn.code() << 5) | vd.code()
+}
+
+/// `CSEL Xd, Xn, Xm, cond`.
+#[inline]
+pub fn enc_csel(rd: Reg, rn: Reg, rm: Reg, cond: Cond) -> u32 {
+    0x9a80_0000 | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) | rd.code()
+}
+
+/// `CSET Xd, cond` (`CSINC Xd, XZR, XZR, invert(cond)`).
+#[inline]
+pub fn enc_cset(rd: Reg, cond: Cond) -> u32 {
+    0x9a9f_07e0 | ((cond.code() ^ 1) << 12) | rd.code()
+}
+
+// --- Indirect Call/Jump & Narrow Signed Loads ---
+
+/// `BLR Xn` — indirect branch with link.
+#[inline]
+pub fn enc_blr(rn: Reg) -> u32 {
+    0xd63f_0000 | (rn.code() << 5)
+}
+
+/// `BR Xn` — indirect branch.
+#[inline]
+pub fn enc_br(rn: Reg) -> u32 {
+    0xd61f_0000 | (rn.code() << 5)
+}
+
+/// `LDRSB Xt, [Xn, #offset]` (sign-extending 8-bit load into 64-bit `Xt`).
+#[inline]
+pub fn enc_ldrsb64(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 1)?;
+    Ok(0x3980_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+/// `LDRSH Xt, [Xn, #offset]` (sign-extending 16-bit load into 64-bit `Xt`).
+#[inline]
+pub fn enc_ldrsh64(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 2)?;
+    Ok(0x7980_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+/// `LDRSW Xt, [Xn, #offset]` (sign-extending 32-bit load into 64-bit `Xt`).
+#[inline]
+pub fn enc_ldrsw(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 4)?;
+    Ok(0xb980_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}

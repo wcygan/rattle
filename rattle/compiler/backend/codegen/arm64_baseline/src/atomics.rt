@@ -1,0 +1,185 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 atomic code generation helpers (LL/SC & acquire/release).
+//!
+//! All sequences avoid `x18`/`w18` and preserve 16-byte `sp` alignment.
+
+use arm64::{Assembler, Cond, Reg};
+
+/// Byte width for atomic memory operations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtomicWidth {
+    Byte,
+    Half,
+    Word,
+    Double,
+}
+
+impl AtomicWidth {
+    pub fn from_bytes(bytes: u32) -> Result<Self, String> {
+        match bytes {
+            1 => Ok(AtomicWidth::Byte),
+            2 => Ok(AtomicWidth::Half),
+            4 => Ok(AtomicWidth::Word),
+            8 => Ok(AtomicWidth::Double),
+            _ => Err(format!("unsupported atomic width {bytes} bytes")),
+        }
+    }
+}
+
+/// Emits a full inner-shareable memory barrier (`DMB ISH`).
+pub fn emit_atomic_fence(asm: &mut Assembler) {
+    asm.dmb_ish();
+}
+
+/// Emits a spin-wait loop hint (`YIELD`).
+pub fn emit_spin_wait_hint(asm: &mut Assembler) {
+    asm.yield_hint();
+}
+
+/// Emits a load-acquire (`LDARB`/`LDARH`/`LDAR W`/`LDAR X`) from `[addr]` into `dst`.
+pub fn emit_atomic_load(asm: &mut Assembler, width: AtomicWidth, dst: Reg, addr: Reg) {
+    match width {
+        AtomicWidth::Byte => asm.ldarb(dst, addr),
+        AtomicWidth::Half => asm.ldarh(dst, addr),
+        AtomicWidth::Word => asm.ldar_w(dst, addr),
+        AtomicWidth::Double => asm.ldar(dst, addr),
+    }
+}
+
+/// Emits a store-release (`STLRB`/`STLRH`/`STLR W`/`STLR X`) of `src` into `[addr]`.
+pub fn emit_atomic_store(asm: &mut Assembler, width: AtomicWidth, src: Reg, addr: Reg) {
+    match width {
+        AtomicWidth::Byte => asm.stlrb(src, addr),
+        AtomicWidth::Half => asm.stlrh(src, addr),
+        AtomicWidth::Word => asm.stlr_w(src, addr),
+        AtomicWidth::Double => asm.stlr(src, addr),
+    }
+}
+
+fn emit_ldaxr(asm: &mut Assembler, width: AtomicWidth, dst: Reg, addr: Reg) {
+    match width {
+        AtomicWidth::Byte => asm.ldaxrb(dst, addr),
+        AtomicWidth::Half => asm.ldaxrh(dst, addr),
+        AtomicWidth::Word => asm.ldaxr_w(dst, addr),
+        AtomicWidth::Double => asm.ldaxr(dst, addr),
+    }
+}
+
+fn emit_stlxr(asm: &mut Assembler, width: AtomicWidth, status: Reg, src: Reg, addr: Reg) {
+    match width {
+        AtomicWidth::Byte => asm.stlxrb(status, src, addr),
+        AtomicWidth::Half => asm.stlxrh(status, src, addr),
+        AtomicWidth::Word => asm.stlxr_w(status, src, addr),
+        AtomicWidth::Double => asm.stlxr(status, src, addr),
+    }
+}
+
+fn emit_zero_extend_width(
+    asm: &mut Assembler,
+    width: AtomicWidth,
+    dst: Reg,
+    src: Reg,
+    mask_tmp: Reg,
+) -> Result<(), String> {
+    match width {
+        AtomicWidth::Byte => {
+            asm.uxtb(dst, src);
+            Ok(())
+        }
+        AtomicWidth::Half => {
+            asm.uxth(dst, src);
+            Ok(())
+        }
+        AtomicWidth::Word => {
+            asm.mov_imm64(mask_tmp, 0xffff_ffff)?;
+            asm.and_reg(dst, src, mask_tmp);
+            Ok(())
+        }
+        AtomicWidth::Double => asm.mov_reg(dst, src),
+    }
+}
+
+/// Emits an atomic exchange (`swap`) via an LL/SC loop.
+///
+/// Loads the previous value into `old_dst` and stores `new_val` into `[addr]`.
+/// `status_tmp` must not alias `old_dst`, `addr`, or `new_val`.
+pub fn emit_atomic_swap(
+    asm: &mut Assembler,
+    width: AtomicWidth,
+    old_dst: Reg,
+    addr: Reg,
+    new_val: Reg,
+    status_tmp: Reg,
+) -> Result<(), String> {
+    let retry = asm.create_label();
+    asm.define_label(retry)?;
+    emit_ldaxr(asm, width, old_dst, addr);
+    emit_stlxr(asm, width, status_tmp, new_val, addr);
+    asm.cmp_imm(status_tmp, 0, false)?;
+    asm.b_cond(Cond::NE, retry);
+    Ok(())
+}
+
+/// Emits an atomic compare-and-exchange via an LL/SC loop.
+///
+/// On return:
+/// - `old_dst` holds the value observed at `[addr]` (zero-extended for 1/2/4-byte widths).
+/// - `success_dst` is `1` if the swap succeeded, `0` otherwise.
+/// - `tmp_expected` and `status_tmp` are clobbered and must not alias other operands.
+pub fn emit_atomic_compare_exchange(
+    asm: &mut Assembler,
+    width: AtomicWidth,
+    old_dst: Reg,
+    success_dst: Reg,
+    addr: Reg,
+    expected: Reg,
+    desired: Reg,
+    tmp_expected: Reg,
+    status_tmp: Reg,
+) -> Result<(), String> {
+    let retry = asm.create_label();
+    let fail = asm.create_label();
+    let done = asm.create_label();
+
+    emit_zero_extend_width(asm, width, tmp_expected, expected, status_tmp)?;
+
+    asm.define_label(retry)?;
+    emit_ldaxr(asm, width, old_dst, addr);
+    asm.cmp_reg(old_dst, tmp_expected);
+    asm.b_cond(Cond::NE, fail);
+    emit_stlxr(asm, width, status_tmp, desired, addr);
+    asm.cmp_imm(status_tmp, 0, false)?;
+    asm.b_cond(Cond::NE, retry);
+    asm.movz(success_dst, 1, 0)?;
+    asm.b(done);
+
+    asm.define_label(fail)?;
+    asm.movz(success_dst, 0, 0)?;
+    asm.define_label(done)?;
+    Ok(())
+}
+
+/// Emits an atomic fetch-and-add via an LL/SC loop.
+///
+/// Returns the previous value at `[addr]` in `old_dst` and stores `old_dst + delta`.
+/// `new_tmp` and `status_tmp` are clobbered and must not alias `old_dst`, `addr`, or `delta`.
+pub fn emit_atomic_fetch_add(
+    asm: &mut Assembler,
+    width: AtomicWidth,
+    old_dst: Reg,
+    addr: Reg,
+    delta: Reg,
+    new_tmp: Reg,
+    status_tmp: Reg,
+) -> Result<(), String> {
+    let retry = asm.create_label();
+    asm.define_label(retry)?;
+    emit_ldaxr(asm, width, old_dst, addr);
+    asm.add_reg(new_tmp, old_dst, delta);
+    emit_stlxr(asm, width, status_tmp, new_tmp, addr);
+    asm.cmp_imm(status_tmp, 0, false)?;
+    asm.b_cond(Cond::NE, retry);
+    Ok(())
+}
