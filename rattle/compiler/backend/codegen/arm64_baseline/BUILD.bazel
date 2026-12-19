@@ -7,11 +7,15 @@ rattle_library(
     name = "arm64_baseline",
     proved = False,
     srcs = [
+        "src/atomics.rt",
+        "src/floats.rt",
         "src/layout.rt",
         "src/lib.rt",
         "src/lower.rt",
         "src/macho_full.rt",
         "src/multi.rt",
+        "src/syscalls.rt",
+        "src/wide.rt",
     ],
     deps = [
         "//compiler/backend/arm64",

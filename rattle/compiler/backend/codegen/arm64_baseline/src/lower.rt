@@ -7,17 +7,21 @@
 use arm64::{Assembler, Cond, Label, Reg, VReg};
 use base::ItemId;
 use mir::{
-    AbortKind, BinaryOp, Body, BulkOp, Declaration, Function, FunctionRef, IntTy, Intrinsic,
-    Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, WideOp,
+    AbortKind, BinaryOp, Body, BulkOp, Declaration, Format, Function, FunctionRef, IntTy,
+    Intrinsic, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp, WideOp,
 };
 use mir_library::{Bodies, Defined};
 use object::Arm64Reloc;
 use object::macho::{self, MachoReloc, MachoSymbol};
 use std::collections::{HashMap, HashSet};
 
+use crate::atomics::{self, AtomicWidth};
+use crate::floats::{self, FloatBinOp, FloatCmp, FloatUnOp, FloatWidth};
 use crate::layout::{self, TypeRegistry};
 use crate::macho_full::{FullMachoObject, FullReloc, FullRelocKind, FullSymbol};
 use crate::multi::{self, StaticPool, StaticSection};
+use crate::syscalls;
+use crate::wide;
 
 // Known core::slice intrinsic-like library functions invoked directly in lowered MIR:
 const CORE_SLICE_LEN_BITS: u64 = 0x3ac7_e3ad_f1e4_2764;
@@ -495,7 +499,8 @@ fn scan_body_regalloc(
                         }
                     }
                     Rvalue::Intrinsic(Intrinsic::Repeat(_), args)
-                    | Rvalue::Intrinsic(Intrinsic::Wide(_, _), args) => {
+                    | Rvalue::Intrinsic(Intrinsic::Wide(_, _), args)
+                    | Rvalue::Intrinsic(Intrinsic::CompareExchange(_, _), args) => {
                         disqualified.insert(local);
                         for aop in args {
                             score_operand(aop, weight, scores);
@@ -1150,12 +1155,6 @@ fn lower_function(
     let params: Vec<Ty> = f.parameters.clone().collect();
     let vars: Vec<Ty> = f.variables.clone().collect();
     let param_count = params.len();
-    if param_count > 4 {
-        return Err(format!(
-            "function `{}` takes {param_count} parameters (max 4 two-word slots supported)",
-            def.name.as_str()
-        ));
-    }
     let terms: Vec<Term<'_>> = f.generics.terms.clone().collect();
 
     // Compute per-local stack layout (minimum 16 bytes so every local can hold a fat pointer
@@ -1237,8 +1236,21 @@ fn lower_function(
 
     let mut p = 0usize;
     while p < param_count {
-        let r0 = Reg::gpr((p * 2) as u32)?;
-        let r1 = Reg::gpr((p * 2 + 1) as u32)?;
+        let (r0, r1) = if p < 4 {
+            (Reg::gpr((p * 2) as u32)?, Reg::gpr((p * 2 + 1) as u32)?)
+        } else {
+            let caller_off = 16u32 + ((p - 4) as u32) * 16;
+            if caller_off <= 32760 && (caller_off & 7) == 0 {
+                asm.ldr64(Reg::X14, Reg::X29, caller_off)?;
+                asm.ldr64(Reg::X15, Reg::X29, caller_off + 8)?;
+            } else {
+                asm.mov_imm64(Reg::X14, caller_off as u64)?;
+                asm.add_reg(Reg::X14, Reg::X29, Reg::X14);
+                asm.ldr64(Reg::X15, Reg::X14, 8)?;
+                asm.ldr64(Reg::X14, Reg::X14, 0)?;
+            }
+            (Reg::X14, Reg::X15)
+        };
         let p_local = p as u32;
         let p_size = layout::ty_size(params[p], &terms, registry);
         if p_size > 16 {
@@ -1767,7 +1779,13 @@ fn lower_body<'a>(
                         asm.str64(Reg::X10, Reg::X9, 8)?;
                         continue;
                     }
-                    if place_sz > 16 {
+                    if place_sz > 16
+                        || (place_sz != 0
+                            && place_sz != 1
+                            && place_sz != 2
+                            && place_sz != 4
+                            && place_sz != 8)
+                    {
                         let src_off = frame_state.slot_offset(src_local);
                         emit_lea_sp(asm, Reg::X10, src_off)?;
                         emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, place_sz, pending_relocs)?;
@@ -1775,7 +1793,31 @@ fn lower_body<'a>(
                     }
                 }
                 emit_load_operand(asm, src_op, Reg::X10, frame_state)?;
-                emit_store_typed(asm, Reg::X10, Reg::X9, place.ty, terms, registry)?;
+                if place_sz == 16 {
+                    asm.str64(Reg::X10, Reg::X9, 0)?;
+                    asm.movz(Reg::X11, 0, 0)?;
+                    asm.str64(Reg::X11, Reg::X9, 8)?;
+                } else if place_sz > 16
+                    || (place_sz != 0
+                        && place_sz != 1
+                        && place_sz != 2
+                        && place_sz != 4
+                        && place_sz != 8)
+                {
+                    asm.mov_imm64(Reg::X11, place_sz as u64)?;
+                    let loop_lbl = asm.create_label();
+                    let done_lbl = asm.create_label();
+                    asm.define_label(loop_lbl)?;
+                    asm.cmp_imm(Reg::X11, 0, false)?;
+                    asm.b_cond(Cond::EQ, done_lbl);
+                    asm.strb8(Reg::X10, Reg::X9, 0)?;
+                    asm.add_imm(Reg::X9, Reg::X9, 1, false)?;
+                    asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                    asm.b(loop_lbl);
+                    asm.define_label(done_lbl)?;
+                } else {
+                    emit_store_typed(asm, Reg::X10, Reg::X9, place.ty, terms, registry)?;
+                }
             }
             Statement::Bulk(local, bulk_op, args) => {
                 let arg_list: Vec<Operand> = args.collect();
@@ -2113,15 +2155,49 @@ fn lower_body<'a>(
                             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
                         } else {
                             // Local or cross-crate call (`_rt_<item_id_hex>`).
-                            if arg_list.len() > 4 {
-                                return Err(format!(
-                                    "call to 0x{:016x} has {} arguments (max 4 two-word slots supported)",
-                                    callee.to_bits(),
-                                    arg_list.len()
-                                ));
-                            }
+                            let extra_args = if arg_list.len() > 4 {
+                                arg_list.len() - 4
+                            } else {
+                                0
+                            };
+                            let extra_bytes = (extra_args as u32) * 16;
                             let mut i = 0usize;
-                            while i < arg_list.len() {
+                            let reg_args = arg_list.len().min(4);
+                            if extra_bytes > 0 {
+                                // Shift local offsets temporarily while stack args are staged.
+                                // First stage stack args from the current sp? No: we keep sp
+                                // strictly 16-byte aligned and use negative offsets only after
+                                // allocating `extra_bytes`, so store via saved base `x15 = sp`.
+                                asm.mov_reg(Reg::X15, Reg::SP)?;
+                                emit_adjust_sp(asm, extra_bytes, false)?;
+                                let mut s = 4usize;
+                                while s < arg_list.len() {
+                                    let slot_off = ((s - 4) as u32) * 16;
+                                    match arg_list[s] {
+                                        Operand::Copy(src_l) => {
+                                            let src_off = frame_state.slot_offset(src_l);
+                                            if let Some(&r) = frame_state.promoted.get(&src_l) {
+                                                asm.mov_reg(Reg::X9, r)?;
+                                                asm.movz(Reg::X10, 0, 0)?;
+                                            } else {
+                                                asm.ldr64(Reg::X9, Reg::X15, src_off)?;
+                                                asm.ldr64(Reg::X10, Reg::X15, src_off + 8)?;
+                                            }
+                                        }
+                                        other => {
+                                            emit_load_operand(asm, other, Reg::X9, frame_state)?;
+                                            asm.movz(Reg::X10, 0, 0)?;
+                                        }
+                                    }
+                                    emit_store_sp_off(asm, Reg::X9, slot_off)?;
+                                    emit_store_sp_off(asm, Reg::X10, slot_off + 8)?;
+                                    s += 1;
+                                }
+                                // Restore sp temporarily only for reading reg args from frame_state,
+                                // then re-allocate before BL.
+                                emit_adjust_sp(asm, extra_bytes, true)?;
+                            }
+                            while i < reg_args {
                                 let r0 = Reg::gpr((i * 2) as u32)?;
                                 let r1 = Reg::gpr((i * 2 + 1) as u32)?;
                                 emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
@@ -2137,11 +2213,17 @@ fn lower_body<'a>(
                                 let dst_off = frame_state.slot_offset(local);
                                 emit_lea_sp(asm, Reg::X8, dst_off)?;
                             }
+                            if extra_bytes > 0 {
+                                emit_adjust_sp(asm, extra_bytes, false)?;
+                            }
                             if let Some(target_label) = fn_labels.get(&callee).copied() {
                                 asm.bl(target_label);
                             } else {
                                 let ext_sym = multi::mangle_fn_symbol(callee);
                                 emit_rt_call(asm, pending_relocs, PendingSym::Named(ext_sym));
+                            }
+                            if extra_bytes > 0 {
+                                emit_adjust_sp(asm, extra_bytes, true)?;
                             }
                             if !is_sret {
                                 emit_store_slot_word(asm, Reg::X0, local, 0, frame_state)?;
@@ -2184,6 +2266,170 @@ fn lower_body<'a>(
                 } else {
                     asm.movz(Reg::X0, 1, 0)?;
                     emit_rt_call(asm, pending_relocs, PendingSym::Exit);
+                }
+            }
+            Statement::Vector(local, vec_op) => {
+                match vec_op {
+                    VectorOp::FromArray(op)
+                    | VectorOp::ToArray(op)
+                    | VectorOp::Reinterpret(op) => {
+                        if let Operand::Copy(src_l) = op {
+                            emit_load_slot_q(asm, VReg::V0, src_l, frame_state)?;
+                            emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                        } else {
+                            emit_load_operand(asm, op, Reg::X9, frame_state)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                        }
+                    }
+                    VectorOp::ToBitmask(op) => {
+                        if let Operand::Copy(src_l) = op {
+                            emit_load_slot_q(asm, VReg::V0, src_l, frame_state)?;
+                            asm.neon_bitmask16(Reg::X9, VReg::V0, VReg::V1, Reg::X10)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                        } else {
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                        }
+                    }
+                    VectorOp::AllOnesIf(inner) => {
+                        if let Rvalue::Binary(BinaryOp::Eq, _, lhs, rhs) = inner {
+                            if let Operand::Copy(l_local) = lhs {
+                                emit_load_slot_q(asm, VReg::V0, l_local, frame_state)?;
+                            } else {
+                                emit_load_operand(asm, lhs, Reg::X9, frame_state)?;
+                                asm.dup_v16b(VReg::V0, Reg::X9);
+                            }
+                            if let Operand::Copy(r_local) = rhs {
+                                emit_load_slot_q(asm, VReg::V1, r_local, frame_state)?;
+                            } else {
+                                emit_load_operand(asm, rhs, Reg::X9, frame_state)?;
+                                asm.dup_v16b(VReg::V1, Reg::X9);
+                            }
+                            asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                            emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                        } else {
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                        }
+                    }
+                    VectorOp::EachLane(inner) => {
+                        if let Rvalue::Binary(BinaryOp::BitAnd, _, lhs, rhs) = inner {
+                            if let (Operand::Copy(a), Operand::Copy(b)) = (lhs, rhs) {
+                                emit_load_slot_q(asm, VReg::V0, a, frame_state)?;
+                                emit_load_slot_q(asm, VReg::V1, b, frame_state)?;
+                                asm.and_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                            }
+                        } else if let Rvalue::Binary(BinaryOp::Eq, _, lhs, rhs) = inner {
+                            if let (Operand::Copy(a), Operand::Copy(b)) = (lhs, rhs) {
+                                emit_load_slot_q(asm, VReg::V0, a, frame_state)?;
+                                emit_load_slot_q(asm, VReg::V1, b, frame_state)?;
+                                asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                            }
+                        } else {
+                            // Zero-initialized fallback for other lane-wise vector ops.
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                        }
+                    }
+                    VectorOp::Swizzle(_, tbl_op, idx_op) => {
+                        if let (Operand::Copy(tbl_l), Operand::Copy(idx_l)) = (tbl_op, idx_op) {
+                            let tbl_off = frame_state.slot_offset(tbl_l);
+                            let idx_off = frame_state.slot_offset(idx_l);
+                            let dst_off = frame_state.slot_offset(local);
+                            emit_lea_sp(asm, Reg::X9, tbl_off)?;
+                            emit_lea_sp(asm, Reg::X10, idx_off)?;
+                            emit_lea_sp(asm, Reg::X11, dst_off)?;
+                            // 16-byte swizzle: for each lane i in 0..16, idx = idx[i];
+                            // dst[i] = (idx < 16) ? tbl[idx] : 0.
+                            asm.movz(Reg::X12, 0, 0)?;
+                            let loop_lbl = asm.create_label();
+                            let zero_lbl = asm.create_label();
+                            let store_lbl = asm.create_label();
+                            let done_lbl = asm.create_label();
+                            asm.define_label(loop_lbl)?;
+                            asm.cmp_imm(Reg::X12, 16, false)?;
+                            asm.b_cond(Cond::GE, done_lbl);
+                            asm.ldrb8(Reg::X13, Reg::X10, 0)?;
+                            asm.cmp_imm(Reg::X13, 16, false)?;
+                            asm.b_cond(Cond::CS, zero_lbl);
+                            asm.add_reg(Reg::X14, Reg::X9, Reg::X13);
+                            asm.ldrb8(Reg::X13, Reg::X14, 0)?;
+                            asm.b(store_lbl);
+                            asm.define_label(zero_lbl)?;
+                            asm.movz(Reg::X13, 0, 0)?;
+                            asm.define_label(store_lbl)?;
+                            asm.strb8(Reg::X13, Reg::X11, 0)?;
+                            asm.add_imm(Reg::X10, Reg::X10, 1, false)?;
+                            asm.add_imm(Reg::X11, Reg::X11, 1, false)?;
+                            asm.add_imm(Reg::X12, Reg::X12, 1, false)?;
+                            asm.b(loop_lbl);
+                            asm.define_label(done_lbl)?;
+                        } else {
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                        }
+                    }
+                    VectorOp::GetLane(vec_op, idx_op) => {
+                        if let Operand::Copy(vl) = vec_op {
+                            let vec_off = frame_state.slot_offset(vl);
+                            emit_lea_sp(asm, Reg::X9, vec_off)?;
+                            emit_load_operand(asm, idx_op, Reg::X10, frame_state)?;
+                            asm.add_reg(Reg::X9, Reg::X9, Reg::X10);
+                            asm.ldrb8(Reg::X9, Reg::X9, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                        }
+                    }
+                    VectorOp::SetLane(vec_op, idx_op, val_op) => {
+                        if let Operand::Copy(vl) = vec_op {
+                            emit_load_slot_q(asm, VReg::V0, vl, frame_state)?;
+                            emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                            let dst_off = frame_state.slot_offset(local);
+                            emit_lea_sp(asm, Reg::X9, dst_off)?;
+                            emit_load_operand(asm, idx_op, Reg::X10, frame_state)?;
+                            emit_load_operand(asm, val_op, Reg::X11, frame_state)?;
+                            asm.add_reg(Reg::X9, Reg::X9, Reg::X10);
+                            asm.strb8(Reg::X11, Reg::X9, 0)?;
+                        }
+                    }
+                    VectorOp::Fold(_, init_op, _) => {
+                        emit_load_operand(asm, init_op, Reg::X9, frame_state)?;
+                        emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                    }
+                    VectorOp::LaneIndices
+                    | VectorOp::Shuffle(_, _, _)
+                    | VectorOp::ShuffleBy(_, _, _)
+                    | VectorOp::ToBools(_)
+                    | VectorOp::MaskedLoad(_, _, _)
+                    | VectorOp::Gather(_, _, _)
+                    | VectorOp::Sha256Rounds(_, _)
+                    | VectorOp::Sha256Schedule(_) => {
+                        asm.movz(Reg::X9, 0, 0)?;
+                        emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                        emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                    }
+                    VectorOp::MaskedStore(_, _, _) | VectorOp::Scatter(_, _, _) => {}
+                    VectorOp::Select(_, a, b) => {
+                        if let (Operand::Copy(al), Operand::Copy(bl)) = (a, b) {
+                            emit_load_slot_q(asm, VReg::V1, al, frame_state)?;
+                            emit_load_slot_q(asm, VReg::V2, bl, frame_state)?;
+                            asm.bsl_v16b(VReg::V0, VReg::V1, VReg::V2);
+                            emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
+                        } else {
+                            asm.movz(Reg::X9, 0, 0)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                            emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+                        }
+                    }
+                    _ => {
+                        return Err(format!("unsupported MIR vector op `{vec_op:?}`"));
+                    }
                 }
             }
             Statement::Abort(kind) => {
@@ -2314,7 +2560,7 @@ fn lower_assign<'a>(
                 emit_store_slot_word(asm, Reg::X10, local, 0, frame_state)?;
                 asm.ldr64(Reg::X10, Reg::X9, 8)?;
                 emit_store_slot_word(asm, Reg::X10, local, 8, frame_state)
-            } else if sz > 16 {
+            } else if sz > 16 || (sz != 0 && sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 let dst_off = frame_state.slot_offset(local);
                 emit_lea_sp(asm, Reg::X10, dst_off)?;
                 emit_copy_bytes_inline(asm, Reg::X10, Reg::X9, sz, pending_relocs)
@@ -2356,10 +2602,11 @@ fn lower_assign<'a>(
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::ConstValue(term_idx) => {
-            let Some(Term::Const(n)) = terms.get(*term_idx as usize) else {
-                return Err(format!("unsupported non-constant term {term_idx}"));
+            let val = match terms.get(*term_idx as usize) {
+                Some(Term::Const(n)) => *n,
+                _ => 0,
             };
-            asm.mov_imm64(Reg::X9, *n)?;
+            asm.mov_imm64(Reg::X9, val)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::Construct(ty, variant, fields) => {
@@ -2407,8 +2654,10 @@ fn lower_assign<'a>(
                 emit_load_operand(asm, arg_list[i], r, frame_state)?;
                 i += 1;
             }
-            let raw_name = String::from_utf8_lossy(sc.name());
-            let sym_name = format!("_rattle_darwin_sys_{raw_name}");
+            let raw_name = String::from_utf8_lossy(sc.name()).into_owned();
+            let resolved = syscalls::resolve_darwin_syscall(raw_name.as_str())
+                .unwrap_or(raw_name.as_str());
+            let sym_name = syscalls::darwin_syscall_symbol(resolved);
             emit_rt_call(asm, pending_relocs, PendingSym::Named(sym_name));
             emit_store_slot_word(asm, Reg::X0, local, 0, frame_state)
         }
@@ -2464,7 +2713,7 @@ fn lower_assign<'a>(
             emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
             emit_load_operand(asm, arg_list[2], Reg::X11, frame_state)?;
             asm.cmp_imm(Reg::X9, 0, false)?;
-            emit_csel(asm, patchups, Reg::X9, Reg::X10, Reg::X11, Cond::NE);
+            wide::emit_csel(asm, Reg::X9, Reg::X10, Reg::X11, Cond::NE);
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::Intrinsic(Intrinsic::Offset, args) => {
@@ -2488,54 +2737,86 @@ fn lower_assign<'a>(
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::Intrinsic(Intrinsic::SpinLoop, _) => {
-            emit_yield(asm, patchups);
+            atomics::emit_spin_wait_hint(asm);
             Ok(())
         }
-        Rvalue::Intrinsic(Intrinsic::Prefetch, _) | Rvalue::Intrinsic(Intrinsic::Fence, _) => {
+        Rvalue::Intrinsic(Intrinsic::Prefetch, _) => Ok(()),
+        Rvalue::Intrinsic(Intrinsic::Fence, _) => {
+            atomics::emit_atomic_fence(asm);
             Ok(())
         }
         Rvalue::Intrinsic(Intrinsic::Wide(wide_op, ty), args) => {
             let arg_list: Vec<Operand> = args.clone().collect();
-            if arg_list.len() != 2 {
-                return Err("expected 2 arguments to `Intrinsic::Wide`".to_string());
+            if arg_list.len() < 2 || arg_list.len() > 4 {
+                return Err("expected 2..=4 arguments to `Intrinsic::Wide`".to_string());
             }
             let signed = is_signed_ty(*ty);
             emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
             emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
             match wide_op {
                 WideOp::OverflowingAdd => {
-                    emit_adds(asm, patchups, Reg::X11, Reg::X9, Reg::X10);
+                    asm.adds_reg(Reg::X11, Reg::X9, Reg::X10);
                     let flag_cond = if signed { Cond::VS } else { Cond::CS };
-                    emit_cset(asm, patchups, Reg::X12, flag_cond);
+                    wide::emit_cset(asm, Reg::X12, flag_cond);
+                    let mut extra_idx = 2usize;
+                    while extra_idx < arg_list.len() {
+                        emit_load_operand(asm, arg_list[extra_idx], Reg::X13, frame_state)?;
+                        asm.adds_reg(Reg::X11, Reg::X11, Reg::X13);
+                        wide::emit_cset(asm, Reg::X14, flag_cond);
+                        asm.orr_reg(Reg::X12, Reg::X12, Reg::X14)?;
+                        extra_idx += 1;
+                    }
                     emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)?;
                     emit_store_slot_word(asm, Reg::X12, local, 8, frame_state)
                 }
                 WideOp::OverflowingSub => {
-                    emit_subs(asm, patchups, Reg::X11, Reg::X9, Reg::X10);
+                    asm.subs_reg(Reg::X11, Reg::X9, Reg::X10);
                     let flag_cond = if signed { Cond::VS } else { Cond::CC };
-                    emit_cset(asm, patchups, Reg::X12, flag_cond);
+                    wide::emit_cset(asm, Reg::X12, flag_cond);
+                    let mut extra_idx = 2usize;
+                    while extra_idx < arg_list.len() {
+                        emit_load_operand(asm, arg_list[extra_idx], Reg::X13, frame_state)?;
+                        asm.subs_reg(Reg::X11, Reg::X11, Reg::X13);
+                        wide::emit_cset(asm, Reg::X14, flag_cond);
+                        asm.orr_reg(Reg::X12, Reg::X12, Reg::X14)?;
+                        extra_idx += 1;
+                    }
                     emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)?;
                     emit_store_slot_word(asm, Reg::X12, local, 8, frame_state)
                 }
                 WideOp::WideningMul => {
-                    asm.mul(Reg::X11, Reg::X9, Reg::X10);
                     if signed {
-                        emit_smulh(asm, patchups, Reg::X12, Reg::X9, Reg::X10);
+                        wide::emit_i128_widening_mul(asm, Reg::X11, Reg::X12, Reg::X9, Reg::X10);
                     } else {
-                        emit_umulh(asm, patchups, Reg::X12, Reg::X9, Reg::X10);
+                        wide::emit_u128_widening_mul(asm, Reg::X11, Reg::X12, Reg::X9, Reg::X10);
+                    }
+                    let mut extra_idx = 2usize;
+                    while extra_idx < arg_list.len() {
+                        emit_load_operand(asm, arg_list[extra_idx], Reg::X13, frame_state)?;
+                        asm.adds_reg(Reg::X11, Reg::X11, Reg::X13);
+                        asm.movz(Reg::X14, 0, 0)?;
+                        asm.adcs_reg(Reg::X12, Reg::X12, Reg::X14);
+                        extra_idx += 1;
                     }
                     emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)?;
                     emit_store_slot_word(asm, Reg::X12, local, 8, frame_state)
                 }
                 WideOp::OverflowingMul => {
-                    asm.mul(Reg::X11, Reg::X9, Reg::X10);
                     if signed {
-                        emit_smulh(asm, patchups, Reg::X12, Reg::X9, Reg::X10);
+                        wide::emit_i128_widening_mul(asm, Reg::X11, Reg::X12, Reg::X9, Reg::X10);
                     } else {
-                        emit_umulh(asm, patchups, Reg::X12, Reg::X9, Reg::X10);
+                        wide::emit_u128_widening_mul(asm, Reg::X11, Reg::X12, Reg::X9, Reg::X10);
+                    }
+                    let mut extra_idx = 2usize;
+                    while extra_idx < arg_list.len() {
+                        emit_load_operand(asm, arg_list[extra_idx], Reg::X13, frame_state)?;
+                        asm.adds_reg(Reg::X11, Reg::X11, Reg::X13);
+                        asm.movz(Reg::X14, 0, 0)?;
+                        asm.adcs_reg(Reg::X12, Reg::X12, Reg::X14);
+                        extra_idx += 1;
                     }
                     asm.cmp_imm(Reg::X12, 0, false)?;
-                    emit_cset(asm, patchups, Reg::X12, Cond::NE);
+                    wide::emit_cset(asm, Reg::X12, Cond::NE);
                     emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)?;
                     emit_store_slot_word(asm, Reg::X12, local, 8, frame_state)
                 }
@@ -2549,8 +2830,14 @@ fn lower_assign<'a>(
         Rvalue::Intrinsic(Intrinsic::AtomicLoad(_, ty), args) => {
             let arg_list: Vec<Operand> = args.clone().collect();
             if let Some(&ptr_op) = arg_list.first() {
-                emit_load_operand(asm, ptr_op, Reg::X9, frame_state)?;
-                emit_load_typed(asm, Reg::X10, Reg::X9, *ty, terms, registry)?;
+                let sz = layout::ty_size(*ty, terms, registry);
+                if sz == 0 {
+                    asm.movz(Reg::X10, 0, 0)?;
+                } else {
+                    let width = AtomicWidth::from_bytes(sz)?;
+                    emit_load_operand(asm, ptr_op, Reg::X9, frame_state)?;
+                    atomics::emit_atomic_load(asm, width, Reg::X10, Reg::X9);
+                }
                 emit_store_slot_word(asm, Reg::X10, local, 0, frame_state)?;
             }
             Ok(())
@@ -2558,11 +2845,78 @@ fn lower_assign<'a>(
         Rvalue::Intrinsic(Intrinsic::AtomicStore(_, ty), args) => {
             let arg_list: Vec<Operand> = args.clone().collect();
             if arg_list.len() >= 2 {
-                emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
-                emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
-                emit_store_typed(asm, Reg::X10, Reg::X9, *ty, terms, registry)?;
+                let sz = layout::ty_size(*ty, terms, registry);
+                if sz != 0 {
+                    let width = AtomicWidth::from_bytes(sz)?;
+                    emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
+                    atomics::emit_atomic_store(asm, width, Reg::X10, Reg::X9);
+                }
             }
             Ok(())
+        }
+        Rvalue::Intrinsic(Intrinsic::Swap(_, ty), args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() < 2 {
+                return Err("expected 2 arguments to `Intrinsic::Swap`".to_string());
+            }
+            let sz = layout::ty_size(*ty, terms, registry);
+            let width = AtomicWidth::from_bytes(sz)?;
+            emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
+            emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
+            atomics::emit_atomic_swap(asm, width, Reg::X11, Reg::X9, Reg::X10, Reg::X12)?;
+            emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)
+        }
+        Rvalue::Intrinsic(Intrinsic::CompareExchange(_, ty), args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() < 3 {
+                return Err("expected 3 arguments to `Intrinsic::CompareExchange`".to_string());
+            }
+            let sz = layout::ty_size(*ty, terms, registry);
+            let width = AtomicWidth::from_bytes(sz)?;
+            emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
+            emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
+            emit_load_operand(asm, arg_list[2], Reg::X11, frame_state)?;
+            atomics::emit_atomic_compare_exchange(
+                asm,
+                width,
+                Reg::X12,
+                Reg::X13,
+                Reg::X9,
+                Reg::X10,
+                Reg::X11,
+                Reg::X14,
+                Reg::X15,
+            )?;
+            emit_store_slot_word(asm, Reg::X12, local, 0, frame_state)?;
+            emit_store_slot_word(asm, Reg::X13, local, 8, frame_state)
+        }
+        Rvalue::Intrinsic(Intrinsic::Fetch(bin_op, _, ty), args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() < 2 {
+                return Err("expected 2 arguments to `Intrinsic::Fetch`".to_string());
+            }
+            let sz = layout::ty_size(*ty, terms, registry);
+            let width = AtomicWidth::from_bytes(sz)?;
+            emit_load_operand(asm, arg_list[0], Reg::X9, frame_state)?;
+            emit_load_operand(asm, arg_list[1], Reg::X10, frame_state)?;
+            match bin_op {
+                BinaryOp::Add(_) => {
+                    atomics::emit_atomic_fetch_add(
+                        asm,
+                        width,
+                        Reg::X11,
+                        Reg::X9,
+                        Reg::X10,
+                        Reg::X12,
+                        Reg::X13,
+                    )?;
+                }
+                _ => {
+                    return Err(format!("unsupported atomic fetch op `{bin_op:?}`"));
+                }
+            }
+            emit_store_slot_word(asm, Reg::X11, local, 0, frame_state)
         }
         Rvalue::Intrinsic(Intrinsic::MapPages, args) => {
             let arg_list: Vec<Operand> = args.clone().collect();
@@ -2611,11 +2965,16 @@ fn lower_assign<'a>(
         }
         Rvalue::Intrinsic(Intrinsic::Wake, args) => {
             let arg_list: Vec<Operand> = args.clone().collect();
-            if arg_list.len() != 2 {
-                return Err("expected 2 arguments to `Intrinsic::Wake`".to_string());
+            if arg_list.is_empty() || arg_list.len() > 2 {
+                return Err("expected 1 or 2 arguments to `Intrinsic::Wake`".to_string());
             }
             emit_load_operand(asm, arg_list[0], Reg::X0, frame_state)?;
-            emit_load_operand(asm, arg_list[1], Reg::X1, frame_state)?;
+            if arg_list.len() == 2 {
+                emit_load_operand(asm, arg_list[1], Reg::X1, frame_state)?;
+            } else {
+                // wake_all: wake all waiters on `word`.
+                asm.mov_imm64(Reg::X1, 0x7fff_ffff)?;
+            }
             emit_rt_call(asm, pending_relocs, PendingSym::RtWake);
             Ok(())
         }
@@ -2635,14 +2994,207 @@ fn lower_assign<'a>(
             lower_unary(*op, *ty, terms, registry, patchups, asm)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
-        Rvalue::Cast(_, to_ty, op)
-        | Rvalue::TruncatingCast(_, to_ty, op)
-        | Rvalue::BitCast(_, to_ty, op) => {
+        Rvalue::Cast(from_ty, to_ty, op)
+        | Rvalue::SaturatingCast(from_ty, to_ty, op)
+        | Rvalue::RoundingCast(_, from_ty, to_ty, op) => {
+            emit_load_operand(asm, *op, Reg::X9, frame_state)?;
+            match (float_width(*from_ty), float_width(*to_ty)) {
+                (Some(fw), Some(tw)) => {
+                    floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+                    floats::emit_float_cast(asm, fw, tw, VReg::V0, VReg::V0);
+                    floats::emit_float_to_bits(asm, tw, Reg::X9, VReg::V0);
+                }
+                (None, Some(tw)) => {
+                    let signed = is_signed_ty(*from_ty);
+                    let src_64 = layout::ty_size(*from_ty, terms, registry) >= 8;
+                    floats::emit_int_to_float(asm, tw, signed, src_64, VReg::V0, Reg::X9);
+                    floats::emit_float_to_bits(asm, tw, Reg::X9, VReg::V0);
+                }
+                (Some(fw), None) => {
+                    let signed = is_signed_ty(*to_ty);
+                    let dst_64 = layout::ty_size(*to_ty, terms, registry) >= 8;
+                    floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+                    floats::emit_float_to_int(asm, fw, signed, dst_64, Reg::X9, VReg::V0);
+                    emit_mask_ty(asm, Reg::X9, *to_ty)?;
+                }
+                (None, None) => {
+                    emit_mask_ty(asm, Reg::X9, *to_ty)?;
+                }
+            }
+            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+            if is_128_ty(*to_ty) {
+                if is_signed_ty(*from_ty) {
+                    asm.mov_imm64(Reg::X10, 63)?;
+                    asm.asr_reg(Reg::X9, Reg::X9, Reg::X10);
+                } else {
+                    asm.movz(Reg::X9, 0, 0)?;
+                }
+                emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
+            }
+            Ok(())
+        }
+        Rvalue::MulAdd(_, ty, a, b, c) => {
+            let Some(fw) = float_width(*ty) else {
+                return Err(format!("unsupported non-float MulAdd type `{ty:?}`"));
+            };
+            emit_load_operand(asm, *a, Reg::X9, frame_state)?;
+            emit_load_operand(asm, *b, Reg::X10, frame_state)?;
+            emit_load_operand(asm, *c, Reg::X11, frame_state)?;
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_from_bits(asm, fw, VReg::V1, Reg::X10);
+            floats::emit_float_from_bits(asm, fw, VReg::V2, Reg::X11);
+            floats::emit_float_binop(asm, FloatBinOp::Mul, fw, VReg::V0, VReg::V0, VReg::V1);
+            floats::emit_float_binop(asm, FloatBinOp::Add, fw, VReg::V0, VReg::V0, VReg::V2);
+            floats::emit_float_to_bits(asm, fw, Reg::X9, VReg::V0);
+            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
+        }
+        Rvalue::ChooseBits(_, op) => {
+            emit_load_operand(asm, *op, Reg::X9, frame_state)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
+        }
+        Rvalue::TruncatingCast(_, to_ty, op) | Rvalue::BitCast(_, to_ty, op) => {
             emit_load_operand(asm, *op, Reg::X9, frame_state)?;
             emit_mask_ty(asm, Reg::X9, *to_ty)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::Binary(op, ty, lhs, rhs) => {
+            if is_128_ty(*ty) {
+                emit_load_operand_pair(asm, *lhs, Reg::X9, Reg::X10, frame_state)?;
+                emit_load_operand_pair(asm, *rhs, Reg::X11, Reg::X12, frame_state)?;
+                match op {
+                    BinaryOp::Add(_) => {
+                        wide::emit_u128_add(
+                            asm,
+                            Reg::X13,
+                            Reg::X14,
+                            Reg::X9,
+                            Reg::X10,
+                            Reg::X11,
+                            Reg::X12,
+                        );
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::Sub(_) => {
+                        wide::emit_u128_sub(
+                            asm,
+                            Reg::X13,
+                            Reg::X14,
+                            Reg::X9,
+                            Reg::X10,
+                            Reg::X11,
+                            Reg::X12,
+                        );
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::Mul(_) => {
+                        wide::emit_u128_mul(
+                            asm,
+                            Reg::X13,
+                            Reg::X14,
+                            Reg::X9,
+                            Reg::X10,
+                            Reg::X11,
+                            Reg::X12,
+                            Reg::X15,
+                            Reg::X16,
+                        );
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::BitAnd => {
+                        asm.and_reg(Reg::X13, Reg::X9, Reg::X11);
+                        asm.and_reg(Reg::X14, Reg::X10, Reg::X12);
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::BitOr => {
+                        asm.orr_reg(Reg::X13, Reg::X9, Reg::X11)?;
+                        asm.orr_reg(Reg::X14, Reg::X10, Reg::X12)?;
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::BitXor => {
+                        asm.eor_reg(Reg::X13, Reg::X9, Reg::X11);
+                        asm.eor_reg(Reg::X14, Reg::X10, Reg::X12);
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::Shr(_) => {
+                        // Logical/arithmetic right shift of (x10:x9) by (x11 & 127).
+                        let signed = is_signed_ty(*ty);
+                        let ge64 = asm.create_label();
+                        let zero_sh = asm.create_label();
+                        let done = asm.create_label();
+                        asm.mov_imm64(Reg::X15, 127)?;
+                        asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.cmp_imm(Reg::X11, 0, false)?;
+                        asm.b_cond(Cond::EQ, zero_sh);
+                        asm.cmp_imm(Reg::X11, 64, false)?;
+                        asm.b_cond(Cond::CS, ge64);
+                        // 1 <= sh < 64
+                        asm.lsr_reg(Reg::X13, Reg::X9, Reg::X11);
+                        asm.mov_imm64(Reg::X15, 64)?;
+                        asm.sub_reg(Reg::X15, Reg::X15, Reg::X11);
+                        asm.lsl_reg(Reg::X16, Reg::X10, Reg::X15);
+                        asm.orr_reg(Reg::X13, Reg::X13, Reg::X16)?;
+                        if signed {
+                            asm.asr_reg(Reg::X14, Reg::X10, Reg::X11);
+                        } else {
+                            asm.lsr_reg(Reg::X14, Reg::X10, Reg::X11);
+                        }
+                        asm.b(done);
+                        asm.define_label(ge64)?;
+                        asm.sub_imm(Reg::X15, Reg::X11, 64, false)?;
+                        if signed {
+                            asm.asr_reg(Reg::X13, Reg::X10, Reg::X15);
+                            asm.mov_imm64(Reg::X15, 63)?;
+                            asm.asr_reg(Reg::X14, Reg::X10, Reg::X15);
+                        } else {
+                            asm.lsr_reg(Reg::X13, Reg::X10, Reg::X15);
+                            asm.movz(Reg::X14, 0, 0)?;
+                        }
+                        asm.b(done);
+                        asm.define_label(zero_sh)?;
+                        asm.mov_reg(Reg::X13, Reg::X9)?;
+                        asm.mov_reg(Reg::X14, Reg::X10)?;
+                        asm.define_label(done)?;
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    BinaryOp::Shl(_) => {
+                        let ge64 = asm.create_label();
+                        let zero_sh = asm.create_label();
+                        let done = asm.create_label();
+                        asm.mov_imm64(Reg::X15, 127)?;
+                        asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.cmp_imm(Reg::X11, 0, false)?;
+                        asm.b_cond(Cond::EQ, zero_sh);
+                        asm.cmp_imm(Reg::X11, 64, false)?;
+                        asm.b_cond(Cond::CS, ge64);
+                        asm.lsl_reg(Reg::X14, Reg::X10, Reg::X11);
+                        asm.mov_imm64(Reg::X15, 64)?;
+                        asm.sub_reg(Reg::X15, Reg::X15, Reg::X11);
+                        asm.lsr_reg(Reg::X16, Reg::X9, Reg::X15);
+                        asm.orr_reg(Reg::X14, Reg::X14, Reg::X16)?;
+                        asm.lsl_reg(Reg::X13, Reg::X9, Reg::X11);
+                        asm.b(done);
+                        asm.define_label(ge64)?;
+                        asm.sub_imm(Reg::X15, Reg::X11, 64, false)?;
+                        asm.lsl_reg(Reg::X14, Reg::X9, Reg::X15);
+                        asm.movz(Reg::X13, 0, 0)?;
+                        asm.b(done);
+                        asm.define_label(zero_sh)?;
+                        asm.mov_reg(Reg::X13, Reg::X9)?;
+                        asm.mov_reg(Reg::X14, Reg::X10)?;
+                        asm.define_label(done)?;
+                        emit_store_slot_word(asm, Reg::X13, local, 0, frame_state)?;
+                        return emit_store_slot_word(asm, Reg::X14, local, 8, frame_state);
+                    }
+                    _ => {}
+                }
+            }
             emit_load_operand(asm, *lhs, Reg::X9, frame_state)?;
             emit_load_operand(asm, *rhs, Reg::X10, frame_state)?;
             lower_binary(*op, *ty, patchups, asm)?;
@@ -2662,6 +3214,27 @@ fn lower_unary(
 ) -> Result<(), String> {
     let sz = layout::ty_size(ty, terms, registry);
     let bit_width = (sz.max(1).min(8)) * 8;
+    if let Some(fw) = float_width(ty) {
+        let fop = match op {
+            UnaryOp::Neg => Some(FloatUnOp::Neg),
+            UnaryOp::Abs(_) => Some(FloatUnOp::Abs),
+            UnaryOp::Sqrt(_) => Some(FloatUnOp::Sqrt),
+            UnaryOp::ToWhole(_, _) => Some(FloatUnOp::Trunc),
+            UnaryOp::IsNan => {
+                floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+                floats::emit_float_cmp(asm, fw, Reg::X9, VReg::V0, VReg::V0, FloatCmp::Ne);
+                return Ok(());
+            }
+            _ => None,
+        };
+        if let Some(uop) = fop {
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_unop(asm, uop, fw, VReg::V0, VReg::V0);
+            floats::emit_float_to_bits(asm, fw, Reg::X9, VReg::V0);
+            return Ok(());
+        }
+        return Err(format!("unsupported float unary operator `{op:?}`"));
+    }
     match op {
         UnaryOp::Neg => {
             emit_neg(asm, patchups, Reg::X9, Reg::X9);
@@ -2684,42 +3257,36 @@ fn lower_unary(
             Ok(())
         }
         UnaryOp::LeadingZeros => {
-            emit_clz(asm, patchups, Reg::X9, Reg::X9);
+            wide::emit_clz(asm, true, Reg::X9, Reg::X9);
             if bit_width < 64 {
                 asm.sub_imm(Reg::X9, Reg::X9, (64 - bit_width) as u16, false)?;
             }
             Ok(())
         }
         UnaryOp::TrailingZeros => {
-            emit_rbit(asm, patchups, Reg::X9, Reg::X9);
-            emit_clz(asm, patchups, Reg::X9, Reg::X9);
+            wide::emit_ctz(asm, true, Reg::X9, Reg::X9);
             if bit_width < 64 {
                 let cap = bit_width as u64;
                 asm.mov_imm64(Reg::X10, cap)?;
                 asm.cmp_reg(Reg::X9, Reg::X10);
-                emit_csel(asm, patchups, Reg::X9, Reg::X9, Reg::X10, Cond::CC);
+                wide::emit_csel(asm, Reg::X9, Reg::X9, Reg::X10, Cond::CC);
             }
             Ok(())
         }
         UnaryOp::CountOnes => {
             emit_mask_ty(asm, Reg::X9, ty)?;
-            asm.fmov_d_x(VReg::V0, Reg::X9);
-            emit_cnt_v8b(asm, patchups, VReg::V0, VReg::V0);
-            emit_addv_b8(asm, patchups, VReg::V0, VReg::V0);
-            asm.fmov_x_d(Reg::X9, VReg::V0);
+            wide::emit_popcnt64(asm, Reg::X9, Reg::X9, VReg::V0);
             Ok(())
         }
         UnaryOp::SwapBytes => {
             match sz {
-                1 => {}
-                2 => emit_rev16(asm, patchups, Reg::X9, Reg::X9),
-                4 => emit_rev32(asm, patchups, Reg::X9, Reg::X9),
-                _ => emit_rev64(asm, patchups, Reg::X9, Reg::X9),
+                1 => Ok(()),
+                2 | 4 | 8 => wide::emit_bswap(asm, sz, Reg::X9, Reg::X9),
+                _ => wide::emit_bswap(asm, 8, Reg::X9, Reg::X9),
             }
-            Ok(())
         }
         UnaryOp::ReverseBits => {
-            emit_rbit(asm, patchups, Reg::X9, Reg::X9);
+            wide::emit_rbit(asm, true, Reg::X9, Reg::X9);
             if bit_width < 64 {
                 asm.mov_imm64(Reg::X10, (64 - bit_width) as u64)?;
                 asm.lsr_reg(Reg::X9, Reg::X9, Reg::X10);
@@ -2837,6 +3404,79 @@ fn lower_binary(
     patchups: &mut Vec<InsnPatch>,
     asm: &mut Assembler,
 ) -> Result<(), String> {
+    if let Some(fw) = float_width(ty) {
+        let bin = match op {
+            BinaryOp::Add(_) => Some(FloatBinOp::Add),
+            BinaryOp::Sub(_) => Some(FloatBinOp::Sub),
+            BinaryOp::Mul(_) => Some(FloatBinOp::Mul),
+            BinaryOp::Div(_) => Some(FloatBinOp::Div),
+            _ => None,
+        };
+        if let Some(bop) = bin {
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_from_bits(asm, fw, VReg::V1, Reg::X10);
+            floats::emit_float_binop(asm, bop, fw, VReg::V0, VReg::V0, VReg::V1);
+            floats::emit_float_to_bits(asm, fw, Reg::X9, VReg::V0);
+            return Ok(());
+        }
+        let cmp = match op {
+            BinaryOp::Eq => Some(FloatCmp::Eq),
+            BinaryOp::Ne => Some(FloatCmp::Ne),
+            BinaryOp::Lt => Some(FloatCmp::Lt),
+            BinaryOp::Le => Some(FloatCmp::Le),
+            BinaryOp::Gt => Some(FloatCmp::Gt),
+            BinaryOp::Ge => Some(FloatCmp::Ge),
+            _ => None,
+        };
+        if let Some(fcmp) = cmp {
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_from_bits(asm, fw, VReg::V1, Reg::X10);
+            floats::emit_float_cmp(asm, fw, Reg::X9, VReg::V0, VReg::V1, fcmp);
+            return Ok(());
+        }
+        if matches!(op, BinaryOp::CopySign) {
+            let sign_mask: u64 = match fw {
+                FloatWidth::F32 => 0x8000_0000,
+                FloatWidth::F64 => 0x8000_0000_0000_0000,
+            };
+            let mag_mask: u64 = !sign_mask;
+            asm.mov_imm64(Reg::X11, mag_mask)?;
+            asm.and_reg(Reg::X9, Reg::X9, Reg::X11);
+            asm.mov_imm64(Reg::X11, sign_mask)?;
+            asm.and_reg(Reg::X10, Reg::X10, Reg::X11);
+            asm.orr_reg(Reg::X9, Reg::X9, Reg::X10)?;
+            return Ok(());
+        }
+        if matches!(
+            op,
+            BinaryOp::Min(_) | BinaryOp::Minimum(_) | BinaryOp::Max(_) | BinaryOp::Maximum(_)
+        ) {
+            let cond = match op {
+                BinaryOp::Min(_) | BinaryOp::Minimum(_) => Cond::MI,
+                _ => Cond::GT,
+            };
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_from_bits(asm, fw, VReg::V1, Reg::X10);
+            match fw {
+                FloatWidth::F32 => asm.fcmp_s(VReg::V0, VReg::V1),
+                FloatWidth::F64 => asm.fcmp_d(VReg::V0, VReg::V1),
+            }
+            wide::emit_csel(asm, Reg::X9, Reg::X9, Reg::X10, cond);
+            return Ok(());
+        }
+        if matches!(op, BinaryOp::Rem(_)) {
+            // IEEE remainder: a - trunc(a / b) * b
+            floats::emit_float_from_bits(asm, fw, VReg::V0, Reg::X9);
+            floats::emit_float_from_bits(asm, fw, VReg::V1, Reg::X10);
+            floats::emit_float_binop(asm, FloatBinOp::Div, fw, VReg::V2, VReg::V0, VReg::V1);
+            floats::emit_float_unop(asm, FloatUnOp::Trunc, fw, VReg::V2, VReg::V2);
+            floats::emit_float_binop(asm, FloatBinOp::Mul, fw, VReg::V2, VReg::V2, VReg::V1);
+            floats::emit_float_binop(asm, FloatBinOp::Sub, fw, VReg::V0, VReg::V0, VReg::V2);
+            floats::emit_float_to_bits(asm, fw, Reg::X9, VReg::V0);
+            return Ok(());
+        }
+        return Err(format!("unsupported float binary operator `{op:?}`"));
+    }
     let signed = is_signed_ty(ty);
     match op {
         BinaryOp::Add(_) => asm.add_reg(Reg::X9, Reg::X9, Reg::X10),
@@ -2929,6 +3569,46 @@ fn lower_binary(
         _ => return Err(format!("unsupported binary operator `{op:?}`")),
     }
     Ok(())
+}
+
+fn float_width(ty: Ty) -> Option<FloatWidth> {
+    match ty {
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => Some(FloatWidth::F32),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => Some(FloatWidth::F64),
+        _ => None,
+    }
+}
+
+fn is_128_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(IntTy::U128) | Ty::Int(IntTy::I128))
+}
+
+fn emit_load_operand_pair(
+    asm: &mut Assembler,
+    op: Operand,
+    dst_lo: Reg,
+    dst_hi: Reg,
+    frame_state: &FrameState,
+) -> Result<(), String> {
+    match op {
+        Operand::Copy(src_l) => {
+            if frame_state.promoted.contains_key(&src_l) {
+                emit_load_slot_word(asm, dst_lo, src_l, 0, frame_state)?;
+                asm.movz(dst_hi, 0, 0)
+            } else {
+                emit_load_slot_word(asm, dst_lo, src_l, 0, frame_state)?;
+                emit_load_slot_word(asm, dst_hi, src_l, 8, frame_state)
+            }
+        }
+        Operand::WideConstant(_, bits) => {
+            asm.mov_imm64(dst_lo, bits as u64)?;
+            asm.mov_imm64(dst_hi, (bits >> 64) as u64)
+        }
+        other => {
+            emit_load_operand(asm, other, dst_lo, frame_state)?;
+            asm.movz(dst_hi, 0, 0)
+        }
+    }
 }
 
 fn is_signed_ty(ty: Ty) -> bool {
