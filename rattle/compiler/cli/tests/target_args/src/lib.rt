@@ -1,0 +1,76 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use cli::arguments::{Arguments, parse_target};
+use resolve::BuildTarget;
+
+fn args(words: &[&str]) -> Vec<String> {
+    words.iter().map(|s| String::from(*s)).collect()
+}
+
+#[test]
+fn parse_target_valid_and_invalid() {
+    assert_eq!(parse_target("x86_64-linux"), Ok(BuildTarget::X64Linux));
+    assert_eq!(parse_target("aarch64-linux"), Ok(BuildTarget::Aarch64Linux));
+    assert_eq!(
+        parse_target("aarch64-apple-darwin"),
+        Ok(BuildTarget::Aarch64Darwin)
+    );
+    let err = parse_target("riscv64-linux").expect_err("unknown target rejected");
+    assert!(err.contains("unknown target `riscv64-linux`"), "unexpected error: {err}");
+}
+
+#[test]
+fn arguments_target_default_and_flag() {
+    let default_words = args(&["mir", "--crate-name", "app", "--output", "out.rtm", "src/lib.rt"]);
+    let default_parsed = Arguments::parse(&default_words).expect("default args parse");
+    assert_eq!(default_parsed.target, BuildTarget::X64Linux);
+
+    let darwin_words = args(&[
+        "build",
+        "--unproved",
+        "--crate-name",
+        "app",
+        "--output",
+        "out",
+        "--target",
+        "aarch64-apple-darwin",
+        "app=src/lib.rt",
+    ]);
+    let darwin_parsed = Arguments::parse(&darwin_words).expect("darwin args parse");
+    assert_eq!(darwin_parsed.target, BuildTarget::Aarch64Darwin);
+
+    let linux_arm_words = args(&[
+        "build",
+        "--unproved",
+        "--crate-name",
+        "app",
+        "--output",
+        "out",
+        "--target",
+        "aarch64-linux",
+        "app=src/lib.rt",
+    ]);
+    let linux_arm_parsed = Arguments::parse(&linux_arm_words).expect("aarch64-linux args parse");
+    assert_eq!(linux_arm_parsed.target, BuildTarget::Aarch64Linux);
+
+    let bad_words = args(&[
+        "build",
+        "--unproved",
+        "--crate-name",
+        "app",
+        "--output",
+        "out",
+        "--target",
+        "sparc-solaris",
+        "app=src/lib.rt",
+    ]);
+    let err = match Arguments::parse(&bad_words) {
+        Ok(_) => panic!("invalid target must fail"),
+        Err(msg) => msg,
+    };
+    assert!(err.contains("unknown target `sparc-solaris`"), "unexpected error: {err}");
+}

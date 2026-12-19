@@ -5,6 +5,7 @@
 
 use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
+use resolve::BuildTarget;
 use runtime::RuntimeConfig;
 
 pub const USAGE: &str = "\
@@ -44,6 +45,8 @@ options:
   --library-crates NAME,... the crates that are the standard library's, and so can declare
                             intrinsics, system calls and lang items; a step needs the
                             contracts of each that is below it, even indirectly
+  --target TRIPLE           the build target: x86_64-linux (default), aarch64-linux or
+                            aarch64-apple-darwin
   --feature CRATE/NAME      make `cfg(feature = \"NAME\")` hold in that crate's `.rs` files
   --no-debug-assertions CRATE
                             make `cfg(debug_assertions)` fail in that crate's `.rs` files, and
@@ -182,6 +185,7 @@ pub enum Level {
 pub struct Arguments<'a> {
     pub step: Step,
     pub crate_name: &'a str,
+    pub target: BuildTarget,
     pub library_crates: Vec<&'a str>,
     /// Each with its crate's name first.
     features: Vec<(&'a str, &'a str)>,
@@ -240,6 +244,7 @@ impl<'a> Arguments<'a> {
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |word| word.as_str()))?,
             crate_name: "",
+            target: BuildTarget::X64Linux,
             library_crates: Vec::new(),
             features: Vec::new(),
             variables: Vec::new(),
@@ -581,6 +586,7 @@ impl<'a> Arguments<'a> {
     fn set(&mut self, option: &str, value: &'a str) -> Result<(), String> {
         match option {
             "--crate-name" => self.crate_name = parse_name(value)?,
+            "--target" => self.target = parse_target(value)?,
             "--library-crates" => self.library_crates = parse_names(value)?,
             "--feature" => self.features.push(parse_feature(value)?),
             "--no-debug-assertions" => self.without_debug_assertions.push(parse_name(value)?),
@@ -685,6 +691,18 @@ fn is_of_a_built_crate(path: &str) -> bool {
         path.rsplit_once('.'),
         Some((_, "rti" | "rtc" | "rto" | "rtg" | "rts" | "rtb"))
     )
+}
+
+/// Parses a `--target` triple into a [`BuildTarget`].
+pub fn parse_target(word: &str) -> Result<BuildTarget, String> {
+    match word {
+        "x86_64-linux" => Ok(BuildTarget::X64Linux),
+        "aarch64-linux" => Ok(BuildTarget::Aarch64Linux),
+        "aarch64-apple-darwin" => Ok(BuildTarget::Aarch64Darwin),
+        _ => Err(format!(
+            "error: unknown target `{word}`; expected `x86_64-linux`, `aarch64-linux` or `aarch64-apple-darwin`"
+        )),
+    }
 }
 
 pub fn name_and_path(word: &str) -> Result<(&str, &str), String> {

@@ -1,0 +1,63 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `--target` / `Session::with_target` / `Session::set_target` and `UnsupportedTarget` checks.
+
+use driver::Session;
+use engine::Mode;
+use files::Memory;
+use limits::{CompilationConfig, EffortConfig};
+use pool::Pool;
+use resolve::BuildTarget;
+
+fn new_session() -> Session {
+    Session::new(
+        Mode::OneShot,
+        "app",
+        CompilationConfig::default(),
+        EffortConfig::default(),
+        Vec::new(),
+        &[],
+    )
+}
+
+#[test]
+fn session_defaults_to_x64_linux() {
+    let session = new_session();
+    assert_eq!(session.target(), BuildTarget::X64Linux);
+}
+
+#[test]
+fn session_with_target_and_set_target() {
+    let mut session = new_session().with_target(BuildTarget::Aarch64Darwin);
+    assert_eq!(session.target(), BuildTarget::Aarch64Darwin);
+    session.set_target(BuildTarget::Aarch64Linux);
+    assert_eq!(session.target(), BuildTarget::Aarch64Linux);
+}
+
+#[test]
+fn object_rejects_unsupported_target() {
+    let mut files = Memory::new();
+    files.insert("src/lib.rt", b"#![targets(\"x86_64-linux\")] pub fn f() {}".to_vec());
+    let pool = Pool::new(1);
+    let mut session = new_session().with_target(BuildTarget::Aarch64Darwin);
+    session.load(&files, "src/lib.rt", &pool).expect("loads");
+    let err = match session.object(&pool) {
+        Ok(_) => panic!("target unsupported"),
+        Err(errors) => format!("{errors:?}"),
+    };
+    assert!(err.contains("UnsupportedTarget"), "unexpected error: {err}");
+}
+
+#[test]
+fn object_accepts_declared_target() {
+    let mut files = Memory::new();
+    files.insert(
+        "src/lib.rt",
+        b"#![targets(\"x86_64-linux\", \"aarch64-apple-darwin\")] pub fn f() {}".to_vec(),
+    );
+    let pool = Pool::new(1);
+    let mut session = new_session().with_target(BuildTarget::Aarch64Darwin);
+    session.load(&files, "src/lib.rt", &pool).expect("loads");
+    session.object(&pool).expect("target declared and accepted");
+}

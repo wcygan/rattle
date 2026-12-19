@@ -1,0 +1,20 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "target_args",
+    proved = False,
+    deps = [
+        "//compiler/cli",
+        "//compiler/resolve",
+        "//library/std",
+    ],
+)
+
+rattle_test(
+    name = "target_args_run",
+    crate = ":target_args",
+    proved = False,
+)

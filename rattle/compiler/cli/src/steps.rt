@@ -445,6 +445,7 @@ fn load(
     session.set_edition(arguments.edition_of(arguments.crate_name));
     session.set_variables(arguments.variables_of(arguments.crate_name));
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
+    session.set_target(arguments.target);
     let mut outcome = session.load(&Disk, root, pool);
     if outcome.is_ok() {
         outcome = session.load_asked(&Disk, root, pool);
