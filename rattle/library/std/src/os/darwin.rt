@@ -1,7 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Constants, struct layouts, and ABI notes for AArch64 Darwin (`aarch64-apple-darwin`).
+//! Constants, struct layouts, ABI notes, and translation helpers for
+//! AArch64 Darwin (`aarch64-apple-darwin`).
 //!
 //! All struct sizes, field offsets, and constants in this module are verified
 //! against the macOS arm64 SDK headers (`__DARWIN_64_BIT_INO_T = 1`).
@@ -42,6 +43,8 @@
 //! Narrow integer arguments (`i8`/`u8`/`i16`/`u16`) must be sign- or
 //! zero-extended to 32 bits by the caller under Apple AAPCS64.
 
+use crate::io::ErrorKind;
+
 /// Size of Darwin `struct stat` (with `__DARWIN_64_BIT_INO_T = 1`).
 pub const STAT_BYTES: usize = 144;
 pub const STAT_DEV_OFFSET: usize = 0; // i32 (4 bytes)
@@ -71,6 +74,11 @@ pub const STAT_QSPARE_OFFSET: usize = 128; // [i64; 2] (16 bytes)
 pub const TIMESPEC_BYTES: usize = 16;
 pub const TIMESPEC_SEC_OFFSET: usize = 0; // i64 (8 bytes)
 pub const TIMESPEC_NSEC_OFFSET: usize = 8; // i64 (8 bytes)
+
+/// Darwin clock identifiers (`<time.h>`).
+pub const CLOCK_REALTIME: u32 = 0;
+pub const CLOCK_MONOTONIC: u32 = 6;
+pub const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Size of Darwin `struct kevent` (32 bytes, 4-byte aligned on arm64).
 pub const KEVENT_BYTES: usize = 32;
@@ -128,6 +136,7 @@ pub const EALREADY: i32 = 37;
 pub const ENOTSOCK: i32 = 38;
 pub const EMSGSIZE: i32 = 40;
 pub const EPROTONOSUPPORT: i32 = 43;
+pub const ENOTSUP: i32 = 45;
 pub const EADDRINUSE: i32 = 48;
 pub const EADDRNOTAVAIL: i32 = 49;
 pub const ENETDOWN: i32 = 50;
@@ -143,7 +152,10 @@ pub const ELOOP: i32 = 62;
 pub const ENAMETOOLONG: i32 = 63;
 pub const EHOSTUNREACH: i32 = 65;
 pub const ENOTEMPTY: i32 = 66;
+pub const EDQUOT: i32 = 69;
+pub const ESTALE: i32 = 70;
 pub const ENOSYS: i32 = 78;
+pub const EOVERFLOW: i32 = 84;
 pub const ECANCELED: i32 = 89;
 
 /// Darwin socket constants (`<sys/socket.h>`, `<netinet/in.h>`, `<netinet/tcp.h>`).
@@ -194,6 +206,60 @@ pub const EV_CLEAR: u16 = 0x0020;
 pub const EV_ERROR: u16 = 0x4000;
 pub const EV_EOF: u16 = 0x8000;
 
+/// Maps a Darwin `errno` value to `std::io::ErrorKind`.
+pub fn errno_to_kind(code: i32) -> ErrorKind {
+    match code {
+        1 => ErrorKind::PermissionDenied,     // EPERM
+        2 => ErrorKind::NotFound,             // ENOENT
+        4 => ErrorKind::Interrupted,          // EINTR
+        7 => ErrorKind::ArgumentListTooLong,  // E2BIG
+        11 => ErrorKind::Deadlock,            // EDEADLK
+        12 => ErrorKind::OutOfMemory,         // ENOMEM
+        13 => ErrorKind::PermissionDenied,    // EACCES
+        16 => ErrorKind::ResourceBusy,        // EBUSY
+        17 => ErrorKind::AlreadyExists,       // EEXIST
+        18 => ErrorKind::CrossesDevices,      // EXDEV
+        20 => ErrorKind::NotADirectory,       // ENOTDIR
+        21 => ErrorKind::IsADirectory,        // EISDIR
+        22 => ErrorKind::InvalidInput,        // EINVAL
+        26 => ErrorKind::ExecutableFileBusy,  // ETXTBSY
+        27 => ErrorKind::FileTooLarge,        // EFBIG
+        28 => ErrorKind::StorageFull,         // ENOSPC
+        29 => ErrorKind::NotSeekable,         // ESPIPE
+        30 => ErrorKind::ReadOnlyFilesystem,  // EROFS
+        31 => ErrorKind::TooManyLinks,        // EMLINK
+        32 => ErrorKind::BrokenPipe,          // EPIPE
+        35 => ErrorKind::WouldBlock,          // EAGAIN / EWOULDBLOCK
+        36 => ErrorKind::WouldBlock,          // EINPROGRESS
+        45 => ErrorKind::Unsupported,         // ENOTSUP
+        48 => ErrorKind::AddrInUse,           // EADDRINUSE
+        49 => ErrorKind::AddrNotAvailable,    // EADDRNOTAVAIL
+        50 => ErrorKind::NetworkDown,         // ENETDOWN
+        51 => ErrorKind::NetworkUnreachable,  // ENETUNREACH
+        53 => ErrorKind::ConnectionAborted,   // ECONNABORTED
+        54 => ErrorKind::ConnectionReset,     // ECONNRESET
+        57 => ErrorKind::NotConnected,        // ENOTCONN
+        60 => ErrorKind::TimedOut,            // ETIMEDOUT
+        61 => ErrorKind::ConnectionRefused,   // ECONNREFUSED
+        63 => ErrorKind::InvalidFilename,     // ENAMETOOLONG
+        65 => ErrorKind::HostUnreachable,     // EHOSTUNREACH
+        66 => ErrorKind::DirectoryNotEmpty,   // ENOTEMPTY
+        69 => ErrorKind::QuotaExceeded,       // EDQUOT
+        70 => ErrorKind::StaleNetworkFileHandle, // ESTALE
+        78 => ErrorKind::Unsupported,         // ENOSYS
+        84 => ErrorKind::InvalidData,         // EOVERFLOW
+        89 => ErrorKind::Other,               // ECANCELED
+        _ => ErrorKind::Uncategorized,
+    }
+}
+
+/// Decoded Darwin `struct sockaddr_in` (host-order port and IPv4 address).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SockAddrIn {
+    pub port: u16,
+    pub addr: u32,
+}
+
 /// Encodes a Darwin 16-byte `struct sockaddr_in` from host-order port and IPv4 address.
 pub fn encode_sockaddr_in(port: u16, addr: u32) -> [u8; 16] {
     [
@@ -214,6 +280,84 @@ pub fn encode_sockaddr_in(port: u16, addr: u32) -> [u8; 16] {
         0,
         0,
     ]
+}
+
+/// Decodes a Darwin 16-byte `struct sockaddr_in` into host-order port and IPv4 address.
+/// Returns `None` if `sin_len != 16` or `sin_family != AF_INET`.
+pub fn decode_sockaddr_in(bytes: [u8; 16]) -> Option<SockAddrIn> {
+    if bytes[0] != SOCKADDR_IN_BYTES as u8 || bytes[1] != AF_INET as u8 {
+        return None;
+    }
+    let port = (bytes[2] as u16) * 0x100 + (bytes[3] as u16);
+    let addr = (bytes[4] as u32) * 0x100_0000
+        + (bytes[5] as u32) * 0x1_0000
+        + (bytes[6] as u32) * 0x100
+        + (bytes[7] as u32);
+    Some(SockAddrIn { port, addr })
+}
+
+/// Decoded Darwin `struct timespec`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+/// Encodes a Darwin 16-byte `struct timespec` in little-endian layout.
+pub fn encode_timespec(sec: i64, nsec: i64) -> [u8; 16] {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = sec.to_le_bytes();
+    let [n0, n1, n2, n3, n4, n5, n6, n7] = nsec.to_le_bytes();
+    [s0, s1, s2, s3, s4, s5, s6, s7, n0, n1, n2, n3, n4, n5, n6, n7]
+}
+
+/// Decodes a Darwin 16-byte `struct timespec` from little-endian layout.
+pub fn decode_timespec(bytes: [u8; 16]) -> Timespec {
+    let [s0, s1, s2, s3, s4, s5, s6, s7, n0, n1, n2, n3, n4, n5, n6, n7] = bytes;
+    Timespec {
+        sec: i64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
+        nsec: i64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]),
+    }
+}
+
+/// Returns the Darwin `clock_gettime` identifier for wall-clock or monotonic time.
+pub fn clock_id(monotonic: bool) -> u32 {
+    if monotonic { CLOCK_MONOTONIC } else { CLOCK_REALTIME }
+}
+
+/// Returns the Darwin `CLOCK_UPTIME_RAW` identifier (monotonic excluding sleep).
+pub fn uptime_raw_clock_id() -> u32 {
+    CLOCK_UPTIME_RAW
+}
+
+/// Decoded Darwin `struct kevent` (32 bytes on arm64).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Kevent {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+}
+
+/// Portable readiness registration interest mapped onto Darwin `kevent` entries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Interest {
+    pub readable: bool,
+    pub writable: bool,
+    pub oneshot: bool,
+    pub edge_triggered: bool,
+}
+
+/// Portable readiness notification decoded from a Darwin `struct kevent`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    pub eof: bool,
+    pub error: bool,
+    pub errno: i32,
+    pub available: i64,
 }
 
 /// Encodes a Darwin 32-byte `struct kevent` in little-endian wire layout.
@@ -239,4 +383,195 @@ pub fn encode_kevent(
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
         u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
     ]
+}
+
+/// Decodes a Darwin 32-byte `struct kevent` from little-endian wire layout.
+pub fn decode_kevent(bytes: [u8; 32]) -> Kevent {
+    let [
+        i0, i1, i2, i3, i4, i5, i6, i7,
+        flt0, flt1,
+        flg0, flg1,
+        ff0, ff1, ff2, ff3,
+        d0, d1, d2, d3, d4, d5, d6, d7,
+        u0, u1, u2, u3, u4, u5, u6, u7,
+    ] = bytes;
+    Kevent {
+        ident: u64::from_le_bytes([i0, i1, i2, i3, i4, i5, i6, i7]),
+        filter: i16::from_le_bytes([flt0, flt1]),
+        flags: u16::from_le_bytes([flg0, flg1]),
+        fflags: u32::from_le_bytes([ff0, ff1, ff2, ff3]),
+        data: i64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]),
+        udata: u64::from_le_bytes([u0, u1, u2, u3, u4, u5, u6, u7]),
+    }
+}
+
+/// Computes the Darwin `kevent.flags` bitmask for an `Interest` registration.
+pub fn interest_flags(interest: Interest) -> u16 {
+    let mut flags = EV_ADD;
+    if interest.oneshot {
+        flags = flags | EV_ONESHOT;
+    }
+    if interest.edge_triggered {
+        flags = flags | EV_CLEAR;
+    }
+    flags
+}
+
+/// Translates an `Interest` into up to two encoded Darwin `struct kevent` buffers.
+/// Returns `(first, second, count)` where `count` is 0, 1, or 2.
+pub fn interest_to_kevents(ident: u64, interest: Interest, udata: u64) -> ([u8; 32], [u8; 32], usize) {
+    let flags = interest_flags(interest);
+    let zero = [0; 32];
+    if interest.readable && interest.writable {
+        (
+            encode_kevent(ident, EVFILT_READ, flags, 0, 0, udata),
+            encode_kevent(ident, EVFILT_WRITE, flags, 0, 0, udata),
+            2,
+        )
+    } else if interest.readable {
+        (encode_kevent(ident, EVFILT_READ, flags, 0, 0, udata), zero, 1)
+    } else if interest.writable {
+        (encode_kevent(ident, EVFILT_WRITE, flags, 0, 0, udata), zero, 1)
+    } else {
+        (zero, zero, 0)
+    }
+}
+
+/// Encodes a Darwin `struct kevent` that deletes a previously registered filter.
+pub fn delete_kevent(ident: u64, filter: i16, udata: u64) -> [u8; 32] {
+    encode_kevent(ident, filter, EV_DELETE, 0, 0, udata)
+}
+
+/// Translates a returned Darwin `struct kevent` into a portable `Readiness` value.
+pub fn decode_readiness(ev: Kevent) -> Readiness {
+    let is_error = (ev.flags & EV_ERROR) != 0;
+    let is_eof = (ev.flags & EV_EOF) != 0;
+    let readable = !is_error && ev.filter == EVFILT_READ;
+    let writable = !is_error && ev.filter == EVFILT_WRITE;
+    let errno = if is_error { ev.data as i32 } else { 0 };
+    let available = if is_error { 0 } else { ev.data };
+    Readiness {
+        readable,
+        writable,
+        eof: is_eof,
+        error: is_error,
+        errno,
+        available,
+    }
+}
+
+/// Portable POSIX open flags translated into Darwin `oflag` bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub create: bool,
+    pub truncate: bool,
+    pub exclusive: bool,
+    pub nonblock: bool,
+    pub nofollow: bool,
+    pub directory: bool,
+    pub cloexec: bool,
+}
+
+/// Translates portable `OpenFlags` into Darwin `<fcntl.h>` `oflag` bits.
+pub fn open_flags_to_darwin(flags: OpenFlags) -> i32 {
+    let mut out = if flags.read && flags.write {
+        O_RDWR
+    } else if flags.write {
+        O_WRONLY
+    } else {
+        O_RDONLY
+    };
+    if flags.append {
+        out = out | O_APPEND;
+    }
+    if flags.create {
+        out = out | O_CREAT;
+    }
+    if flags.truncate {
+        out = out | O_TRUNC;
+    }
+    if flags.exclusive {
+        out = out | O_EXCL;
+    }
+    if flags.nonblock {
+        out = out | O_NONBLOCK;
+    }
+    if flags.nofollow {
+        out = out | O_NOFOLLOW;
+    }
+    if flags.directory {
+        out = out | O_DIRECTORY;
+    }
+    if flags.cloexec {
+        out = out | O_CLOEXEC;
+    }
+    out
+}
+
+/// Non-variadic descriptor for Darwin `openat(dirfd, path, oflag, mode)`.
+/// Under Apple AAPCS64, `mode` is passed in the variadic stack slot as `u32`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OpenAtArgs {
+    pub dirfd: i32,
+    pub oflag: i32,
+    pub mode: u32,
+}
+
+impl OpenAtArgs {
+    pub fn new(dirfd: i32, flags: OpenFlags, mode: u32) -> OpenAtArgs {
+        OpenAtArgs { dirfd, oflag: open_flags_to_darwin(flags), mode }
+    }
+
+    pub fn cwd(flags: OpenFlags, mode: u32) -> OpenAtArgs {
+        OpenAtArgs::new(AT_FDCWD, flags, mode)
+    }
+}
+
+/// Non-variadic descriptor for Darwin `fcntl(fd, cmd, arg)`.
+/// Under Apple AAPCS64, `arg` is passed in the variadic stack slot as `u64`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FcntlArgs {
+    pub fd: i32,
+    pub cmd: i32,
+    pub arg: u64,
+}
+
+impl FcntlArgs {
+    pub fn dupfd_cloexec(fd: i32, min_fd: i32) -> FcntlArgs {
+        FcntlArgs { fd, cmd: F_DUPFD_CLOEXEC, arg: min_fd as u64 }
+    }
+
+    pub fn getfd(fd: i32) -> FcntlArgs {
+        FcntlArgs { fd, cmd: F_GETFD, arg: 0 }
+    }
+
+    pub fn setfd_cloexec(fd: i32) -> FcntlArgs {
+        FcntlArgs { fd, cmd: F_SETFD, arg: FD_CLOEXEC as u64 }
+    }
+
+    pub fn getfl(fd: i32) -> FcntlArgs {
+        FcntlArgs { fd, cmd: F_GETFL, arg: 0 }
+    }
+
+    pub fn setfl(fd: i32, flags: i32) -> FcntlArgs {
+        FcntlArgs { fd, cmd: F_SETFL, arg: flags as u64 }
+    }
+}
+
+/// Non-variadic descriptor for Darwin `ioctl(fd, request, arg)`.
+/// Under Apple AAPCS64, `arg` is passed in the variadic stack slot as `u64`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IoctlArgs {
+    pub fd: i32,
+    pub request: u64,
+    pub arg: u64,
+}
+
+impl IoctlArgs {
+    pub fn fionbio(fd: i32, arg_ptr: u64) -> IoctlArgs {
+        IoctlArgs { fd, request: FIONBIO, arg: arg_ptr }
+    }
 }
