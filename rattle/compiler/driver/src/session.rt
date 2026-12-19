@@ -34,7 +34,7 @@ use expansion::Configuration;
 use limits::{CompilationConfig, EffortConfig, QUICK_QUERIES_PER_THREAD};
 use mir_library::Layouts;
 use pool::Pool;
-use resolve::Interface;
+use resolve::{BuildTarget, Interface};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -52,6 +52,7 @@ pub struct Session {
     pub(crate) loaded: Option<Loaded>,
     pub(crate) configuration: Configuration,
     pub(crate) may_be_library: bool,
+    pub(crate) target: BuildTarget,
 
     /// The modules edited since the crate last resolved, or `None` if all of it has to resolve again.
     pub(crate) edited: Option<Vec<ItemId>>,
@@ -150,6 +151,7 @@ impl Session {
             loaded: None,
             configuration: Configuration::without_features(tests),
             may_be_library: true,
+            target: BuildTarget::X64Linux,
             edited: None,
             batches,
             callees: Callees::new(),
@@ -182,6 +184,15 @@ impl Session {
     /// system calls and lang items.
     pub fn set_may_be_library(&mut self, may_be_library: bool) {
         self.may_be_library = may_be_library;
+    }
+
+    /// The build target this session compiles for. Defaults to [`BuildTarget::X64Linux`].
+    pub fn set_target(&mut self, target: BuildTarget) {
+        self.target = target;
+    }
+
+    pub fn target(&self) -> BuildTarget {
+        self.target
     }
 
     pub fn set_interfaces(&mut self, dependencies: Vec<Interface>) {

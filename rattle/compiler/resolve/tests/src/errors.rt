@@ -382,6 +382,30 @@ fn editions_and_targets() {
     let linux = "#![edition = \"2026\"] #![targets(\"x86_64-linux\")]";
     assert!(resolve("app", linux, &[core()]).1.is_empty());
 
+    let arm64_linux = "#![edition = \"2026\"] #![targets(\"aarch64-linux\")]";
+    let arm64_darwin = "#![edition = \"2026\"] #![targets(\"aarch64-apple-darwin\")]";
+    let all_targets = "#![edition = \"2026\"] #![targets(\"x86_64-linux\", \"aarch64-linux\", \"aarch64-apple-darwin\")]";
+
+    // `core()` only targets `x86_64-linux`, so AArch64 dependents must report it.
+    for (text, expected) in [
+        (arm64_linux, BuildTarget::Aarch64Linux),
+        (arm64_darwin, BuildTarget::Aarch64Darwin),
+    ] {
+        let (_definitions, errors) = resolve("app", text, &[core()]);
+        assert_eq!(
+            errors.first().map(|it| it.error),
+            Some(Error::DependencyLacksTarget(expected))
+        );
+    }
+
+    // A crate whose dependencies support all three targets resolves cleanly for each.
+    let (multi_def, multi_errs) = resolve("multi", all_targets, &[]);
+    assert!(multi_errs.is_empty());
+    let multi = [Interface::new(&multi_def, &pool::Pool::new(1))];
+    assert!(resolve("app", arm64_linux, &multi).1.is_empty());
+    assert!(resolve("app", arm64_darwin, &multi).1.is_empty());
+    assert!(resolve("app", all_targets, &multi).1.is_empty());
+
     let (nowhere, _errors) = resolve("nowhere", "#![targets()]", &[core()]);
     let below = [core(), Interface::new(&nowhere, &pool::Pool::new(1))];
     assert!(resolve("app", "#![targets()]", &below).1.is_empty());
@@ -390,6 +414,16 @@ fn editions_and_targets() {
         assert_eq!(
             errors.first().map(|it| it.error),
             Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
+        );
+    }
+    for (text, expected) in [
+        (arm64_linux, BuildTarget::Aarch64Linux),
+        (arm64_darwin, BuildTarget::Aarch64Darwin),
+    ] {
+        let (_definitions, errors) = resolve("app", text, &below);
+        assert_eq!(
+            errors.first().map(|it| it.error),
+            Some(Error::DependencyLacksTarget(expected))
         );
     }
 }
