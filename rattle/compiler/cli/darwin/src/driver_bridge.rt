@@ -1,0 +1,275 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bridge between the `rattle-darwin` CLI and `driver::Session`, `arm64_baseline`,
+//! `runtime_darwin`, and `object::macho`.
+//!
+//! Keeps dependencies lean so `rattle_darwin` compiles in seconds via
+//! `rattle build --unproved` without pulling in `cli`, `proving`, or `x86`.
+
+use base::{ItemId, SourceFile, Span};
+use driver::{Diagnostic, Loaded, Session, Tests};
+use engine::Mode;
+use file_header::Header;
+use files::Disk;
+use limits::{CompilationConfig, EffortConfig};
+use mir_library::{Bodies, Layouts, StoredUnit};
+use pool::Pool;
+use resolve::Interface;
+use std::fs;
+use std::sync::Arc;
+
+const DEFAULT_MAX_TYPE_DEPTH: u32 = 128;
+
+/// Options controlling a `driver::Session` created for a single crate.
+#[derive(Drop)]
+pub struct SessionConfig {
+    pub crate_name: String,
+    pub root_file: String,
+    pub interfaces: Vec<String>,
+    pub codegen_interfaces: Vec<String>,
+    pub threads: usize,
+    pub max_type_depth: u32,
+}
+
+/// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtg`
+/// dependency interfaces.
+#[unconfined]
+pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String> {
+    let mut interfaces: Vec<Interface> = Vec::new();
+    for path in &cfg.interfaces {
+        let raw = fs::read(path).map_err(|err| format!("can't read interface `{path}`: {err}"))?;
+        let interface = decode_interface(path, raw)?;
+        interfaces.push(interface);
+    }
+
+    let mut layouts: Vec<Layouts> = Vec::new();
+    for path in &cfg.codegen_interfaces {
+        let raw = fs::read(path)
+            .map_err(|err| format!("can't read codegen interface `{path}`: {err}"))?;
+        let layout = decode_layouts(path, raw)?;
+        layouts.push(layout);
+    }
+
+    let depth = if cfg.max_type_depth == 0 {
+        DEFAULT_MAX_TYPE_DEPTH
+    } else {
+        cfg.max_type_depth
+    };
+    let limits = CompilationConfig::new(depth);
+    let effort = EffortConfig::default();
+
+    let loaded = if !layouts.is_empty() && layouts.len() == interfaces.len() {
+        Loaded::new(&interfaces, &layouts)
+    } else {
+        None
+    };
+
+    let mut session = Session::with_tests(
+        Tests::Erased,
+        Mode::OneShot,
+        cfg.crate_name.as_str(),
+        limits,
+        effort,
+        interfaces,
+        &[],
+    );
+    if !layouts.is_empty() {
+        session.set_layouts(&layouts);
+    }
+    if let Some(loaded) = &loaded {
+        session.start_from(loaded);
+    }
+    session.omit_library();
+    session.set_may_be_library(false);
+
+    let mut outcome = session.load(&Disk, cfg.root_file.as_str(), pool);
+    if outcome.is_ok() {
+        outcome = session.load_asked(&Disk, cfg.root_file.as_str(), pool);
+    }
+    if let Err((path, _)) = outcome {
+        return Err(format!("can't load source file `{path}`"));
+    }
+    Ok(session)
+}
+
+/// Runs parse / resolve / typeck / borrowck / MIR lowering on `cfg.root_file`.
+#[unconfined]
+pub fn check_crate(cfg: &SessionConfig, pool: &Pool) -> Result<usize, String> {
+    let mut session = open_session(cfg, pool)?;
+    let result = session.check(pool);
+    match result {
+        Ok(units) => {
+            let count = units.len();
+            std::mem::forget(session);
+            Ok(count)
+        }
+        Err(errors) => {
+            let report = format_diagnostics(&session, &errors);
+            std::mem::forget(session);
+            Err(report)
+        }
+    }
+}
+
+/// Resolves and checks `cfg.root_file`, returning its lowered MIR `Bodies`.
+#[unconfined]
+pub fn lower_to_bodies(cfg: &SessionConfig, pool: &Pool) -> Result<Bodies, String> {
+    let mut session = open_session(cfg, pool)?;
+    let outcome = session.bodies(pool);
+    match outcome {
+        Ok(bodies) => {
+            std::mem::forget(session);
+            Ok(bodies)
+        }
+        Err(errors) => {
+            let report = format_diagnostics(&session, &errors);
+            std::mem::forget(session);
+            Err(report)
+        }
+    }
+}
+
+/// Resolves `cfg.root_file` in proof mode and returns the number of modules prepared
+/// for AnTT obligation checking.
+#[unconfined]
+pub fn prepare_proofs(cfg: &SessionConfig, pool: &Pool) -> Result<usize, String> {
+    let mut session = open_session(cfg, pool)?;
+    if let Err(errors) = session.resolve_for_proofs(pool) {
+        let report = format_diagnostics(&session, &errors);
+        std::mem::forget(session);
+        return Err(report);
+    }
+    let module_count = session.modules().len();
+    std::mem::forget(session);
+    Ok(module_count)
+}
+
+/// Compiles `bodies` into an ARM64 Mach-O relocatable object file using `arm64_baseline`.
+pub fn compile_macho_object(bodies: &Bodies, with_runtime: bool) -> Result<Vec<u8>, String> {
+    if with_runtime {
+        arm64_baseline::compile_to_macho_with_runtime(bodies)
+    } else {
+        arm64_baseline::compile_to_macho(bodies)
+    }
+}
+
+/// Emits the Darwin ARM64 runtime Mach-O object (`_rattle_main` entry).
+pub fn emit_darwin_runtime() -> Result<Vec<u8>, String> {
+    runtime_darwin::build_darwin_runtime_object("_rattle_main")
+        .ok_or_else(|| String::from("failed to emit Darwin runtime Mach-O object"))
+}
+
+/// Returns `/usr/bin/ld` flags from `object::macho::darwin_link_args`, appending any extra
+/// object files (e.g. `runtime_darwin.o`, `darwin_syscalls.o`).
+pub fn build_darwin_link_args(
+    sdk_path: &str,
+    primary_obj: &str,
+    extra_objects: &[String],
+    out_path: &str,
+) -> Vec<String> {
+    let mut args = object::macho::darwin_link_args(sdk_path, primary_obj, out_path);
+    for obj in extra_objects {
+        args.push(obj.clone());
+    }
+    args
+}
+
+/// Derives a default crate name from a source file path (basename without `.rt`/`.rs`).
+pub fn crate_name_from_path(path: &str) -> String {
+    let file = match path.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => path,
+    };
+    let stem = if let Some(s) = file.strip_suffix(".rt") {
+        s
+    } else if let Some(s) = file.strip_suffix(".rs") {
+        s
+    } else {
+        file
+    };
+    if stem.is_empty() {
+        String::from("main")
+    } else {
+        String::from(stem)
+    }
+}
+
+/// Formats `driver::Diagnostic` entries with file path, line/column, and underlined excerpt.
+pub fn format_diagnostics(session: &Session, errors: &[Diagnostic]) -> String {
+    let mut out = String::new();
+    let max_shown = 32;
+    let mut shown = 0usize;
+    for found in errors {
+        if shown >= max_shown {
+            break;
+        }
+        shown += 1;
+        out.push_str("error: ");
+        match found.name() {
+            Some(name) => out.push_str(&format!("{name}: ")),
+            None => {}
+        }
+        out.push_str(&format!("{:?}\n", found.error()));
+        out.push_str(&format_excerpt(session, found.module(), found.span()));
+        if !found.imports().is_empty() {
+            out.push_str(&format!("note: you may mean `{}`\n", found.imports().join("` or `")));
+        }
+        out.push('\n');
+    }
+    let noun = if errors.len() == 1 { "error" } else { "errors" };
+    out.push_str(&format!("found {} {noun}", errors.len()));
+    out
+}
+
+fn format_excerpt(session: &Session, id: ItemId, span: Span) -> String {
+    let Some(module) = session.modules().iter().find(|it| it.id() == id) else {
+        return String::new();
+    };
+    excerpt_from_source(module.path(), module.source(), span)
+}
+
+fn excerpt_from_source(path: &str, source: &SourceFile, span: Span) -> String {
+    let line = source.line(0, span);
+    let col = source.column(0, span);
+    let text = source
+        .as_str()
+        .lines()
+        .nth(line.saturating_sub(1))
+        .unwrap_or("");
+    let margin = " ".repeat(line.to_string().len());
+    let indent = col.saturating_sub(1);
+    let width = (span.len() as usize).max(1);
+    format!(
+        "{margin}--> {path}:{line}:{col}\n\
+         {margin} |\n\
+         {line} | {text}\n\
+         {margin} | {}{}\n",
+        " ".repeat(indent),
+        "^".repeat(width),
+    )
+}
+
+fn decode_interface(path: &str, raw: Vec<u8>) -> Result<Interface, String> {
+    let start = {
+        let (_, rest) =
+            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rti` header"))?;
+        let (_, rest) = file_header::split_versions(rest)
+            .ok_or_else(|| format!("{path}: damaged `.rti` versions"))?;
+        raw.len().saturating_sub(rest.len())
+    };
+    Interface::from_bytes_at(raw, start).map_err(|_| format!("{path}: damaged `.rti` payload"))
+}
+
+fn decode_layouts(path: &str, raw: Vec<u8>) -> Result<Layouts, String> {
+    let start = {
+        let (_, rest) =
+            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rtg` header"))?;
+        let (_, rest) = file_header::split_versions(rest)
+            .ok_or_else(|| format!("{path}: damaged `.rtg` versions"))?;
+        raw.len().saturating_sub(rest.len())
+    };
+    let unit = StoredUnit::from_vec(raw, start, &[])
+        .ok_or_else(|| format!("{path}: damaged `.rtg` payload"))?;
+    Ok(Layouts::Stored(Arc::new(unit)))
+}

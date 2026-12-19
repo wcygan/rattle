@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# darwin-dev.sh — One-command check / prove / build / run loop for Rattle on Apple Silicon.
+#
+# Mode selection:
+#   1. If a local native `rattle-darwin` binary is available (via RATTLE_DARWIN_BIN or PATH),
+#      it is invoked directly.
+#   2. Otherwise, falls back to remote `rattle bodies` + `arm64_compile` over SSH
+#      (configured via RATTLE_REMOTE_HOST) + local `antt` + local `/usr/bin/ld`.
+#
+# Environment variables (no hostnames or machine paths are hardcoded):
+#   RATTLE_DARWIN_BIN           Path to local native `rattle-darwin` binary
+#   RATTLE_REMOTE_HOST          SSH host for remote fallback compilation
+#   RATTLE_REMOTE_BIN           Remote `rattle` executable (default: rattle)
+#   RATTLE_REMOTE_ARM64_COMPILE Remote `arm64_compile` executable (default: arm64_compile)
+#   RATTLE_REMOTE_WORKDIR       Remote scratch dir (default: /tmp/rattle-darwin-dev)
+#   RATTLE_REMOTE_IFACES        Space-separated remote `.rti` interface paths (optional)
+#   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtg` codegen interface paths (optional)
+#   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls.o` to link
+#   ANTT_BIN                    Local `antt` executable for `prove` (default: antt)
+#   SDKROOT                     macOS SDK path (default: $(xcrun --show-sdk-path))
+#   RATTLE_DARWIN_CACHE         Local cache dir (default: ${TMPDIR:-/tmp}/rattle-darwin-cache)
+#   RATTLE_DARWIN_TIMING        If set to 1, prints elapsed milliseconds to stderr
+
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  darwin-dev.sh check <file.rt>
+  darwin-dev.sh prove <file.rt> [antt-args...]
+  darwin-dev.sh build <file.rt> [-o <out>]
+  darwin-dev.sh run   <file.rt> [-- program-args...]
+EOF
+  exit 2
+}
+
+now_ms() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    echo $(( $(date +%s) * 1000 ))
+  fi
+}
+
+file_hash() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print substr($1,1,16)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print substr($1,1,16)}'
+  else
+    cksum "$1" | awk '{print $1 "-" $2}'
+  fi
+}
+
+crate_name_of() {
+  local base
+  base="$(basename "$1")"
+  base="${base%.rt}"
+  base="${base%.rs}"
+  printf '%s' "${base:-main}"
+}
+
+find_native_cli() {
+  if [[ -n "${RATTLE_DARWIN_BIN:-}" && -x "${RATTLE_DARWIN_BIN}" ]]; then
+    printf '%s' "${RATTLE_DARWIN_BIN}"
+    return 0
+  fi
+  if command -v rattle-darwin >/dev/null 2>&1; then
+    command -v rattle-darwin
+    return 0
+  fi
+  return 1
+}
+
+require_remote_host() {
+  if [[ -z "${RATTLE_REMOTE_HOST:-}" ]]; then
+    echo "error: no local 'rattle-darwin' found and RATTLE_REMOTE_HOST is not set." >&2
+    echo "hint: set RATTLE_DARWIN_BIN=/path/to/rattle-darwin or RATTLE_REMOTE_HOST=<ssh-host>" >&2
+    exit 1
+  fi
+}
+
+resolve_sdk() {
+  if [[ -n "${SDKROOT:-}" ]]; then
+    printf '%s' "$SDKROOT"
+  elif command -v xcrun >/dev/null 2>&1; then
+    xcrun --show-sdk-path
+  else
+    echo "error: SDKROOT is not set and xcrun is unavailable" >&2
+    exit 1
+  fi
+}
+
+remote_emit_objects() {
+  local src="$1"
+  local obj_out="$2"
+  local rt_out="$3"
+  local crate
+  crate="$(crate_name_of "$src")"
+  local key
+  key="$(file_hash "$src")"
+
+  local cache_dir="${RATTLE_DARWIN_CACHE:-${TMPDIR:-/tmp}/rattle-darwin-cache}"
+  mkdir -p "$cache_dir"
+  local cached_obj="${cache_dir}/${crate}-${key}.o"
+  local cached_rt="${cache_dir}/${crate}-${key}.runtime.o"
+
+  if [[ -f "$cached_obj" && -f "$cached_rt" ]]; then
+    cp -f "$cached_obj" "$obj_out"
+    cp -f "$cached_rt" "$rt_out"
+    return 0
+  fi
+
+  require_remote_host
+  local rbin="${RATTLE_REMOTE_BIN:-rattle}"
+  local rarm64="${RATTLE_REMOTE_ARM64_COMPILE:-arm64_compile}"
+  local rdir="${RATTLE_REMOTE_WORKDIR:-/tmp/rattle-darwin-dev}/${crate}-${key}"
+  local base
+  base="$(basename "$src")"
+
+  local iface_flags=""
+  for p in ${RATTLE_REMOTE_IFACES:-}; do
+    iface_flags+=" --interface $(printf '%q' "$p")"
+  done
+  for p in ${RATTLE_REMOTE_CG_IFACES:-}; do
+    iface_flags+=" --codegen-interface $(printf '%q' "$p")"
+  done
+
+  ssh -o BatchMode=yes "$RATTLE_REMOTE_HOST" "mkdir -p $(printf '%q' "$rdir")"
+  scp -q "$src" "${RATTLE_REMOTE_HOST}:${rdir}/${base}"
+
+  ssh -o BatchMode=yes "$RATTLE_REMOTE_HOST" \
+    "set -euo pipefail; \
+     $(printf '%q' "$rbin") bodies --crate-name $(printf '%q' "$crate") --output $(printf '%q' "${rdir}/${crate}.rtb")${iface_flags} $(printf '%q' "${rdir}/${base}"); \
+     $(printf '%q' "$rarm64") --with-runtime $(printf '%q' "${rdir}/runtime.o") $(printf '%q' "${rdir}/${crate}.rtb") --output $(printf '%q' "${rdir}/${crate}.o")"
+
+  scp -q "${RATTLE_REMOTE_HOST}:${rdir}/${crate}.o" "$cached_obj"
+  scp -q "${RATTLE_REMOTE_HOST}:${rdir}/runtime.o" "$cached_rt"
+  cp -f "$cached_obj" "$obj_out"
+  cp -f "$cached_rt" "$rt_out"
+}
+
+link_local_darwin() {
+  local obj="$1"
+  local rt_obj="$2"
+  local out="$3"
+  local sdk
+  sdk="$(resolve_sdk)"
+
+  local ld_args=(
+    -arch arm64
+    -lSystem
+    -syslibroot "$sdk"
+    -platform_version macos 14.0 14.0
+    -o "$out"
+    "$obj"
+    "$rt_obj"
+  )
+  if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
+    ld_args+=("${DARWIN_SYSCALLS_O}")
+  fi
+  /usr/bin/ld "${ld_args[@]}"
+}
+
+main() {
+  [[ $# -ge 2 ]] || usage
+  local cmd="$1"
+  local src="$2"
+  shift 2
+
+  [[ -f "$src" ]] || { echo "error: source file not found: $src" >&2; exit 1; }
+
+  local start_ms=0
+  if [[ "${RATTLE_DARWIN_TIMING:-0}" == "1" ]]; then
+    start_ms="$(now_ms)"
+  fi
+
+  local rc=0
+  if native_cli="$(find_native_cli)"; then
+    case "$cmd" in
+      check) "$native_cli" check "$src" "$@" || rc=$? ;;
+      prove) "$native_cli" prove "$src" "$@" || rc=$? ;;
+      build) "$native_cli" build "$src" "$@" || rc=$? ;;
+      run)   "$native_cli" run "$src" "$@" || rc=$? ;;
+      *)     usage ;;
+    esac
+  else
+    local crate
+    crate="$(crate_name_of "$src")"
+    local cache_dir="${RATTLE_DARWIN_CACHE:-${TMPDIR:-/tmp}/rattle-darwin-cache}"
+    mkdir -p "$cache_dir"
+
+    case "$cmd" in
+      check)
+        local key
+        key="$(file_hash "$src")"
+        local stamp="${cache_dir}/${crate}-${key}.checked"
+        if [[ -f "$stamp" ]]; then
+          echo "ok: checked \`$src\` (cached)"
+        else
+          require_remote_host
+          local rbin="${RATTLE_REMOTE_BIN:-rattle}"
+          local rdir="${RATTLE_REMOTE_WORKDIR:-/tmp/rattle-darwin-dev}/${crate}-${key}"
+          local base
+          base="$(basename "$src")"
+          local iface_flags=""
+          for p in ${RATTLE_REMOTE_IFACES:-}; do
+            iface_flags+=" --interface $(printf '%q' "$p")"
+          done
+          for p in ${RATTLE_REMOTE_CG_IFACES:-}; do
+            iface_flags+=" --codegen-interface $(printf '%q' "$p")"
+          done
+          ssh -o BatchMode=yes "$RATTLE_REMOTE_HOST" "mkdir -p $(printf '%q' "$rdir")"
+          scp -q "$src" "${RATTLE_REMOTE_HOST}:${rdir}/${base}"
+          ssh -o BatchMode=yes "$RATTLE_REMOTE_HOST" \
+            "$(printf '%q' "$rbin") bodies --crate-name $(printf '%q' "$crate") --output $(printf '%q' "${rdir}/${crate}.rtb")${iface_flags} $(printf '%q' "${rdir}/${base}")"
+          touch "$stamp"
+          echo "ok: checked \`$src\`"
+        fi
+        ;;
+      prove)
+        local antt="${ANTT_BIN:-antt}"
+        if command -v "$antt" >/dev/null 2>&1 || [[ -x "$antt" ]]; then
+          "$antt" check "$@" "$src" || rc=$?
+        else
+          echo "error: '$antt' not found in PATH (set ANTT_BIN to check .antt proofs locally)" >&2
+          rc=1
+        fi
+        ;;
+      build)
+        local out="${crate}"
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            -o|--output)
+              [[ $# -ge 2 ]] || usage
+              out="$2"
+              shift 2
+              ;;
+            --output=*)
+              out="${1#--output=}"
+              shift
+              ;;
+            *)
+              echo "error: unexpected option '$1'" >&2
+              usage
+              ;;
+          esac
+        done
+        local work="${cache_dir}/build-${crate}"
+        mkdir -p "$work"
+        remote_emit_objects "$src" "${work}/${crate}.o" "${work}/${crate}.runtime.o"
+        link_local_darwin "${work}/${crate}.o" "${work}/${crate}.runtime.o" "$out"
+        echo "ok: built \`$out\`"
+        ;;
+      run)
+        local prog_args=()
+        if [[ $# -gt 0 ]]; then
+          if [[ "$1" == "--" ]]; then
+            shift
+          fi
+          prog_args=("$@")
+        fi
+        local work="${cache_dir}/run-${crate}"
+        mkdir -p "$work"
+        local bin="${work}/${crate}"
+        remote_emit_objects "$src" "${work}/${crate}.o" "${work}/${crate}.runtime.o"
+        link_local_darwin "${work}/${crate}.o" "${work}/${crate}.runtime.o" "$bin"
+        if [[ ${#prog_args[@]} -gt 0 ]]; then
+          "$bin" "${prog_args[@]}" || rc=$?
+        else
+          "$bin" || rc=$?
+        fi
+        ;;
+      *)
+        usage
+        ;;
+    esac
+  fi
+
+  if [[ "${RATTLE_DARWIN_TIMING:-0}" == "1" ]]; then
+    local end_ms
+    end_ms="$(now_ms)"
+    echo "timing: ${cmd} completed in $((end_ms - start_ms)) ms" >&2
+  fi
+  exit "$rc"
+}
+
+main "$@"
