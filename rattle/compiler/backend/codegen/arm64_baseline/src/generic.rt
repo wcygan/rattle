@@ -18,10 +18,15 @@
 //! - `[+24]` `witness_ptr: u64` (self or inner witness pointer)
 //! - `[+32 + 8*i]` `method_fn_ptr[i]` / `part_ptr[i]`
 
-use arm64::{Assembler, Reg};
-use mir::{Format, GenericArg, IntTy, Operand, Term, TermIndex, Ty};
+use std::collections::{HashMap, HashSet};
 
-use crate::layout::{self, TypeRegistry};
+use arm64::{Assembler, Reg};
+use base::ItemId;
+use mir::{Declaration, Format, GenericArg, IntTy, Operand, Term, TermIndex, Ty};
+use mir_library::Declared;
+
+use crate::layout::{self, OwnedTerm, TypeRegistry};
+use crate::multi::{self, StaticPool};
 
 /// Dedicated register carrying the generic site/witness table pointer across calls.
 /// Mirrors x86-64 `r10` without touching Darwin-reserved `x18`.
@@ -210,6 +215,487 @@ fn emit_ldr_sp(asm: &mut Assembler, dst: Reg, off: u32) -> Result<(), String> {
         return asm.ldr64(dst, Reg::SP, off);
     }
     asm.mov_imm64(Reg::X11, off as u64)?;
-    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+    asm.add_reg(Reg::X11, Reg::X12, Reg::X11);
     asm.ldr64(dst, Reg::X11, 0)
+}
+
+/// Deterministic cross-crate symbol name for a concrete `Declaration::Impl` witness table.
+pub fn mangle_impl_table_symbol(impl_id: ItemId) -> String {
+    format!("_rt_impl_{:016x}", impl_id.to_bits())
+}
+
+/// Metadata collected from a `Declaration::Impl` for witness-table materialization.
+#[derive(Drop)]
+pub struct ImplInfo {
+    pub impl_id: ItemId,
+    pub trait_id: ItemId,
+    pub param_count: u32,
+    pub methods: Vec<ItemId>,
+    pub parts: Vec<TermIndex>,
+    pub terms: Vec<OwnedTerm>,
+}
+
+/// Returns `true` if `term_idx` references any generic parameter `< param_count`
+/// (directly or through `Array`/`Simd`/`Named`/`Impl`/`Part`/`Apply`).
+///
+/// Uses an O(terms) memoized bottom-up pass so deep term DAGs in `std` cannot blow up.
+pub fn term_is_dynamic(term_idx: TermIndex, param_count: u32, terms: &[Term<'_>]) -> bool {
+    if param_count == 0 {
+        return false;
+    }
+    if term_idx < param_count {
+        return true;
+    }
+    let target = term_idx as usize;
+    if target >= terms.len() {
+        return false;
+    }
+    let mut visited: Vec<bool> = vec![false; terms.len()];
+    let mut stack: Vec<TermIndex> = vec![term_idx];
+    while let Some(cur) = stack.pop() {
+        if cur < param_count {
+            return true;
+        }
+        let ci = cur as usize;
+        if ci >= terms.len() || visited[ci] {
+            continue;
+        }
+        visited[ci] = true;
+        match &terms[ci] {
+            Term::Type(Ty::Term(t))
+            | Term::FixedArray(Ty::Term(t), _)
+            | Term::FixedSimd(Ty::Term(t), _)
+            | Term::MaybeUninit(Ty::Term(t)) => {
+                stack.push(*t);
+            }
+            Term::Type(_)
+            | Term::FixedArray(_, _)
+            | Term::FixedSimd(_, _)
+            | Term::MaybeUninit(_)
+            | Term::Const(_) => {}
+            Term::Array(a, b) | Term::Simd(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Named(_, args) | Term::Impl(_, args) => {
+                for a in args.clone() {
+                    stack.push(a);
+                }
+            }
+            Term::Part(w, _) => {
+                stack.push(*w);
+            }
+            Term::Apply(w, args) => {
+                stack.push(*w);
+                for a in args.clone() {
+                    stack.push(a);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes a deterministic 64-bit FNV-1a type identifier for a concrete `Term`.
+fn term_type_id(term_idx: TermIndex, terms: &[Term<'_>], registry: &TypeRegistry) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let sz = layout::ty_size(Ty::Term(term_idx), terms, registry) as u64;
+    let al = layout::ty_align(Ty::Term(term_idx), terms, registry) as u64;
+    h = fnv_mix_u64(h, sz);
+    h = fnv_mix_u64(h, al);
+    if let Some(term) = terms.get(term_idx as usize) {
+        match term {
+            Term::Named(id, _) => {
+                h = fnv_mix_u64(h, 1);
+                h = fnv_mix_u64(h, id.to_bits());
+            }
+            Term::Impl(id, _) => {
+                h = fnv_mix_u64(h, 2);
+                h = fnv_mix_u64(h, id.to_bits());
+            }
+            Term::Const(n) => {
+                h = fnv_mix_u64(h, 3);
+                h = fnv_mix_u64(h, *n);
+            }
+            Term::Type(ty) => {
+                h = fnv_mix_u64(h, 4);
+                h = fnv_mix_u64(h, scalar_table_index(*ty).unwrap_or(255) as u64);
+            }
+            _ => {
+                h = fnv_mix_u64(h, 5);
+                h = fnv_mix_u64(h, term_idx as u64);
+            }
+        }
+    }
+    h
+}
+
+fn fnv_mix_u64(mut h: u64, val: u64) -> u64 {
+    let bytes = val.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h
+}
+
+/// Pool that collects `Declaration::Impl` definitions and materializes concrete witness
+/// tables and call-site tables into `__DATA,__data` with `ARM64_RELOC_UNSIGNED` pointers.
+#[derive(Drop)]
+pub struct TablePool {
+    pub bundle_tag: u64,
+    pub impls: HashMap<ItemId, ImplInfo>,
+    pub emitted_impls: HashSet<ItemId>,
+    pub layout_tables: HashMap<String, String>,
+    pub site_tables: HashMap<String, String>,
+    pub next_id: u32,
+}
+
+impl TablePool {
+    pub fn new(bundle_tag: u64) -> Self {
+        TablePool {
+            bundle_tag,
+            impls: HashMap::new(),
+            emitted_impls: HashSet::new(),
+            layout_tables: HashMap::new(),
+            site_tables: HashMap::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Indexes all `Declaration::Impl` entries from a bundle's declarations.
+    pub fn register_declarations(&mut self, declarations: &[Declared]) {
+        for decl in declarations {
+            if let Declaration::Impl(imp) = decl.declaration.get() {
+                if !self.impls.contains_key(&decl.id) {
+                    let mut methods: Vec<ItemId> = Vec::new();
+                    for m in imp.methods.clone() {
+                        methods.push(m.function);
+                    }
+                    let parts: Vec<TermIndex> = imp.parts.clone().collect();
+                    let mut terms: Vec<OwnedTerm> = Vec::with_capacity(
+                        (imp.generics.parameter_count as usize) + imp.generics.terms.len(),
+                    );
+                    let mut gp = 0u32;
+                    while gp < imp.generics.parameter_count {
+                        terms.push(OwnedTerm::Other);
+                        gp += 1;
+                    }
+                    for t in imp.generics.terms.clone() {
+                        terms.push(OwnedTerm::from_mir(&t));
+                    }
+                    self.impls.insert(
+                        decl.id,
+                        ImplInfo {
+                            impl_id: decl.id,
+                            trait_id: imp.trait_id,
+                            param_count: imp.generics.parameter_count,
+                            methods,
+                            parts,
+                            terms,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Emits global `_rt_impl_<hex>` witness tables in `__DATA,__data` for every concrete
+    /// (zero-parameter) `Declaration::Impl` defined in this compilation unit so other crates
+    /// can reference them across separate `.o` links.
+    pub fn emit_concrete_impl_tables(&mut self, statics: &mut StaticPool) {
+        let mut ids: Vec<ItemId> = Vec::new();
+        for (id, _) in &self.impls {
+            if !self.emitted_impls.contains(id) {
+                ids.push(*id);
+            }
+        }
+        for impl_id in ids {
+            let _ = self.ensure_impl_emitted(impl_id, statics);
+        }
+    }
+
+    pub fn impl_method_count(&self, impl_id: ItemId) -> usize {
+        self.impls
+            .get(&impl_id)
+            .map(|info| info.methods.len())
+            .unwrap_or(0)
+    }
+
+    /// Ensures the base `_rt_impl_<hex>` witness table is emitted and returns its symbol name.
+    pub fn ensure_impl_symbol(&mut self, impl_id: ItemId, statics: &mut StaticPool) -> String {
+        self.ensure_impl_emitted(impl_id, statics)
+    }
+
+    /// Materializes a concrete term table for `term_idx` and returns its Mach-O symbol name.
+    ///
+    /// For `Term::Impl(impl_id, args)`, emits a specialized witness table whose `[+8]` slot
+    /// points to the materialized site table for `args` when `args` is non-empty; otherwise
+    /// returns the shared `_rt_impl_<hex>` symbol.
+    pub fn materialize_term(
+        &mut self,
+        term_idx: TermIndex,
+        terms: &[Term<'_>],
+        registry: &TypeRegistry,
+        statics: &mut StaticPool,
+    ) -> String {
+        if let Some(Term::Impl(impl_id, args)) = terms.get(term_idx as usize) {
+            let arg_list: Vec<TermIndex> = args.clone().collect();
+            if arg_list.is_empty() {
+                return self.ensure_impl_emitted(*impl_id, statics);
+            }
+            let base_sym = self.ensure_impl_emitted(*impl_id, statics);
+            let mut arg_syms: Vec<String> = Vec::with_capacity(arg_list.len());
+            for a in arg_list {
+                arg_syms.push(self.materialize_term(a, terms, registry, statics));
+            }
+            let site_sym = self.emit_site_table(&arg_syms, statics);
+            if let Some(info) = self.impls.get(impl_id) {
+                let methods = info.methods.clone();
+                let parts_ptr_sym = if !info.parts.is_empty() {
+                    Some(format!("_rt_parts_{:016x}", impl_id.to_bits()))
+                } else {
+                    None
+                };
+                let id = self.next_id;
+                self.next_id += 1;
+                let spec_sym = format!("_rt_impl_{:016x}_{id}", impl_id.to_bits());
+                let (bytes, relocs) =
+                    encode_impl_table(*impl_id, &methods, parts_ptr_sym, Some(site_sym));
+                statics.add_raw_data(spec_sym.clone(), bytes, relocs, 8);
+                return spec_sym;
+            }
+            return base_sym;
+        }
+        if let Some(Term::Part(w_idx, part_idx)) = terms.get(term_idx as usize) {
+            if let Some(resolved_sym) =
+                self.resolve_part_symbol(*w_idx, *part_idx, terms, registry, statics, 0)
+            {
+                return resolved_sym;
+            }
+        }
+        if let Some(Term::Const(n)) = terms.get(term_idx as usize) {
+            let key = format!("const:{n}");
+            if let Some(existing) = self.layout_tables.get(&key) {
+                return existing.clone();
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            let sym_name = format!("_rt_const_{:016x}_{id}", self.bundle_tag);
+            let mut bytes: Vec<u8> = Vec::with_capacity(32);
+            bytes.extend_from_slice(&n.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            statics.add_raw_data(sym_name.clone(), bytes, Vec::new(), 8);
+            self.layout_tables.insert(key, sym_name.clone());
+            return sym_name;
+        }
+
+        let sz = layout::ty_size(Ty::Term(term_idx), terms, registry) as u64;
+        let al = (layout::ty_align(Ty::Term(term_idx), terms, registry) as u64).max(1);
+        let type_id = term_type_id(term_idx, terms, registry);
+        let key = format!("{sz}:{al}:{type_id:016x}");
+        if let Some(existing) = self.layout_tables.get(&key) {
+            return existing.clone();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let sym_name = format!("_rt_tbl_{:016x}_{id}", self.bundle_tag);
+        let mut bytes: Vec<u8> = Vec::with_capacity(32);
+        bytes.extend_from_slice(&sz.to_le_bytes());
+        bytes.extend_from_slice(&al.to_le_bytes());
+        bytes.extend_from_slice(&type_id.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        statics.add_raw_data(sym_name.clone(), bytes, Vec::new(), 8);
+        self.layout_tables.insert(key, sym_name.clone());
+        sym_name
+    }
+
+    /// Materializes a static site table pointing to `entry_syms` and returns its symbol name.
+    pub fn emit_site_table(
+        &mut self,
+        entry_syms: &[String],
+        statics: &mut StaticPool,
+    ) -> String {
+        let mut key = String::new();
+        let mut i = 0usize;
+        while i < entry_syms.len() {
+            if i > 0 {
+                key.push(';');
+            }
+            key.push_str(entry_syms[i].as_str());
+            i += 1;
+        }
+        if let Some(existing) = self.site_tables.get(&key) {
+            return existing.clone();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let sym_name = format!("_rt_site_{:016x}_{id}", self.bundle_tag);
+        let mut bytes: Vec<u8> = Vec::with_capacity(entry_syms.len() * 8);
+        let mut relocs: Vec<(u32, String)> = Vec::with_capacity(entry_syms.len());
+        let mut idx = 0usize;
+        while idx < entry_syms.len() {
+            let off = (idx as u32) * 8;
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            if !entry_syms[idx].is_empty() {
+                relocs.push((off, entry_syms[idx].clone()));
+            }
+            idx += 1;
+        }
+        statics.add_raw_data(sym_name.clone(), bytes, relocs, 8);
+        self.site_tables.insert(key, sym_name.clone());
+        sym_name
+    }
+
+    fn ensure_impl_emitted(&mut self, impl_id: ItemId, statics: &mut StaticPool) -> String {
+        let sym_name = mangle_impl_table_symbol(impl_id);
+        if !self.emitted_impls.contains(&impl_id) {
+            if let Some(info) = self.impls.get(&impl_id) {
+                let methods = info.methods.clone();
+                let part_indices = info.parts.clone();
+                // Mark emitted before recursing on parts to guard against cyclic impl graphs.
+                self.emitted_impls.insert(impl_id);
+                let mut part_impl_ids: Vec<Option<ItemId>> = Vec::with_capacity(part_indices.len());
+                for &pt in &part_indices {
+                    let pid = match info.terms.get(pt as usize) {
+                        Some(OwnedTerm::Impl(id)) => Some(*id),
+                        Some(OwnedTerm::Part(w, p)) => {
+                            self.resolve_owned_part_impl_id(&info.terms, *w, *p, 0)
+                        }
+                        _ => None,
+                    };
+                    part_impl_ids.push(pid);
+                }
+                let mut part_syms: Vec<String> = Vec::with_capacity(part_impl_ids.len());
+                for pid_opt in part_impl_ids {
+                    if let Some(pid) = pid_opt {
+                        part_syms.push(self.ensure_impl_emitted(pid, statics));
+                    } else {
+                        part_syms.push(String::new());
+                    }
+                }
+                let parts_ptr_sym = if !part_syms.is_empty() {
+                    let psym = format!("_rt_parts_{:016x}", impl_id.to_bits());
+                    let mut pbytes: Vec<u8> = Vec::with_capacity(part_syms.len() * 8);
+                    let mut prelocs: Vec<(u32, String)> = Vec::with_capacity(part_syms.len());
+                    let mut pi = 0usize;
+                    while pi < part_syms.len() {
+                        pbytes.extend_from_slice(&0u64.to_le_bytes());
+                        if !part_syms[pi].is_empty() {
+                            prelocs.push(((pi as u32) * 8, part_syms[pi].clone()));
+                        }
+                        pi += 1;
+                    }
+                    statics.add_raw_data(psym.clone(), pbytes, prelocs, 8);
+                    Some(psym)
+                } else {
+                    None
+                };
+                let (bytes, relocs) = encode_impl_table(impl_id, &methods, parts_ptr_sym, None);
+                statics.add_raw_data(sym_name.clone(), bytes, relocs, 8);
+            }
+        }
+        sym_name
+    }
+
+    fn resolve_owned_part_impl_id(
+        &self,
+        owner_terms: &[OwnedTerm],
+        w_idx: u32,
+        part_idx: u32,
+        depth: u32,
+    ) -> Option<ItemId> {
+        if depth > 16 {
+            return None;
+        }
+        let parent_impl_id = match owner_terms.get(w_idx as usize)? {
+            OwnedTerm::Impl(id) => *id,
+            OwnedTerm::Part(pw, pp) => {
+                self.resolve_owned_part_impl_id(owner_terms, *pw, *pp, depth + 1)?
+            }
+            _ => return None,
+        };
+        let parent = self.impls.get(&parent_impl_id)?;
+        let target_term_idx = *parent.parts.get(part_idx as usize)?;
+        match parent.terms.get(target_term_idx as usize)? {
+            OwnedTerm::Impl(id) => Some(*id),
+            OwnedTerm::Part(cw, cp) => {
+                self.resolve_owned_part_impl_id(&parent.terms, *cw, *cp, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_part_symbol(
+        &mut self,
+        w_idx: TermIndex,
+        part_idx: u32,
+        terms: &[Term<'_>],
+        registry: &TypeRegistry,
+        statics: &mut StaticPool,
+        depth: u32,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let impl_id = match terms.get(w_idx as usize)? {
+            Term::Impl(id, _) => *id,
+            Term::Part(pw, pp) => {
+                let p_sym =
+                    self.resolve_part_symbol(*pw, *pp, terms, registry, statics, depth + 1)?;
+                let hex = p_sym.strip_prefix("_rt_impl_")?;
+                let id_bits = u64::from_str_radix(hex, 16).ok()?;
+                ItemId::from_bits(id_bits)
+            }
+            _ => return None,
+        };
+        let info = self.impls.get(&impl_id)?;
+        let target_term_idx = *info.parts.get(part_idx as usize)?;
+        let part_impl_id = match info.terms.get(target_term_idx as usize)? {
+            OwnedTerm::Impl(id) => Some(*id),
+            OwnedTerm::Part(cw, cp) => {
+                self.resolve_owned_part_impl_id(&info.terms, *cw, *cp, depth + 1)
+            }
+            _ => None,
+        };
+        if let Some(pid) = part_impl_id {
+            return Some(self.ensure_impl_emitted(pid, statics));
+        }
+        None
+    }
+}
+
+fn encode_impl_table(
+    impl_id: ItemId,
+    methods: &[ItemId],
+    parts_ptr_sym: Option<String>,
+    site_ptr_sym: Option<String>,
+) -> (Vec<u8>, Vec<(u32, String)>) {
+    let total_words = 4 + methods.len();
+    let mut bytes: Vec<u8> = Vec::with_capacity(total_words * 8);
+    let mut relocs: Vec<(u32, String)> = Vec::with_capacity(methods.len() + 2);
+    // [+0] size = 0, [+8] optional impl_site_ptr (0 for concrete impls), [+16] type_id = impl_id, [+24] parts_ptr
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    if let Some(ssym) = site_ptr_sym {
+        relocs.push((TABLE_ALIGN_OFF, ssym));
+    }
+    bytes.extend_from_slice(&impl_id.to_bits().to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    if let Some(psym) = parts_ptr_sym {
+        relocs.push((TABLE_WITNESS_OFF, psym));
+    }
+    let mut i = 0usize;
+    while i < methods.len() {
+        let off = (TABLE_FIRST_METHOD_OFF as u32).wrapping_add((i as u32) * 8);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        relocs.push((off, multi::mangle_fn_symbol(methods[i])));
+        i += 1;
+    }
+    (bytes, relocs)
 }

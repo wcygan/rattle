@@ -6,7 +6,7 @@ CFLAGS := -arch arm64 -O2 -Wall -Wextra -Werror
 
 .PHONY: all check-x18 check-svc test clean
 
-all: darwin_syscalls.o darwin_syscalls_stubs.o darwin_syscalls_all.o libdarwin_syscalls.a
+all: darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o darwin_syscalls_all.o libdarwin_syscalls.a
 
 darwin_syscalls.o: darwin_syscalls.c darwin_syscalls.h
 	$(CC) $(CFLAGS) -c darwin_syscalls.c -o darwin_syscalls.o
@@ -14,12 +14,15 @@ darwin_syscalls.o: darwin_syscalls.c darwin_syscalls.h
 darwin_syscalls_stubs.o: darwin_syscalls_stubs.c
 	$(CC) $(CFLAGS) -c darwin_syscalls_stubs.c -o darwin_syscalls_stubs.o
 
-darwin_syscalls_all.o: darwin_syscalls.o darwin_syscalls_stubs.o
-	ld -r -arch arm64 darwin_syscalls.o darwin_syscalls_stubs.o -o darwin_syscalls_all.o
+global_alloc_darwin.o: global_alloc_darwin.c
+	$(CC) $(CFLAGS) -c global_alloc_darwin.c -o global_alloc_darwin.o
 
-libdarwin_syscalls.a: darwin_syscalls.o darwin_syscalls_stubs.o
+darwin_syscalls_all.o: darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o
+	ld -r -arch arm64 darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o -o darwin_syscalls_all.o
+
+libdarwin_syscalls.a: darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o
 	rm -f libdarwin_syscalls.a
-	ar rcs libdarwin_syscalls.a darwin_syscalls.o darwin_syscalls_stubs.o
+	ar rcs libdarwin_syscalls.a darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o
 
 check-x18: darwin_syscalls_all.o
 	@if otool -tv darwin_syscalls_all.o | grep -E '\b[xw]18\b'; then \
@@ -44,4 +47,4 @@ test: check-x18 check-svc test_darwin_syscalls
 	./test_darwin_syscalls
 
 clean:
-	rm -f darwin_syscalls.o darwin_syscalls_stubs.o darwin_syscalls_all.o libdarwin_syscalls.a test_darwin_syscalls
+	rm -f darwin_syscalls.o darwin_syscalls_stubs.o global_alloc_darwin.o darwin_syscalls_all.o libdarwin_syscalls.a test_darwin_syscalls

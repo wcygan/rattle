@@ -7,8 +7,9 @@
 use arm64::{Assembler, Cond, Label, Reg, VReg};
 use base::ItemId;
 use mir::{
-    AbortKind, BinaryOp, Body, BulkOp, Declaration, Format, Function, FunctionRef, IntTy,
-    Intrinsic, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp, WideOp,
+    AbortKind, BinaryOp, Body, BulkOp, Declaration, Format, Function, FunctionRef, GenericArg,
+    IntTy, Intrinsic, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
+    WideOp,
 };
 use mir_library::{Bodies, Defined};
 use object::Arm64Reloc;
@@ -155,7 +156,516 @@ struct FrameState {
     /// When the function is generic (`parameter_count > 0`), `x17` (`generic::TABLE_REG`) holds
     /// the caller-supplied site/witness table pointer on entry; this holds its saved stack offset.
     table_ptr_off: Option<u32>,
+    /// Reusable stack buffer in the caller's frame for forwarding dynamic site tables
+    /// to generic callees (`x17 = sp + fwd_site_off`).
+    fwd_site_off: Option<u32>,
+    /// 4x16-byte scratch slots for passing non-`Copy` operands by pointer to open `Ty::Term` params.
+    arg_tmp_off: u32,
+    /// Optional stack scratch buffer for wrapping dynamic `Term::Impl(id, args)` witnesses with
+    /// their runtime `impl_site_table` pointer stored at `[+8]`.
+    impl_wrap_off: Option<u32>,
+    impl_wrap_len: u32,
     generic_param_count: u32,
+}
+
+const OPEN_TERM_SLOT_SIZE: u32 = 256;
+
+fn open_term_index(ty: Ty, generic_param_count: u32) -> Option<u32> {
+    match ty {
+        Ty::Term(ti) if ti < generic_param_count => Some(ti),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `ty` is an open generic type parameter OR a generic enum/struct (like
+/// `Result<T, E>` or `Option<T>`) whose concrete size depends on an open type parameter `T`/`E`.
+fn ty_is_open_param(ty: Ty, generic_param_count: u32, terms: &[Term<'_>], registry: &TypeRegistry) -> bool {
+    let Ty::Term(ti) = ty else {
+        return false;
+    };
+    if ti < generic_param_count {
+        return true;
+    }
+    if let Some(Term::Named(id, args)) = terms.get(ti as usize) {
+        if let Some(def) = registry.get(id) {
+            let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+            for variant in &def.variants {
+                for &fty in variant {
+                    if let Ty::Term(fi) = fty {
+                        if let Some(&arg_ti) = arg_list.get(fi as usize) {
+                            if arg_ti < generic_param_count {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Copies `len_reg` bytes from `[src_reg]` to `[dst_reg]`, advancing all three registers.
+/// Clobbers `X12`.
+fn term_is_part_chain_of_param(
+    term_idx: mir::TermIndex,
+    param_count: u32,
+    terms: &[Term<'_>],
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if term_idx < param_count {
+        return true;
+    }
+    match terms.get(term_idx as usize) {
+        Some(Term::Part(w_idx, _)) => {
+            term_is_part_chain_of_param(*w_idx, param_count, terms, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn emit_resolve_part_chain(
+    asm: &mut Assembler,
+    dst: Reg,
+    term_idx: mir::TermIndex,
+    param_count: u32,
+    terms: &[Term<'_>],
+    table_ptr_off: Option<u32>,
+    depth: u32,
+) -> Result<(), String> {
+    if depth > 16 {
+        return asm.movz(dst, 0, 0);
+    }
+    if term_idx < param_count {
+        return generic::emit_load_table_slot(asm, dst, term_idx, table_ptr_off);
+    }
+    if let Some(Term::Part(w_idx, part_idx)) = terms.get(term_idx as usize) {
+        emit_resolve_part_chain(asm, dst, *w_idx, param_count, terms, table_ptr_off, depth + 1)?;
+        asm.ldr64(dst, dst, generic::TABLE_WITNESS_OFF)?;
+        return asm.ldr64(dst, dst, (*part_idx).wrapping_mul(8));
+    }
+    asm.movz(dst, 0, 0)
+}
+
+/// If `ty` is a `Term::Named` (such as `(K, V)` or `Bucket<K, V>`) where any field before
+/// `field_idx` is an open `Ty::Term` generic parameter, computes the runtime byte offset of
+/// `field_idx` into `dst` (clobbering `X11`, `X12`) and returns `Ok(true)`.
+fn emit_dynamic_field_offset(
+    asm: &mut Assembler,
+    dst: Reg,
+    ty: Ty,
+    variant: u32,
+    field_idx: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    frame_state: &FrameState,
+) -> Result<bool, String> {
+    if field_idx == 0 {
+        return Ok(false);
+    }
+    let Ty::Term(ti) = ty else {
+        return Ok(false);
+    };
+    let Some(Term::Named(id, args)) = terms.get(ti as usize) else {
+        return Ok(false);
+    };
+    let Some(def) = registry.get(id) else {
+        return Ok(false);
+    };
+    let Some(fields) = def.variants.get(variant as usize) else {
+        return Ok(false);
+    };
+    let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+    let mut has_open_prev = false;
+    let mut chk = 0u32;
+    while chk < field_idx {
+        if let Some(Ty::Term(fi)) = fields.get(chk as usize) {
+            if let Some(&arg_ti) = arg_list.get(*fi as usize) {
+                if arg_ti < frame_state.generic_param_count {
+                    has_open_prev = true;
+                    break;
+                }
+            }
+        }
+        chk += 1;
+    }
+    if !has_open_prev {
+        return Ok(false);
+    }
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_size = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => layout::int_ty_layout(int_ty).size,
+            None => 8,
+        }
+    } else {
+        0
+    };
+    asm.mov_imm64(dst, tag_size as u64)?;
+    let mut i = 0u32;
+    while i < field_idx {
+        let mut emitted_open = false;
+        if let Some(Ty::Term(fi)) = fields.get(i as usize) {
+            if let Some(&arg_ti) = arg_list.get(*fi as usize) {
+                if arg_ti < frame_state.generic_param_count {
+                    // Align cursor up to `align_of::<arg_ti>()`.
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X12,
+                        GenericArg::Known(arg_ti),
+                        true,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                    )?;
+                    asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                    asm.add_reg(dst, dst, Reg::X11);
+                    asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                    asm.and_reg(dst, dst, Reg::X12);
+                    // Add `size_of::<arg_ti>()`.
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X12,
+                        GenericArg::Known(arg_ti),
+                        false,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                    )?;
+                    asm.add_reg(dst, dst, Reg::X12);
+                    emitted_open = true;
+                }
+            }
+        }
+        if !emitted_open {
+            let fl = match fields.get(i as usize) {
+                Some(&fty) => match fty {
+                    Ty::Term(fi) => match arg_list.get(fi as usize) {
+                        Some(&a_ti) => layout::ty_layout(Ty::Term(a_ti), terms, registry),
+                        None => layout::Layout::new(8, 8),
+                    },
+                    other => layout::ty_layout(other, terms, registry),
+                },
+                None => layout::Layout::new(8, 8),
+            };
+            let al = fl.align.max(1) as u64;
+            asm.mov_imm64(Reg::X12, al)?;
+            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+            asm.add_reg(dst, dst, Reg::X11);
+            asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+            asm.and_reg(dst, dst, Reg::X12);
+            asm.mov_imm64(Reg::X12, fl.size as u64)?;
+            asm.add_reg(dst, dst, Reg::X12);
+        }
+        i += 1;
+    }
+    // Align cursor for `field_idx` itself.
+    if let Some(&fty) = fields.get(field_idx as usize) {
+        let mut aligned_open = false;
+        if let Ty::Term(fi) = fty {
+            if let Some(&arg_ti) = arg_list.get(fi as usize) {
+                if arg_ti < frame_state.generic_param_count {
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X12,
+                        GenericArg::Known(arg_ti),
+                        true,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                    )?;
+                    asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                    asm.add_reg(dst, dst, Reg::X11);
+                    asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                    asm.and_reg(dst, dst, Reg::X12);
+                    aligned_open = true;
+                }
+            }
+        }
+        if !aligned_open {
+            let fl = match fty {
+                Ty::Term(fi) => match arg_list.get(fi as usize) {
+                    Some(&a_ti) => layout::ty_layout(Ty::Term(a_ti), terms, registry),
+                    None => layout::Layout::new(8, 8),
+                },
+                other => layout::ty_layout(other, terms, registry),
+            };
+            let al = fl.align.max(1) as u64;
+            asm.mov_imm64(Reg::X12, al)?;
+            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+            asm.add_reg(dst, dst, Reg::X11);
+            asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+            asm.and_reg(dst, dst, Reg::X12);
+        }
+    }
+    Ok(true)
+}
+
+/// Resolves a field's `TermIndex` within a `TypeDefinition` through `OwnedTerm::MaybeUninit`
+/// / `OwnedTerm::Type` wrappers down to a caller generic parameter index (`< generic_param_count`)
+/// or concrete `arg_ti` in `arg_list`.
+fn resolve_def_field_arg(
+    fi: u32,
+    def: &layout::OwnedTypeDef,
+    arg_list: &[mir::TermIndex],
+) -> Option<mir::TermIndex> {
+    let mut cur = fi as usize;
+    let mut depth = 0u32;
+    while depth < 4 {
+        if let Some(&arg_ti) = arg_list.get(cur) {
+            return Some(arg_ti);
+        }
+        match def.terms.get(cur) {
+            Some(layout::OwnedTerm::MaybeUninit(Ty::Term(t)))
+            | Some(layout::OwnedTerm::Type(Ty::Term(t))) => cur = *t as usize,
+            _ => return None,
+        }
+        depth += 1;
+    }
+    None
+}
+
+/// Dynamically computes `(size, align)` of a `Term::Named(id, args)` whose generic args
+/// reference the caller's type parameters (`< generic_param_count`), storing `size` in
+/// `dst_size` and `align` in `dst_align`. Uses `X11`, `X12`, `X13` as scratch registers.
+fn emit_dynamic_named_layout(
+    asm: &mut Assembler,
+    dst_size: Reg,
+    dst_align: Reg,
+    term_idx: mir::TermIndex,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    frame_state: &FrameState,
+) -> Result<bool, String> {
+    if frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
+        return Ok(false);
+    }
+    let Some(Term::Named(id, args)) = terms.get(term_idx as usize) else {
+        return Ok(false);
+    };
+    let Some(def) = registry.get(id) else {
+        return Ok(false);
+    };
+    let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+    if arg_list.is_empty() {
+        return Ok(false);
+    }
+    let has_open_arg = def.variants.iter().any(|fields| {
+        fields.iter().any(|&fty| {
+            if let Ty::Term(fi) = fty {
+                if let Some(arg_ti) = resolve_def_field_arg(fi, def, &arg_list) {
+                    return arg_ti < frame_state.generic_param_count;
+                }
+            }
+            false
+        })
+    });
+    if !has_open_arg {
+        return Ok(false);
+    }
+
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_layout = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => layout::int_ty_layout(int_ty),
+            None => layout::Layout::new(8, 8),
+        }
+    } else {
+        layout::Layout::new(0, 1)
+    };
+    let tag_size = tag_layout.size as u64;
+    let tag_align = tag_layout.align.max(1) as u64;
+
+    if def.variants.len() <= 1 {
+        asm.mov_imm64(dst_size, tag_size)?;
+        asm.mov_imm64(dst_align, tag_align)?;
+        if let Some(fields) = def.variants.first() {
+            for &fty in fields {
+                let mut handled_open = false;
+                if let Ty::Term(fi) = fty {
+                    if let Some(arg_ti) = resolve_def_field_arg(fi, def, &arg_list) {
+                        if arg_ti < frame_state.generic_param_count {
+                            // Load field align into X12, update max align and align_up(size).
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X12,
+                                GenericArg::Known(arg_ti),
+                                true,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                            )?;
+                            // if X12 > dst_align { dst_align = X12 }
+                            let keep_lbl = asm.create_label();
+                            asm.cmp_reg(Reg::X12, dst_align);
+                            asm.b_cond(Cond::LE, keep_lbl);
+                            asm.mov_reg(dst_align, Reg::X12)?;
+                            asm.define_label(keep_lbl)?;
+                            // dst_size = align_up(dst_size, X12)
+                            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                            asm.add_reg(dst_size, dst_size, Reg::X11);
+                            asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                            asm.and_reg(dst_size, dst_size, Reg::X12);
+                            // Add field size.
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X12,
+                                GenericArg::Known(arg_ti),
+                                false,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                            )?;
+                            asm.add_reg(dst_size, dst_size, Reg::X12);
+                            handled_open = true;
+                        }
+                    }
+                }
+                if !handled_open {
+                    let fl = match fty {
+                        Ty::Term(fi) => match arg_list.get(fi as usize) {
+                            Some(&a_ti) => layout::ty_layout(Ty::Term(a_ti), terms, registry),
+                            None => layout::Layout::new(8, 8),
+                        },
+                        other => layout::ty_layout(other, terms, registry),
+                    };
+                    let al = fl.align.max(1) as u64;
+                    asm.mov_imm64(Reg::X12, al)?;
+                    let keep_lbl = asm.create_label();
+                    asm.cmp_reg(Reg::X12, dst_align);
+                    asm.b_cond(Cond::LE, keep_lbl);
+                    asm.mov_reg(dst_align, Reg::X12)?;
+                    asm.define_label(keep_lbl)?;
+                    asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                    asm.add_reg(dst_size, dst_size, Reg::X11);
+                    asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                    asm.and_reg(dst_size, dst_size, Reg::X12);
+                    asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                    asm.add_reg(dst_size, dst_size, Reg::X12);
+                }
+            }
+        }
+        // Final align_up(dst_size, dst_align).
+        asm.sub_imm(Reg::X11, dst_align, 1, false)?;
+        asm.add_reg(dst_size, dst_size, Reg::X11);
+        asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
+        asm.and_reg(dst_size, dst_size, Reg::X12);
+        return Ok(true);
+    }
+
+    // Multi-variant enum: dst_size holds max variant size, dst_align holds max align.
+    asm.mov_imm64(dst_size, tag_size)?;
+    asm.mov_imm64(dst_align, tag_align)?;
+    for fields in &def.variants {
+        asm.mov_imm64(Reg::X13, tag_size)?;
+        for &fty in fields {
+            let mut handled_open = false;
+            if let Ty::Term(fi) = fty {
+                if let Some(arg_ti) = resolve_def_field_arg(fi, def, &arg_list) {
+                    if arg_ti < frame_state.generic_param_count {
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X12,
+                            GenericArg::Known(arg_ti),
+                            true,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                        )?;
+                        let keep_lbl = asm.create_label();
+                        asm.cmp_reg(Reg::X12, dst_align);
+                        asm.b_cond(Cond::LE, keep_lbl);
+                        asm.mov_reg(dst_align, Reg::X12)?;
+                        asm.define_label(keep_lbl)?;
+                        asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X11);
+                        asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                        asm.and_reg(Reg::X13, Reg::X13, Reg::X12);
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X12,
+                            GenericArg::Known(arg_ti),
+                            false,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                        )?;
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X12);
+                        handled_open = true;
+                    }
+                }
+            }
+            if !handled_open {
+                let fl = match fty {
+                    Ty::Term(fi) => match arg_list.get(fi as usize) {
+                        Some(&a_ti) => layout::ty_layout(Ty::Term(a_ti), terms, registry),
+                        None => layout::Layout::new(8, 8),
+                    },
+                    other => layout::ty_layout(other, terms, registry),
+                };
+                let al = fl.align.max(1) as u64;
+                asm.mov_imm64(Reg::X12, al)?;
+                let keep_lbl = asm.create_label();
+                asm.cmp_reg(Reg::X12, dst_align);
+                asm.b_cond(Cond::LE, keep_lbl);
+                asm.mov_reg(dst_align, Reg::X12)?;
+                asm.define_label(keep_lbl)?;
+                asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                asm.add_reg(Reg::X13, Reg::X13, Reg::X11);
+                asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+                asm.and_reg(Reg::X13, Reg::X13, Reg::X12);
+                asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                asm.add_reg(Reg::X13, Reg::X13, Reg::X12);
+            }
+        }
+        let keep_sz = asm.create_label();
+        asm.cmp_reg(Reg::X13, dst_size);
+        asm.b_cond(Cond::LE, keep_sz);
+        asm.mov_reg(dst_size, Reg::X13)?;
+        asm.define_label(keep_sz)?;
+    }
+    asm.sub_imm(Reg::X11, dst_align, 1, false)?;
+    asm.add_reg(dst_size, dst_size, Reg::X11);
+    asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
+    asm.and_reg(dst_size, dst_size, Reg::X12);
+    Ok(true)
+}
+
+fn emit_copy_bytes_dynamic(
+    asm: &mut Assembler,
+    dst_reg: Reg,
+    src_reg: Reg,
+    len_reg: Reg,
+) -> Result<(), String> {
+    let loop_lbl = asm.create_label();
+    let done_lbl = asm.create_label();
+    asm.define_label(loop_lbl)?;
+    asm.cmp_imm(len_reg, 0, false)?;
+    asm.b_cond(Cond::EQ, done_lbl);
+    asm.ldrb8(Reg::X12, src_reg, 0)?;
+    asm.strb8(Reg::X12, dst_reg, 0)?;
+    asm.add_imm(src_reg, src_reg, 1, false)?;
+    asm.add_imm(dst_reg, dst_reg, 1, false)?;
+    asm.sub_imm(len_reg, len_reg, 1, false)?;
+    asm.b(loop_lbl);
+    asm.define_label(done_lbl)
 }
 
 impl FrameState {
@@ -772,12 +1282,50 @@ fn compile_multi_inner(
     lib_mode: bool,
     with_runtime: bool,
 ) -> Result<Vec<u8>, String> {
-    let (registry, statics) = multi::merge_declarations(bundles)?;
+    let (registry, mut statics) = multi::merge_declarations(bundles)?;
     let all_funcs = multi::merge_functions(bundles);
+    let bundle_tag = all_funcs
+        .first()
+        .map(|d| d.id.to_bits())
+        .unwrap_or(0x4152_4d36_345f_5442);
+    let mut tables = generic::TablePool::new(bundle_tag);
+    for b in bundles {
+        tables.register_declarations(b.declarations());
+    }
+    if lib_mode {
+        tables.emit_concrete_impl_tables(&mut statics);
+    }
 
     let mut by_id: HashMap<ItemId, &Defined> = HashMap::new();
+    let mut fn_open_params: HashMap<ItemId, Vec<bool>> = HashMap::new();
+    let mut fn_open_results: HashSet<ItemId> = HashSet::new();
     for def in &all_funcs {
         by_id.insert(def.id, *def);
+        if let Some(src) = &def.source {
+            let f = src.function.get();
+            let gp = f.generics.parameter_count;
+            let mut fn_terms: Vec<Term<'_>> =
+                Vec::with_capacity((gp as usize) + f.generics.terms.len());
+            let mut k = 0u32;
+            while k < gp {
+                fn_terms.push(Term::Const(0));
+                k += 1;
+            }
+            for t in f.generics.terms.clone() {
+                fn_terms.push(t);
+            }
+            let flags: Vec<bool> = f
+                .parameters
+                .clone()
+                .map(|ty| ty_is_open_param(ty, gp, &fn_terms, &registry))
+                .collect();
+            if flags.iter().any(|&b| b) {
+                fn_open_params.insert(def.id, flags);
+            }
+            if open_term_index(f.result, gp).is_some() {
+                fn_open_results.insert(def.id);
+            }
+        }
     }
 
     let (main_id_opt, reachable_ids) = if lib_mode {
@@ -803,18 +1351,34 @@ fn compile_multi_inner(
     let mut pending_relocs: Vec<PendingCallReloc> = Vec::new();
     let mut patchups: Vec<InsnPatch> = Vec::new();
     let mut func_metas: Vec<FuncMeta> = Vec::new();
+    let mut lowered_ids: HashSet<ItemId> = HashSet::new();
+    let mut worklist: Vec<ItemId> = reachable_ids;
 
-    for id in &reachable_ids {
-        let Some(def) = by_id.get(id) else {
+    let mut wl_idx = 0usize;
+    while wl_idx < worklist.len() {
+        let id = worklist[wl_idx];
+        wl_idx += 1;
+        if !lowered_ids.insert(id) {
+            continue;
+        }
+        if !lib_mode && is_darwin_global_alloc(id) {
+            continue;
+        }
+        let Some(def) = by_id.get(&id) else {
             return Err(format!(
                 "missing definition for reachable function 0x{:016x}",
                 id.to_bits()
             ));
         };
-        let Some(label) = fn_labels.get(id).copied() else {
-            return Err("internal error: missing function label".to_string());
+        let label = match fn_labels.get(&id).copied() {
+            Some(l) => l,
+            None => {
+                let l = asm.create_label();
+                fn_labels.insert(id, l);
+                l
+            }
         };
-        let is_main = main_id_opt == Some(*id);
+        let is_main = main_id_opt == Some(id);
         let offset = asm.pos();
         // Deterministic cross-crate symbol mangling: `_rt_<item_id_hex>`
         let sym_name = if is_main {
@@ -824,10 +1388,10 @@ fn compile_multi_inner(
                 "_main".to_string()
             }
         } else {
-            multi::mangle_fn_symbol(*id)
+            multi::mangle_fn_symbol(id)
         };
         func_metas.push(FuncMeta {
-            id: *id,
+            id,
             sym_name,
             offset,
             is_main,
@@ -838,12 +1402,56 @@ fn compile_multi_inner(
             is_main,
             with_runtime,
             &registry,
-            &statics,
+            &mut statics,
+            &mut tables,
             &fn_labels,
+            &fn_open_params,
+            &fn_open_results,
             &mut pending_relocs,
             &mut patchups,
             &mut asm,
         )?;
+        // In whole-program mode, any `Declaration::Impl` witness table materialized during
+        // lowering may reference trait methods not reached by direct `Statement::Call` edges.
+        // Transitively enqueue those methods and their callees so the link is self-contained.
+        if !lib_mode && wl_idx == worklist.len() {
+            let mut extra_seeds: Vec<ItemId> = Vec::new();
+            for impl_id in &tables.emitted_impls {
+                if let Some(info) = tables.impls.get(impl_id) {
+                    for &m_id in &info.methods {
+                        if !lowered_ids.contains(&m_id) {
+                            extra_seeds.push(m_id);
+                        }
+                    }
+                }
+            }
+            if !extra_seeds.is_empty() {
+                let mut seen_extra: HashSet<ItemId> = HashSet::new();
+                while let Some(seed) = extra_seeds.pop() {
+                    if lowered_ids.contains(&seed) || !seen_extra.insert(seed) {
+                        continue;
+                    }
+                    let Some(mdef) = by_id.get(&seed) else {
+                        continue;
+                    };
+                    let Some(msrc) = &mdef.source else {
+                        continue;
+                    };
+                    if !fn_labels.contains_key(&seed) {
+                        fn_labels.insert(seed, asm.create_label());
+                    }
+                    worklist.push(seed);
+                    let mf = msrc.function.get();
+                    let mut called = Vec::new();
+                    scan_body_calls(mf.body.clone(), &mut called);
+                    for c in called {
+                        if !is_builtin_callee(c) && !lowered_ids.contains(&c) {
+                            extra_seeds.push(c);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut text = asm.finish_text()?;
@@ -919,6 +1527,16 @@ fn intern_named(
     symbols.push(FullSymbol::ext_undef(owned.clone()));
     index.insert(owned, idx);
     idx
+}
+
+/// The 4 `global` allocator entry points provided by `darwin_syscalls/global_alloc_darwin.c`
+/// via `libSystem` (`malloc`/`calloc`/`posix_memalign`/`free`/`realloc`).
+fn is_darwin_global_alloc(id: ItemId) -> bool {
+    let bits = id.to_bits();
+    bits == 0x0a75_75dc_e502_0cf0
+        || bits == 0x7313_ef7e_e11d_e1a5
+        || bits == 0xd12a_2ea9_60f3_526b
+        || bits == 0xdfa1_0cc1_858d_7ab4
 }
 
 fn find_main<'a>(functions: &[&'a Defined]) -> Result<&'a Defined, String> {
@@ -1080,32 +1698,37 @@ fn scan_with_storage(
     body: Body<'_>,
     terms: &[Term<'_>],
     registry: &TypeRegistry,
+    generic_param_count: u32,
     cursor: &mut u32,
     offsets: &mut HashMap<u32, u32>,
 ) -> Result<(), String> {
     for stmt in body {
         match stmt {
             Statement::WithStorage(ptr_local, storage_ty, inner) => {
-                let sz = layout::ty_size(storage_ty, terms, registry);
+                let sz = if ty_is_open_param(storage_ty, generic_param_count, terms, registry) {
+                    OPEN_TERM_SLOT_SIZE
+                } else {
+                    layout::ty_size(storage_ty, terms, registry)
+                };
                 let alloc = layout::align_up_u32(sz.max(1), 16);
                 offsets.insert(ptr_local, *cursor);
                 *cursor += alloc;
-                scan_with_storage(inner, terms, registry, cursor, offsets)?;
+                scan_with_storage(inner, terms, registry, generic_param_count, cursor, offsets)?;
             }
             Statement::Block(inner)
             | Statement::Loop(inner)
             | Statement::WithWitness(_, _, _, _, inner) => {
-                scan_with_storage(inner, terms, registry, cursor, offsets)?;
+                scan_with_storage(inner, terms, registry, generic_param_count, cursor, offsets)?;
             }
             Statement::Cond(_, then_b, else_b) => {
-                scan_with_storage(then_b, terms, registry, cursor, offsets)?;
-                scan_with_storage(else_b, terms, registry, cursor, offsets)?;
+                scan_with_storage(then_b, terms, registry, generic_param_count, cursor, offsets)?;
+                scan_with_storage(else_b, terms, registry, generic_param_count, cursor, offsets)?;
             }
             Statement::Switch(_, arms, default_b) => {
                 for arm in arms {
-                    scan_with_storage(arm.body, terms, registry, cursor, offsets)?;
+                    scan_with_storage(arm.body, terms, registry, generic_param_count, cursor, offsets)?;
                 }
-                scan_with_storage(default_b, terms, registry, cursor, offsets)?;
+                scan_with_storage(default_b, terms, registry, generic_param_count, cursor, offsets)?;
             }
             _ => {}
         }
@@ -1136,14 +1759,65 @@ fn is_name_suffix(name: &str, suffix: &str) -> bool {
     true
 }
 
+fn scan_max_generic_args(body: Body<'_>) -> usize {
+    let mut max_n = 0usize;
+    for stmt in body {
+        match stmt {
+            Statement::Call(_, FunctionRef::Function(_, gargs), _)
+            | Statement::Call(_, FunctionRef::Method(_, _, _, gargs), _) => {
+                let n = gargs.len();
+                if n > max_n {
+                    max_n = n;
+                }
+            }
+            Statement::Block(inner)
+            | Statement::Loop(inner)
+            | Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner) => {
+                let n = scan_max_generic_args(inner);
+                if n > max_n {
+                    max_n = n;
+                }
+            }
+            Statement::Cond(_, then_b, else_b) => {
+                let n1 = scan_max_generic_args(then_b);
+                let n2 = scan_max_generic_args(else_b);
+                if n1 > max_n {
+                    max_n = n1;
+                }
+                if n2 > max_n {
+                    max_n = n2;
+                }
+            }
+            Statement::Switch(_, arms, default_b) => {
+                for arm in arms {
+                    let n = scan_max_generic_args(arm.body);
+                    if n > max_n {
+                        max_n = n;
+                    }
+                }
+                let n = scan_max_generic_args(default_b);
+                if n > max_n {
+                    max_n = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    max_n
+}
+
 fn lower_function(
     def: &Defined,
     label: Label,
     is_main: bool,
     with_runtime: bool,
     registry: &TypeRegistry,
-    statics: &StaticPool,
+    statics: &mut StaticPool,
+    tables: &mut generic::TablePool,
     fn_labels: &HashMap<ItemId, Label>,
+    fn_open_params: &HashMap<ItemId, Vec<bool>>,
+    fn_open_results: &HashSet<ItemId>,
     pending_relocs: &mut Vec<PendingCallReloc>,
     patchups: &mut Vec<InsnPatch>,
     asm: &mut Assembler,
@@ -1160,7 +1834,21 @@ fn lower_function(
     let params: Vec<Ty> = f.parameters.clone().collect();
     let vars: Vec<Ty> = f.variables.clone().collect();
     let param_count = params.len();
-    let terms: Vec<Term<'_>> = f.generics.terms.clone().collect();
+    // In Rattle MIR, `TermIndex` is offset by `generics.parameter_count`:
+    // indices `0..parameter_count` are generic parameters, and `parameter_count..`
+    // index into `generics.terms`. Pad the front with `Term::Const(0)` placeholders
+    // so direct indexing `terms[term_idx]` always resolves the right term.
+    let mut terms: Vec<Term<'_>> = Vec::with_capacity(
+        (f.generics.parameter_count as usize) + f.generics.terms.len(),
+    );
+    let mut gp = 0u32;
+    while gp < f.generics.parameter_count {
+        terms.push(Term::Const(0));
+        gp += 1;
+    }
+    for t in f.generics.terms.clone() {
+        terms.push(t);
+    }
 
     // Compute per-local stack layout (minimum 16 bytes so every local can hold a fat pointer
     // or 2-word Option/Result/u128 safely, growing for large structs/arrays).
@@ -1172,7 +1860,11 @@ fn lower_function(
     let mut l_idx = 0usize;
     while l_idx < param_count {
         let ty = params[l_idx];
-        let sz = layout::ty_size(ty, &terms, registry).max(16);
+        let sz = if ty_is_open_param(ty, f.generics.parameter_count, &terms, registry) {
+            OPEN_TERM_SLOT_SIZE
+        } else {
+            layout::ty_size(ty, &terms, registry).max(16)
+        };
         let slot_bytes = layout::align_up_u32(sz, 16);
         local_offsets.insert(l_idx as u32, frame_cursor);
         local_tys.insert(l_idx as u32, ty);
@@ -1185,7 +1877,11 @@ fn lower_function(
     while v_idx < vars.len() {
         let local = (param_count + v_idx) as u32;
         let ty = vars[v_idx];
-        let sz = layout::ty_size(ty, &terms, registry).max(16);
+        let sz = if ty_is_open_param(ty, f.generics.parameter_count, &terms, registry) {
+            OPEN_TERM_SLOT_SIZE
+        } else {
+            layout::ty_size(ty, &terms, registry).max(16)
+        };
         let slot_bytes = layout::align_up_u32(sz, 16);
         local_offsets.insert(local, frame_cursor);
         local_tys.insert(local, ty);
@@ -1194,9 +1890,12 @@ fn lower_function(
         v_idx += 1;
     }
 
-    // Reserve hidden return buffer pointer slot (`x8`) if returning a large aggregate (>16 bytes).
+    // Reserve hidden return buffer pointer slot (`x8`) if returning a large aggregate (>16 bytes)
+    // or an open generic type parameter `Ty::Term(t)`.
     let ret_size = layout::ty_size(f.result, &terms, registry);
-    let sret_ptr_off = if ret_size > 16 {
+    let sret_ptr_off = if ret_size > 16
+        || open_term_index(f.result, f.generics.parameter_count).is_some()
+    {
         let off = frame_cursor;
         frame_cursor += 16;
         Some(off)
@@ -1213,11 +1912,45 @@ fn lower_function(
         None
     };
 
+    // Reserve reusable buffer for forwarding dynamic site tables at generic call sites.
+    let max_fwd_args = if f.generics.parameter_count > 0 {
+        scan_max_generic_args(f.body.clone())
+    } else {
+        0
+    };
+    let fwd_site_off = if max_fwd_args > 0 {
+        let off = frame_cursor;
+        let bytes = layout::align_up_u32((max_fwd_args as u32).wrapping_mul(8), 16);
+        frame_cursor += bytes;
+        Some(off)
+    } else {
+        None
+    };
+
+    let has_dyn_impl_term = f.generics.parameter_count > 0
+        && terms.iter().any(|t| match t {
+            Term::Impl(_, args) => args.len() > 0,
+            Term::Named(_, args) => args.len() > 0,
+            _ => false,
+        });
+    let (impl_wrap_off, impl_wrap_len) = if has_dyn_impl_term {
+        let off = frame_cursor;
+        let len = 512u32;
+        frame_cursor += len;
+        (Some(off), len)
+    } else {
+        (None, 0)
+    };
+
+    let arg_tmp_off = frame_cursor;
+    frame_cursor += 64;
+
     let mut storage_offsets = HashMap::new();
     scan_with_storage(
         f.body.clone(),
         &terms,
         registry,
+        f.generics.parameter_count,
         &mut frame_cursor,
         &mut storage_offsets,
     )?;
@@ -1237,6 +1970,10 @@ fn lower_function(
         with_runtime,
         sret_ptr_off,
         table_ptr_off,
+        fwd_site_off,
+        arg_tmp_off,
+        impl_wrap_off,
+        impl_wrap_len,
         generic_param_count: f.generics.parameter_count,
     };
 
@@ -1245,6 +1982,25 @@ fn lower_function(
     asm.mov_reg(Reg::X29, Reg::SP)?;
     emit_save_callee_saved(asm, frame_state.saved_pairs)?;
     emit_adjust_sp(asm, frame_size, false)?;
+    // Zero-initialize the local frame so uninitialized padding/high words of ZSTs,
+    // `Option`/`Result` payloads, and `WithStorage` slots never leak stale stack values.
+    if frame_size > 0 && frame_size <= 496 {
+        let mut zoff = 0u32;
+        while zoff < frame_size {
+            asm.stp_off(Reg::XZR, Reg::XZR, Reg::SP, zoff as i32)?;
+            zoff += 16;
+        }
+    } else if frame_size > 496 {
+        let zloop = asm.create_label();
+        asm.add_imm(Reg::X9, Reg::SP, 0, false)?;
+        asm.mov_imm64(Reg::X10, (frame_size / 16) as u64)?;
+        asm.define_label(zloop)?;
+        asm.stp_off(Reg::XZR, Reg::XZR, Reg::X9, 0)?;
+        asm.add_imm(Reg::X9, Reg::X9, 16, false)?;
+        asm.sub_imm(Reg::X10, Reg::X10, 1, false)?;
+        asm.cmp_imm(Reg::X10, 0, false)?;
+        asm.b_cond(Cond::NE, zloop);
+    }
 
     if is_main && !with_runtime {
         // Main thread starts with TLS delta register `x28 = 0`.
@@ -1258,10 +2014,31 @@ fn lower_function(
         emit_store_sp_off(asm, generic::TABLE_REG, tbl_off)?;
     }
 
+    let has_large_param = params.iter().any(|&ty| {
+        ty_is_open_param(ty, f.generics.parameter_count, &terms, registry)
+            || layout::ty_size(ty, &terms, registry) > 16
+    });
+    if has_large_param {
+        let mut sr = 0u32;
+        while sr < 4 {
+            let off = frame_state.arg_tmp_off.wrapping_add(sr * 16);
+            emit_store_sp_off(asm, Reg::gpr(sr * 2)?, off)?;
+            emit_store_sp_off(asm, Reg::gpr(sr * 2 + 1)?, off + 8)?;
+            sr += 1;
+        }
+    }
+
     let mut p = 0usize;
     while p < param_count {
         let (r0, r1) = if p < 4 {
-            (Reg::gpr((p * 2) as u32)?, Reg::gpr((p * 2 + 1) as u32)?)
+            if has_large_param {
+                let off = frame_state.arg_tmp_off.wrapping_add((p as u32) * 16);
+                emit_load_sp_off(asm, Reg::X14, off)?;
+                emit_load_sp_off(asm, Reg::X15, off + 8)?;
+                (Reg::X14, Reg::X15)
+            } else {
+                (Reg::gpr((p * 2) as u32)?, Reg::gpr((p * 2 + 1) as u32)?)
+            }
         } else {
             let caller_off = 16u32 + ((p - 4) as u32) * 16;
             if caller_off <= 32760 && (caller_off & 7) == 0 {
@@ -1276,17 +2053,63 @@ fn lower_function(
             (Reg::X14, Reg::X15)
         };
         let p_local = p as u32;
-        let p_size = layout::ty_size(params[p], &terms, registry);
-        if p_size > 16 {
-            // Large aggregate passed by hidden pointer in `r0` -> copy into local frame slot.
+        if let Some(term_idx) = open_term_index(params[p], f.generics.parameter_count) {
+            // Open generic parameter passed by pointer (`Passing::Address`): copy `size_of::<T>()`
+            // bytes dynamically from `r0` into this local's inline slot.
             let dst_off = frame_state.slot_offset(p_local);
             emit_lea_sp(asm, Reg::X9, dst_off)?;
             asm.mov_reg(Reg::X10, r0)?;
-            emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, p_size, pending_relocs)?;
+            generic::emit_measure_from(
+                asm,
+                Reg::X11,
+                GenericArg::Known(term_idx),
+                false,
+                f.generics.parameter_count,
+                &terms,
+                registry,
+                frame_state.table_ptr_off,
+                &mut |a, op, dst| emit_load_operand(a, op, dst, &frame_state),
+            )?;
+            emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11)?;
+        } else if ty_is_open_param(params[p], f.generics.parameter_count, &terms, registry) {
+            // Open generic enum/struct (e.g. `Pair<K, V>`, `Result<T, E>`, `Option<T>`)
+            // passed by pointer: compute exact runtime size when possible, else copy static.
+            let dst_off = frame_state.slot_offset(p_local);
+            emit_lea_sp(asm, Reg::X9, dst_off)?;
+            asm.mov_reg(Reg::X10, r0)?;
+            let mut copied_dyn = false;
+            if let Ty::Term(ti) = params[p] {
+                if emit_dynamic_named_layout(
+                    asm,
+                    Reg::X14,
+                    Reg::X15,
+                    ti,
+                    &terms,
+                    registry,
+                    &frame_state,
+                )? {
+                    emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X14)?;
+                    copied_dyn = true;
+                }
+            }
+            if !copied_dyn {
+                let copy_sz =
+                    layout::ty_size(params[p], &terms, registry).max(32).min(OPEN_TERM_SLOT_SIZE);
+                emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, copy_sz, pending_relocs)?;
+            }
         } else {
-            emit_store_slot_word(asm, r0, p_local, 0, &frame_state)?;
-            if !frame_state.promoted.contains_key(&p_local) {
-                emit_store_slot_word(asm, r1, p_local, 8, &frame_state)?;
+            let p_size = layout::ty_size(params[p], &terms, registry);
+            if p_size > 16 {
+                // Large aggregate passed by hidden pointer in `r0` -> copy into local frame slot.
+                let dst_off = frame_state.slot_offset(p_local);
+                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                asm.mov_reg(Reg::X10, r0)?;
+                emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, p_size, pending_relocs)?;
+            } else {
+                emit_store_slot_word(asm, r0, p_local, 0, &frame_state)?;
+                if !frame_state.promoted.contains_key(&p_local) {
+                    emit_store_slot_word(asm, r1, p_local, 8, &frame_state)?;
+                }
             }
         }
         p += 1;
@@ -1299,9 +2122,12 @@ fn lower_function(
         &terms,
         registry,
         statics,
+        tables,
         frame_size,
         is_main,
         fn_labels,
+        fn_open_params,
+        fn_open_results,
         &mut frame_state,
         &mut exit_targets,
         pending_relocs,
@@ -1507,10 +2333,13 @@ fn lower_body<'a>(
     func: &Function<'a>,
     terms: &[Term<'a>],
     registry: &TypeRegistry,
-    statics: &StaticPool,
+    statics: &mut StaticPool,
+    tables: &mut generic::TablePool,
     frame_size: u32,
     is_main: bool,
     fn_labels: &HashMap<ItemId, Label>,
+    fn_open_params: &HashMap<ItemId, Vec<bool>>,
+    fn_open_results: &HashSet<ItemId>,
     frame_state: &mut FrameState,
     exit_targets: &mut Vec<Label>,
     pending_relocs: &mut Vec<PendingCallReloc>,
@@ -1574,9 +2403,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1600,9 +2432,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1617,9 +2452,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1644,9 +2482,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1675,9 +2516,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1694,9 +2538,12 @@ fn lower_body<'a>(
                         terms,
                         registry,
                         statics,
+                        tables,
                         frame_size,
                         is_main,
                         fn_labels,
+                        fn_open_params,
+                        fn_open_results,
                         frame_state,
                         exit_targets,
                         pending_relocs,
@@ -1727,9 +2574,12 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_size,
                     is_main,
                     fn_labels,
+                    fn_open_params,
+                    fn_open_results,
                     frame_state,
                     exit_targets,
                     pending_relocs,
@@ -1746,9 +2596,12 @@ fn lower_body<'a>(
                         terms,
                         registry,
                         statics,
+                        tables,
                         frame_size,
                         is_main,
                         fn_labels,
+                        fn_open_params,
+                        fn_open_results,
                         frame_state,
                         exit_targets,
                         pending_relocs,
@@ -1767,6 +2620,7 @@ fn lower_body<'a>(
                     terms,
                     registry,
                     statics,
+                    tables,
                     frame_state,
                     pending_relocs,
                     patchups,
@@ -1794,7 +2648,82 @@ fn lower_body<'a>(
                         continue;
                     }
                 }
-                let place_sz = layout::ty_size(place.ty, terms, registry);
+                // `place.ty` may be the base container type before field/index projections;
+                // the stored operand carries the exact value type.
+                let store_ty = match src_op {
+                    Operand::Copy(src_local) => frame_state.local_ty(src_local).unwrap_or(place.ty),
+                    Operand::Constant(t, _) | Operand::WideConstant(t, _) => t,
+                };
+                if let Operand::Copy(src_local) = src_op {
+                    if let Some(term_idx) =
+                        open_term_index(store_ty, frame_state.generic_param_count)
+                    {
+                        let src_off = frame_state.slot_offset(src_local);
+                        emit_lea_sp(asm, Reg::X10, src_off)?;
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X11,
+                            GenericArg::Known(term_idx),
+                            false,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                        )?;
+                        emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11)?;
+                        continue;
+                    }
+                    if ty_is_open_param(store_ty, frame_state.generic_param_count, terms, registry) {
+                        // Open enum/struct (e.g. `Option<T>`): copy `8 + max_open_arg_size` bytes
+                        // dynamically without overflowing past the destination container.
+                        let src_off = frame_state.slot_offset(src_local);
+                        emit_lea_sp(asm, Reg::X10, src_off)?;
+                        asm.mov_imm64(Reg::X11, 8)?;
+                        if let Ty::Term(ti) = store_ty {
+                            if let Some(Term::Named(id, args)) = terms.get(ti as usize) {
+                                if let Some(def) = registry.get(id) {
+                                    let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+                                    let mut open_args: Vec<mir::TermIndex> = Vec::new();
+                                    for variant in &def.variants {
+                                        for &fty in variant {
+                                            if let Ty::Term(fi) = fty {
+                                                if let Some(&arg_ti) = arg_list.get(fi as usize) {
+                                                    if arg_ti < frame_state.generic_param_count
+                                                        && !open_args.contains(&arg_ti)
+                                                    {
+                                                        open_args.push(arg_ti);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for oa in open_args {
+                                        generic::emit_measure_from(
+                                            asm,
+                                            Reg::X12,
+                                            GenericArg::Known(oa),
+                                            false,
+                                            frame_state.generic_param_count,
+                                            terms,
+                                            registry,
+                                            frame_state.table_ptr_off,
+                                            &mut |a, op, dst| {
+                                                emit_load_operand(a, op, dst, frame_state)
+                                            },
+                                        )?;
+                                        asm.add_imm(Reg::X12, Reg::X12, 8, false)?;
+                                        asm.cmp_reg(Reg::X12, Reg::X11);
+                                        asm.csel(Reg::X11, Reg::X12, Reg::X11, Cond::HI);
+                                    }
+                                }
+                            }
+                        }
+                        emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11)?;
+                        continue;
+                    }
+                }
+                let place_sz = layout::ty_size(store_ty, terms, registry);
                 if let Operand::Copy(src_local) = src_op {
                     if place_sz == 16 {
                         emit_load_slot_word(asm, Reg::X10, src_local, 0, frame_state)?;
@@ -1840,7 +2769,7 @@ fn lower_body<'a>(
                     asm.b(loop_lbl);
                     asm.define_label(done_lbl)?;
                 } else {
-                    emit_store_typed(asm, Reg::X10, Reg::X9, place.ty, terms, registry)?;
+                    emit_store_typed(asm, Reg::X10, Reg::X9, store_ty, terms, registry)?;
                 }
             }
             Statement::Bulk(local, bulk_op, args) => {
@@ -1901,26 +2830,377 @@ fn lower_body<'a>(
                             emit_store_slot_word(asm, Reg::X1, local, 8, frame_state)?;
                         }
                     }
-                    FunctionRef::Method(witness, _, method_idx, _) => {
+                    FunctionRef::Method(witness, _, method_idx, method_gargs) => {
+                        let extra_args = if arg_list.len() > 4 {
+                            arg_list.len() - 4
+                        } else {
+                            0
+                        };
+                        let extra_bytes = (extra_args as u32) * 16;
+                        if extra_bytes > 0 {
+                            asm.mov_reg(Reg::X15, Reg::SP)?;
+                            emit_adjust_sp(asm, extra_bytes, false)?;
+                            let mut s = 4usize;
+                            while s < arg_list.len() {
+                                let slot_off = ((s - 4) as u32) * 16;
+                                match arg_list[s] {
+                                    Operand::Copy(src_l) => {
+                                        let src_off = frame_state.slot_offset(src_l);
+                                        if let Some(&r) = frame_state.promoted.get(&src_l) {
+                                            asm.mov_reg(Reg::X9, r)?;
+                                            asm.movz(Reg::X10, 0, 0)?;
+                                        } else {
+                                            asm.ldr64(Reg::X9, Reg::X15, src_off)?;
+                                            asm.ldr64(Reg::X10, Reg::X15, src_off + 8)?;
+                                        }
+                                    }
+                                    other => {
+                                        emit_load_operand(asm, other, Reg::X9, frame_state)?;
+                                        asm.movz(Reg::X10, 0, 0)?;
+                                    }
+                                }
+                                emit_store_sp_off(asm, Reg::X9, slot_off)?;
+                                emit_store_sp_off(asm, Reg::X10, slot_off + 8)?;
+                                s += 1;
+                            }
+                            emit_adjust_sp(asm, extra_bytes, true)?;
+                        }
+                        // Populate `x17` site table if the trait method itself takes generic args
+                        // (e.g. `<String as Hash>::hash::<H, H: Hasher>`).
+                        let mgargs: Vec<GenericArg> = method_gargs.clone().collect();
+                        let mut m_has_dyn = false;
+                        for ga in &mgargs {
+                            match *ga {
+                                GenericArg::Known(term_idx) => {
+                                    if generic::term_is_dynamic(
+                                        term_idx,
+                                        frame_state.generic_param_count,
+                                        terms,
+                                    ) {
+                                        m_has_dyn = true;
+                                    }
+                                }
+                                GenericArg::FromTable(_) | GenericArg::TablePart(_, _) => {
+                                    m_has_dyn = true;
+                                }
+                            }
+                        }
+                        let m_static_site: Option<String> = if mgargs.is_empty() {
+                            None
+                        } else if !m_has_dyn {
+                            let mut entry_syms: Vec<String> = Vec::with_capacity(mgargs.len());
+                            for ga in &mgargs {
+                                if let GenericArg::Known(term_idx) = *ga {
+                                    let sym = tables.materialize_term(
+                                        term_idx,
+                                        terms,
+                                        registry,
+                                        statics,
+                                    );
+                                    entry_syms.push(sym);
+                                } else {
+                                    entry_syms.push(String::new());
+                                }
+                            }
+                            Some(tables.emit_site_table(&entry_syms, statics))
+                        } else if let Some(fwd_off) = frame_state.fwd_site_off {
+                            let mut wrap_cursor = 0u32;
+                            let mut gi = 0usize;
+                            while gi < mgargs.len() {
+                                let slot_off = fwd_off.wrapping_add((gi as u32) * 8);
+                                match mgargs[gi] {
+                                    GenericArg::Known(term_idx) => {
+                                        if term_idx < frame_state.generic_param_count {
+                                            generic::emit_load_table_slot(
+                                                asm,
+                                                Reg::X9,
+                                                term_idx,
+                                                frame_state.table_ptr_off,
+                                            )?;
+                                        } else if let Some(Term::Part(w_idx, part_idx)) =
+                                            terms.get(term_idx as usize)
+                                        {
+                                            if *w_idx < frame_state.generic_param_count {
+                                                generic::emit_load_table_slot(
+                                                    asm,
+                                                    Reg::X9,
+                                                    *w_idx,
+                                                    frame_state.table_ptr_off,
+                                                )?;
+                                                asm.ldr64(
+                                                    Reg::X9,
+                                                    Reg::X9,
+                                                    generic::TABLE_WITNESS_OFF,
+                                                )?;
+                                                asm.ldr64(
+                                                    Reg::X9,
+                                                    Reg::X9,
+                                                    (*part_idx).wrapping_mul(8),
+                                                )?;
+                                            } else {
+                                                let mut built_dyn_named = false;
+                                                if frame_state.impl_wrap_off.is_some()
+                                                    && wrap_cursor.wrapping_add(32)
+                                                        <= frame_state.impl_wrap_len
+                                                    && generic::term_is_dynamic(
+                                                        term_idx,
+                                                        frame_state.generic_param_count,
+                                                        terms,
+                                                    )
+                                                {
+                                                    if emit_dynamic_named_layout(
+                                                        asm,
+                                                        Reg::X14,
+                                                        Reg::X15,
+                                                        term_idx,
+                                                        terms,
+                                                        registry,
+                                                        frame_state,
+                                                    )? {
+                                                        let tbl_off = frame_state
+                                                            .impl_wrap_off
+                                                            .unwrap_or(0)
+                                                            .wrapping_add(wrap_cursor);
+                                                        wrap_cursor =
+                                                            wrap_cursor.wrapping_add(32);
+                                                        let sym = tables.materialize_term(
+                                                            term_idx, terms, registry, statics,
+                                                        );
+                                                        emit_load_sym_addr(
+                                                            asm,
+                                                            Reg::X10,
+                                                            pending_relocs,
+                                                            sym,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X14,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_SIZE_OFF,
+                                                            ),
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X15,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_ALIGN_OFF,
+                                                            ),
+                                                        )?;
+                                                        asm.ldr64(
+                                                            Reg::X11,
+                                                            Reg::X10,
+                                                            generic::TABLE_ID_OFF,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X11,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_ID_OFF,
+                                                            ),
+                                                        )?;
+                                                        asm.ldr64(
+                                                            Reg::X11,
+                                                            Reg::X10,
+                                                            generic::TABLE_WITNESS_OFF,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X11,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_WITNESS_OFF,
+                                                            ),
+                                                        )?;
+                                                        emit_lea_sp(asm, Reg::X9, tbl_off)?;
+                                                        built_dyn_named = true;
+                                                    }
+                                                }
+                                                if !built_dyn_named {
+                                                    let sym = tables.materialize_term(
+                                                        term_idx, terms, registry, statics,
+                                                    );
+                                                    emit_load_sym_addr(
+                                                        asm,
+                                                        Reg::X9,
+                                                        pending_relocs,
+                                                        sym,
+                                                    )?;
+                                                }
+                                            }
+                                        } else {
+                                            let sym = tables.materialize_term(
+                                                term_idx,
+                                                terms,
+                                                registry,
+                                                statics,
+                                            );
+                                            emit_load_sym_addr(
+                                                asm,
+                                                Reg::X9,
+                                                pending_relocs,
+                                                sym,
+                                            )?;
+                                        }
+                                    }
+                                    other => {
+                                        generic::emit_load_witness_ptr(
+                                            asm,
+                                            Reg::X9,
+                                            other,
+                                            frame_state.table_ptr_off,
+                                            &mut |a, op, dst| {
+                                                emit_load_operand(a, op, dst, frame_state)
+                                            },
+                                        )?;
+                                    }
+                                }
+                                emit_store_sp_off(asm, Reg::X9, slot_off)?;
+                                gi += 1;
+                            }
+                            None
+                        } else {
+                            None
+                        };
                         let mut i = 0usize;
                         while i < arg_list.len() && i < 4 {
                             let r0 = Reg::gpr((i * 2) as u32)?;
                             let r1 = Reg::gpr((i * 2 + 1) as u32)?;
-                            emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
+                            let mut handled_open_method_arg = false;
+                            if let Operand::Copy(src_local) = arg_list[i] {
+                                if let Some(ti) = frame_state
+                                    .local_ty(src_local)
+                                    .and_then(|ty| {
+                                        open_term_index(ty, frame_state.generic_param_count)
+                                    })
+                                {
+                                    if frame_state.table_ptr_off.is_some() {
+                                        // Trait method implementations (e.g. `<&T as HashQuery>::eq_at`)
+                                        // are monomorphized for `Self`: pass by value `(r0, r1)` when
+                                        // `size_of::<T>() <= 16`, or by pointer when `> 16`.
+                                        let off = frame_state.slot_offset(src_local);
+                                        let addr_lbl = asm.create_label();
+                                        let done_lbl = asm.create_label();
+                                        generic::emit_measure_from(
+                                            asm,
+                                            Reg::X12,
+                                            GenericArg::Known(ti),
+                                            false,
+                                            frame_state.generic_param_count,
+                                            terms,
+                                            registry,
+                                            frame_state.table_ptr_off,
+                                            &mut |a, op, d| {
+                                                emit_load_operand(a, op, d, frame_state)
+                                            },
+                                        )?;
+                                        asm.cmp_imm(Reg::X12, 16, false)?;
+                                        asm.b_cond(Cond::HI, addr_lbl);
+                                        emit_load_slot_word(asm, r0, src_local, 0, frame_state)?;
+                                        emit_load_slot_word(asm, r1, src_local, 8, frame_state)?;
+                                        asm.b(done_lbl);
+                                        asm.define_label(addr_lbl)?;
+                                        emit_lea_sp(asm, r0, off)?;
+                                        asm.movz(r1, 0, 0)?;
+                                        asm.define_label(done_lbl)?;
+                                        handled_open_method_arg = true;
+                                    }
+                                }
+                            }
+                            if !handled_open_method_arg {
+                                emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
+                            }
                             i += 1;
                         }
-                        generic::emit_load_method_fn_ptr(
-                            asm,
-                            Reg::X9,
-                            witness,
-                            method_idx,
-                            frame_state.table_ptr_off,
-                            &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
-                        )?;
+                        let mut resolved_compound_witness = false;
+                        if let GenericArg::Known(term_idx) = witness {
+                            if term_idx >= frame_state.generic_param_count {
+                                if term_is_part_chain_of_param(
+                                    term_idx,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    0,
+                                ) {
+                                    emit_resolve_part_chain(
+                                        asm,
+                                        generic::TABLE_REG,
+                                        term_idx,
+                                        frame_state.generic_param_count,
+                                        terms,
+                                        frame_state.table_ptr_off,
+                                        0,
+                                    )?;
+                                } else {
+                                    let sym = tables.materialize_term(
+                                        term_idx, terms, registry, statics,
+                                    );
+                                    emit_load_sym_addr(
+                                        asm,
+                                        generic::TABLE_REG,
+                                        pending_relocs,
+                                        sym,
+                                    )?;
+                                }
+                                let method_off = generic::TABLE_FIRST_METHOD_OFF
+                                    .wrapping_add(method_idx.wrapping_mul(8));
+                                if method_off <= 32760 && method_off % 8 == 0 {
+                                    asm.ldr64(Reg::X9, generic::TABLE_REG, method_off)?;
+                                } else {
+                                    asm.mov_imm64(Reg::X11, method_off as u64)?;
+                                    asm.add_reg(Reg::X11, generic::TABLE_REG, Reg::X11);
+                                    asm.ldr64(Reg::X9, Reg::X11, 0)?;
+                                }
+                                resolved_compound_witness = true;
+                            }
+                        }
+                        if !resolved_compound_witness {
+                            generic::emit_load_method_fn_ptr(
+                                asm,
+                                Reg::X9,
+                                witness,
+                                method_idx,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                            )?;
+                        }
+                        // Now overwrite `x17` with the method's generic site table (if any),
+                        // keeping `x9` (the resolved method code pointer) intact.
+                        if let Some(site_sym) = m_static_site {
+                            emit_load_sym_addr(
+                                asm,
+                                generic::TABLE_REG,
+                                pending_relocs,
+                                site_sym,
+                            )?;
+                        } else if m_has_dyn {
+                            if let Some(fwd_off) = frame_state.fwd_site_off {
+                                emit_lea_sp(asm, generic::TABLE_REG, fwd_off)?;
+                            }
+                        } else {
+                            // If this witness table wraps a generic `Term::Impl(id, args)`, its
+                            // `[+8]` slot holds the runtime `impl_site_table` pointer.
+                            asm.ldr64(Reg::X10, generic::TABLE_REG, generic::TABLE_ALIGN_OFF)?;
+                            asm.cmp_imm(Reg::X10, 0, false)?;
+                            asm.csel(generic::TABLE_REG, Reg::X10, generic::TABLE_REG, Cond::NE);
+                        }
+                        let is_sret = match frame_state.local_ty(local) {
+                            Some(ret_ty) => layout::ty_size(ret_ty, terms, registry) > 16,
+                            None => false,
+                        };
+                        if is_sret {
+                            let dst_off = frame_state.slot_offset(local);
+                            emit_lea_sp(asm, Reg::X8, dst_off)?;
+                        }
+                        if extra_bytes > 0 {
+                            emit_adjust_sp(asm, extra_bytes, false)?;
+                        }
                         emit_blr(asm, patchups, Reg::X9);
-                        emit_store_slot_word(asm, Reg::X0, local, 0, frame_state)?;
-                        if !frame_state.promoted.contains_key(&local) {
-                            emit_store_slot_word(asm, Reg::X1, local, 8, frame_state)?;
+                        if extra_bytes > 0 {
+                            emit_adjust_sp(asm, extra_bytes, true)?;
+                        }
+                        if !is_sret {
+                            emit_store_slot_word(asm, Reg::X0, local, 0, frame_state)?;
+                            if !frame_state.promoted.contains_key(&local) {
+                                emit_store_slot_word(asm, Reg::X1, local, 8, frame_state)?;
+                            }
                         }
                     }
                     FunctionRef::Function(callee, generic_args) => {
@@ -2051,6 +3331,7 @@ fn lower_body<'a>(
                             emit_store_slot_word(asm, Reg::X10, local, 8, frame_state)?;
                         } else if callee_bits == CORE_SLICE_ITER_NEXT_BITS {
                             frame_state.option_locals.insert(local);
+                            let gargs: Vec<GenericArg> = generic_args.clone().collect();
                             emit_load_operand(asm, arg_list[0], Reg::X11, frame_state)?;
                             asm.ldr64(Reg::X9, Reg::X11, 0)?;
                             asm.ldr64(Reg::X10, Reg::X11, 8)?;
@@ -2058,7 +3339,22 @@ fn lower_body<'a>(
                             let done_lbl = asm.create_label();
                             asm.cmp_imm(Reg::X10, 0, false)?;
                             asm.b_cond(Cond::EQ, none_lbl);
-                            asm.add_imm(Reg::X12, Reg::X9, 1, false)?;
+                            if let Some(&elem_arg) = gargs.first() {
+                                generic::emit_measure_from(
+                                    asm,
+                                    Reg::X13,
+                                    elem_arg,
+                                    false,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    registry,
+                                    frame_state.table_ptr_off,
+                                    &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                                )?;
+                                asm.add_reg(Reg::X12, Reg::X9, Reg::X13);
+                            } else {
+                                asm.add_imm(Reg::X12, Reg::X9, 1, false)?;
+                            }
                             asm.str64(Reg::X12, Reg::X11, 0)?;
                             asm.sub_imm(Reg::X10, Reg::X10, 1, false)?;
                             asm.str64(Reg::X10, Reg::X11, 8)?;
@@ -2202,20 +3498,45 @@ fn lower_body<'a>(
                                 let mut s = 4usize;
                                 while s < arg_list.len() {
                                     let slot_off = ((s - 4) as u32) * 16;
-                                    match arg_list[s] {
-                                        Operand::Copy(src_l) => {
-                                            let src_off = frame_state.slot_offset(src_l);
-                                            if let Some(&r) = frame_state.promoted.get(&src_l) {
-                                                asm.mov_reg(Reg::X9, r)?;
+                                    let is_open_arg = fn_open_params
+                                        .get(&callee)
+                                        .and_then(|v| v.get(s))
+                                        .copied()
+                                        .unwrap_or(false);
+                                    if is_open_arg {
+                                        match arg_list[s] {
+                                            Operand::Copy(src_l) => {
+                                                let src_off = frame_state.slot_offset(src_l);
+                                                asm.mov_imm64(Reg::X9, src_off as u64)?;
+                                                asm.add_reg(Reg::X9, Reg::X15, Reg::X9);
                                                 asm.movz(Reg::X10, 0, 0)?;
-                                            } else {
-                                                asm.ldr64(Reg::X9, Reg::X15, src_off)?;
-                                                asm.ldr64(Reg::X10, Reg::X15, src_off + 8)?;
+                                            }
+                                            other => {
+                                                emit_load_operand(asm, other, Reg::X9, frame_state)?;
+                                                let tmp_off = frame_state.arg_tmp_off;
+                                                asm.mov_imm64(Reg::X10, tmp_off as u64)?;
+                                                asm.add_reg(Reg::X10, Reg::X15, Reg::X10);
+                                                asm.str64(Reg::X9, Reg::X10, 0)?;
+                                                asm.mov_reg(Reg::X9, Reg::X10)?;
+                                                asm.movz(Reg::X10, 0, 0)?;
                                             }
                                         }
-                                        other => {
-                                            emit_load_operand(asm, other, Reg::X9, frame_state)?;
-                                            asm.movz(Reg::X10, 0, 0)?;
+                                    } else {
+                                        match arg_list[s] {
+                                            Operand::Copy(src_l) => {
+                                                let src_off = frame_state.slot_offset(src_l);
+                                                if let Some(&r) = frame_state.promoted.get(&src_l) {
+                                                    asm.mov_reg(Reg::X9, r)?;
+                                                    asm.movz(Reg::X10, 0, 0)?;
+                                                } else {
+                                                    asm.ldr64(Reg::X9, Reg::X15, src_off)?;
+                                                    asm.ldr64(Reg::X10, Reg::X15, src_off + 8)?;
+                                                }
+                                            }
+                                            other => {
+                                                emit_load_operand(asm, other, Reg::X9, frame_state)?;
+                                                asm.movz(Reg::X10, 0, 0)?;
+                                            }
                                         }
                                     }
                                     emit_store_sp_off(asm, Reg::X9, slot_off)?;
@@ -2226,27 +3547,383 @@ fn lower_body<'a>(
                                 // then re-allocate before BL.
                                 emit_adjust_sp(asm, extra_bytes, true)?;
                             }
+                            // Materialize or forward the call-site witness/type table in `x17`
+                            // *before* adjusting `sp` for stack arguments (`extra_bytes > 0`).
+                            let gargs: Vec<GenericArg> = generic_args.clone().collect();
+                            let mut has_dynamic_garg = false;
+                            for ga in &gargs {
+                                match *ga {
+                                    GenericArg::Known(term_idx) => {
+                                        if generic::term_is_dynamic(
+                                            term_idx,
+                                            frame_state.generic_param_count,
+                                            terms,
+                                        ) {
+                                            has_dynamic_garg = true;
+                                        }
+                                    }
+                                    GenericArg::FromTable(_) | GenericArg::TablePart(_, _) => {
+                                        has_dynamic_garg = true;
+                                    }
+                                }
+                            }
+                            let static_site_sym: Option<String> = if gargs.is_empty() {
+                                None
+                            } else if !has_dynamic_garg {
+                                let mut entry_syms: Vec<String> = Vec::with_capacity(gargs.len());
+                                for ga in &gargs {
+                                    if let GenericArg::Known(term_idx) = *ga {
+                                        let sym = tables.materialize_term(
+                                            term_idx,
+                                            terms,
+                                            registry,
+                                            statics,
+                                        );
+                                        entry_syms.push(sym);
+                                    } else {
+                                        entry_syms.push(String::new());
+                                    }
+                                }
+                                Some(tables.emit_site_table(&entry_syms, statics))
+                            } else if let Some(fwd_off) = frame_state.fwd_site_off {
+                                let mut wrap_cursor = 0u32;
+                                let mut gi = 0usize;
+                                while gi < gargs.len() {
+                                    let slot_off = fwd_off.wrapping_add((gi as u32) * 8);
+                                    match gargs[gi] {
+                                        GenericArg::Known(term_idx) => {
+                                            if term_idx < frame_state.generic_param_count {
+                                                generic::emit_load_table_slot(
+                                                    asm,
+                                                    Reg::X9,
+                                                    term_idx,
+                                                    frame_state.table_ptr_off,
+                                                )?;
+                                            } else if term_is_part_chain_of_param(
+                                                term_idx,
+                                                frame_state.generic_param_count,
+                                                terms,
+                                                0,
+                                            ) {
+                                                emit_resolve_part_chain(
+                                                    asm,
+                                                    Reg::X9,
+                                                    term_idx,
+                                                    frame_state.generic_param_count,
+                                                    terms,
+                                                    frame_state.table_ptr_off,
+                                                    0,
+                                                )?;
+                                            } else if let Some(Term::Impl(impl_id, impl_args)) =
+                                                terms.get(term_idx as usize)
+                                            {
+                                                let iargs: Vec<mir::TermIndex> =
+                                                    impl_args.clone().collect();
+                                                let n_methods = tables.impl_method_count(*impl_id);
+                                                let site_bytes = layout::align_up_u32(
+                                                    (iargs.len() as u32).wrapping_mul(8),
+                                                    8,
+                                                );
+                                                let tbl_bytes =
+                                                    ((4 + n_methods) as u32).wrapping_mul(8);
+                                                if !iargs.is_empty()
+                                                    && frame_state.impl_wrap_off.is_some()
+                                                    && wrap_cursor
+                                                        .wrapping_add(site_bytes)
+                                                        .wrapping_add(tbl_bytes)
+                                                        <= frame_state.impl_wrap_len
+                                                {
+                                                    let base_off = frame_state
+                                                        .impl_wrap_off
+                                                        .unwrap_or(0)
+                                                        .wrapping_add(wrap_cursor);
+                                                    let site_off = base_off;
+                                                    let tbl_off = base_off.wrapping_add(site_bytes);
+                                                    wrap_cursor = wrap_cursor
+                                                        .wrapping_add(site_bytes)
+                                                        .wrapping_add(tbl_bytes);
+                                                    let mut ai = 0usize;
+                                                    while ai < iargs.len() {
+                                                        let a_idx = iargs[ai];
+                                                        if a_idx < frame_state.generic_param_count {
+                                                            generic::emit_load_table_slot(
+                                                                asm,
+                                                                Reg::X9,
+                                                                a_idx,
+                                                                frame_state.table_ptr_off,
+                                                            )?;
+                                                        } else if let Some(Term::Part(
+                                                            w_idx,
+                                                            part_idx,
+                                                        )) = terms.get(a_idx as usize)
+                                                        {
+                                                            if *w_idx
+                                                                < frame_state.generic_param_count
+                                                            {
+                                                                generic::emit_load_table_slot(
+                                                                    asm,
+                                                                    Reg::X9,
+                                                                    *w_idx,
+                                                                    frame_state.table_ptr_off,
+                                                                )?;
+                                                                asm.ldr64(
+                                                                    Reg::X9,
+                                                                    Reg::X9,
+                                                                    generic::TABLE_WITNESS_OFF,
+                                                                )?;
+                                                                asm.ldr64(
+                                                                    Reg::X9,
+                                                                    Reg::X9,
+                                                                    (*part_idx).wrapping_mul(8),
+                                                                )?;
+                                                            } else {
+                                                                let sym = tables.materialize_term(
+                                                                    a_idx, terms, registry, statics,
+                                                                );
+                                                                emit_load_sym_addr(
+                                                                    asm,
+                                                                    Reg::X9,
+                                                                    pending_relocs,
+                                                                    sym,
+                                                                )?;
+                                                            }
+                                                        } else {
+                                                            let sym = tables.materialize_term(
+                                                                a_idx, terms, registry, statics,
+                                                            );
+                                                            emit_load_sym_addr(
+                                                                asm,
+                                                                Reg::X9,
+                                                                pending_relocs,
+                                                                sym,
+                                                            )?;
+                                                        }
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X9,
+                                                            site_off.wrapping_add((ai as u32) * 8),
+                                                        )?;
+                                                        ai += 1;
+                                                    }
+                                                    let base_sym = tables
+                                                        .ensure_impl_symbol(*impl_id, statics);
+                                                    emit_load_sym_addr(
+                                                        asm,
+                                                        Reg::X10,
+                                                        pending_relocs,
+                                                        base_sym,
+                                                    )?;
+                                                    let mut wi = 0u32;
+                                                    let n_words = (4 + n_methods) as u32;
+                                                    while wi < n_words {
+                                                        asm.ldr64(Reg::X11, Reg::X10, wi * 8)?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X11,
+                                                            tbl_off.wrapping_add(wi * 8),
+                                                        )?;
+                                                        wi += 1;
+                                                    }
+                                                    emit_lea_sp(asm, Reg::X11, site_off)?;
+                                                    emit_store_sp_off(
+                                                        asm,
+                                                        Reg::X11,
+                                                        tbl_off.wrapping_add(
+                                                            generic::TABLE_ALIGN_OFF,
+                                                        ),
+                                                    )?;
+                                                    emit_lea_sp(asm, Reg::X9, tbl_off)?;
+                                                } else {
+                                                    let sym = tables.materialize_term(
+                                                        term_idx,
+                                                        terms,
+                                                        registry,
+                                                        statics,
+                                                    );
+                                                    emit_load_sym_addr(
+                                                        asm,
+                                                        Reg::X9,
+                                                        pending_relocs,
+                                                        sym,
+                                                    )?;
+                                                }
+                                            } else {
+                                                let mut built_dyn_named = false;
+                                                if frame_state.impl_wrap_off.is_some()
+                                                    && wrap_cursor.wrapping_add(32)
+                                                        <= frame_state.impl_wrap_len
+                                                    && generic::term_is_dynamic(
+                                                        term_idx,
+                                                        frame_state.generic_param_count,
+                                                        terms,
+                                                    )
+                                                {
+                                                    if emit_dynamic_named_layout(
+                                                        asm,
+                                                        Reg::X14,
+                                                        Reg::X15,
+                                                        term_idx,
+                                                        terms,
+                                                        registry,
+                                                        frame_state,
+                                                    )? {
+                                                        let tbl_off = frame_state
+                                                            .impl_wrap_off
+                                                            .unwrap_or(0)
+                                                            .wrapping_add(wrap_cursor);
+                                                        wrap_cursor =
+                                                            wrap_cursor.wrapping_add(32);
+                                                        let sym = tables.materialize_term(
+                                                            term_idx, terms, registry, statics,
+                                                        );
+                                                        emit_load_sym_addr(
+                                                            asm,
+                                                            Reg::X10,
+                                                            pending_relocs,
+                                                            sym,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X14,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_SIZE_OFF,
+                                                            ),
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X15,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_ALIGN_OFF,
+                                                            ),
+                                                        )?;
+                                                        asm.ldr64(
+                                                            Reg::X11,
+                                                            Reg::X10,
+                                                            generic::TABLE_ID_OFF,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X11,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_ID_OFF,
+                                                            ),
+                                                        )?;
+                                                        asm.ldr64(
+                                                            Reg::X11,
+                                                            Reg::X10,
+                                                            generic::TABLE_WITNESS_OFF,
+                                                        )?;
+                                                        emit_store_sp_off(
+                                                            asm,
+                                                            Reg::X11,
+                                                            tbl_off.wrapping_add(
+                                                                generic::TABLE_WITNESS_OFF,
+                                                            ),
+                                                        )?;
+                                                        emit_lea_sp(asm, Reg::X9, tbl_off)?;
+                                                        built_dyn_named = true;
+                                                    }
+                                                }
+                                                if !built_dyn_named {
+                                                    let sym = tables.materialize_term(
+                                                        term_idx, terms, registry, statics,
+                                                    );
+                                                    emit_load_sym_addr(
+                                                        asm,
+                                                        Reg::X9,
+                                                        pending_relocs,
+                                                        sym,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            generic::emit_load_witness_ptr(
+                                                asm,
+                                                Reg::X9,
+                                                other,
+                                                frame_state.table_ptr_off,
+                                                &mut |a, op, dst| {
+                                                    emit_load_operand(a, op, dst, frame_state)
+                                                },
+                                            )?;
+                                        }
+                                    }
+                                    emit_store_sp_off(asm, Reg::X9, slot_off)?;
+                                    gi += 1;
+                                }
+                                None
+                            } else {
+                                None
+                            };
                             while i < reg_args {
                                 let r0 = Reg::gpr((i * 2) as u32)?;
                                 let r1 = Reg::gpr((i * 2 + 1) as u32)?;
-                                emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
+                                let is_open_arg = fn_open_params
+                                    .get(&callee)
+                                    .and_then(|v| v.get(i))
+                                    .copied()
+                                    .unwrap_or(false);
+                                if is_open_arg {
+                                    match arg_list[i] {
+                                        Operand::Copy(src_local) => {
+                                            if let Some(&pr) = frame_state.promoted.get(&src_local) {
+                                                let tmp_off = frame_state
+                                                    .arg_tmp_off
+                                                    .wrapping_add((i as u32) * 16);
+                                                emit_store_sp_off(asm, pr, tmp_off)?;
+                                                emit_lea_sp(asm, r0, tmp_off)?;
+                                            } else {
+                                                let off = frame_state.slot_offset(src_local);
+                                                emit_lea_sp(asm, r0, off)?;
+                                            }
+                                            asm.movz(r1, 0, 0)?;
+                                        }
+                                        other => {
+                                            emit_load_operand(asm, other, Reg::X9, frame_state)?;
+                                            let tmp_off = frame_state
+                                                .arg_tmp_off
+                                                .wrapping_add((i as u32) * 16);
+                                            emit_store_sp_off(asm, Reg::X9, tmp_off)?;
+                                            emit_lea_sp(asm, r0, tmp_off)?;
+                                            asm.movz(r1, 0, 0)?;
+                                        }
+                                    }
+                                } else {
+                                    emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
+                                }
                                 i += 1;
                             }
                             // If destination local is a large aggregate (>16 bytes), pass its
                             // address in hidden `x8` (AAPCS64 sret convention).
-                            let is_sret = match frame_state.local_ty(local) {
-                                Some(ret_ty) => layout::ty_size(ret_ty, terms, registry) > 16,
-                                None => false,
-                            };
+                            let is_sret = fn_open_results.contains(&callee)
+                                || match frame_state.local_ty(local) {
+                                    Some(ret_ty) => layout::ty_size(ret_ty, terms, registry) > 16,
+                                    None => false,
+                                };
                             if is_sret {
                                 let dst_off = frame_state.slot_offset(local);
                                 emit_lea_sp(asm, Reg::X8, dst_off)?;
                             }
+                            if let Some(site_sym) = static_site_sym {
+                                emit_load_sym_addr(
+                                    asm,
+                                    generic::TABLE_REG,
+                                    pending_relocs,
+                                    site_sym,
+                                )?;
+                            } else if has_dynamic_garg {
+                                if let Some(fwd_off) = frame_state.fwd_site_off {
+                                    emit_lea_sp(asm, generic::TABLE_REG, fwd_off)?;
+                                } else {
+                                    let _ = generic::emit_reload_table_reg(
+                                        asm,
+                                        frame_state.table_ptr_off,
+                                    )?;
+                                }
+                            }
                             if extra_bytes > 0 {
                                 emit_adjust_sp(asm, extra_bytes, false)?;
-                            }
-                            if generic_args.len() > 0 {
-                                let _ = generic::emit_reload_table_reg(asm, frame_state.table_ptr_off)?;
                             }
                             let ext_sym = multi::mangle_fn_symbol(callee);
                             emit_rt_call(asm, pending_relocs, PendingSym::Named(ext_sym));
@@ -2265,12 +3942,29 @@ fn lower_body<'a>(
             }
             Statement::Return(op) => {
                 if let Some(sret_off) = frame_state.sret_ptr_off {
-                    let ret_sz = layout::ty_size(func.result, terms, registry);
                     emit_load_sp_off(asm, Reg::X0, sret_off)?;
                     if let Operand::Copy(src_local) = op {
                         let src_off = frame_state.slot_offset(src_local);
                         emit_lea_sp(asm, Reg::X1, src_off)?;
-                        emit_copy_bytes_inline(asm, Reg::X0, Reg::X1, ret_sz, pending_relocs)?;
+                        if let Some(term_idx) =
+                            open_term_index(func.result, frame_state.generic_param_count)
+                        {
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X11,
+                                GenericArg::Known(term_idx),
+                                false,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                            )?;
+                            emit_copy_bytes_dynamic(asm, Reg::X0, Reg::X1, Reg::X11)?;
+                        } else {
+                            let ret_sz = layout::ty_size(func.result, terms, registry);
+                            emit_copy_bytes_inline(asm, Reg::X0, Reg::X1, ret_sz, pending_relocs)?;
+                        }
                     }
                 } else {
                     emit_load_operand(asm, op, Reg::X0, frame_state)?;
@@ -2358,6 +4052,10 @@ fn lower_body<'a>(
                                 asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
                                 emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
                             }
+                        } else if let Rvalue::Operand(op) = inner {
+                            emit_load_operand(asm, op, Reg::X9, frame_state)?;
+                            asm.dup_v16b(VReg::V0, Reg::X9);
+                            emit_store_slot_q(asm, VReg::V0, local, frame_state)?;
                         } else {
                             // Zero-initialized fallback for other lane-wise vector ops.
                             asm.movz(Reg::X9, 0, 0)?;
@@ -2443,8 +4141,17 @@ fn lower_body<'a>(
                         emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
                     }
                     VectorOp::MaskedStore(_, _, _) | VectorOp::Scatter(_, _, _) => {}
-                    VectorOp::Select(_, a, b) => {
-                        if let (Operand::Copy(al), Operand::Copy(bl)) = (a, b) {
+                    VectorOp::Select(mask, a, b) => {
+                        let mask_op = match mask {
+                            mir::Mask::TrueLanes(op)
+                            | mir::Mask::TopBits(op)
+                            | mir::Mask::SetBits(op)
+                            | mir::Mask::FirstLanes(op) => op,
+                        };
+                        if let (Operand::Copy(ml), Operand::Copy(al), Operand::Copy(bl)) =
+                            (mask_op, a, b)
+                        {
+                            emit_load_slot_q(asm, VReg::V0, ml, frame_state)?;
                             emit_load_slot_q(asm, VReg::V1, al, frame_state)?;
                             emit_load_slot_q(asm, VReg::V2, bl, frame_state)?;
                             asm.bsl_v16b(VReg::V0, VReg::V1, VReg::V2);
@@ -2518,7 +4225,8 @@ fn lower_assign<'a>(
     rvalue: &Rvalue<'a>,
     terms: &[Term<'a>],
     registry: &TypeRegistry,
-    statics: &StaticPool,
+    statics: &mut StaticPool,
+    tables: &mut generic::TablePool,
     frame_state: &mut FrameState,
     pending_relocs: &mut Vec<PendingCallReloc>,
     patchups: &mut Vec<InsnPatch>,
@@ -2526,6 +4234,48 @@ fn lower_assign<'a>(
 ) -> Result<(), String> {
     match rvalue {
         Rvalue::Operand(op) => {
+            if let Operand::Copy(src_local) = *op {
+                if let Some(src_ty) = frame_state.local_ty(src_local) {
+                    if let Some(term_idx) =
+                        open_term_index(src_ty, frame_state.generic_param_count)
+                    {
+                        let dst_off = frame_state.slot_offset(local);
+                        let src_off = frame_state.slot_offset(src_local);
+                        emit_lea_sp(asm, Reg::X9, dst_off)?;
+                        emit_lea_sp(asm, Reg::X10, src_off)?;
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X11,
+                            GenericArg::Known(term_idx),
+                            false,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                        )?;
+                        return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11);
+                    }
+                    let sz = layout::ty_size(src_ty, terms, registry);
+                    if sz > 16 {
+                        let dst_off = frame_state.slot_offset(local);
+                        let src_off = frame_state.slot_offset(src_local);
+                        emit_lea_sp(asm, Reg::X9, dst_off)?;
+                        emit_lea_sp(asm, Reg::X10, src_off)?;
+                        return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, sz, pending_relocs);
+                    }
+                    if sz == 16 && !frame_state.promoted.contains_key(&local) {
+                        emit_load_slot_word(asm, Reg::X9, src_local, 0, frame_state)?;
+                        emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                        if !frame_state.promoted.contains_key(&src_local) {
+                            emit_load_slot_word(asm, Reg::X9, src_local, 8, frame_state)?;
+                        } else {
+                            asm.movz(Reg::X9, 0, 0)?;
+                        }
+                        return emit_store_slot_word(asm, Reg::X9, local, 8, frame_state);
+                    }
+                }
+            }
             emit_load_operand(asm, *op, Reg::X9, frame_state)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
@@ -2549,7 +4299,12 @@ fn lower_assign<'a>(
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::TablePointer(term_idx) => {
-            generic::emit_load_table_slot(asm, Reg::X9, *term_idx, frame_state.table_ptr_off)?;
+            if generic::term_is_dynamic(*term_idx, frame_state.generic_param_count, terms) {
+                generic::emit_load_table_slot(asm, Reg::X9, *term_idx, frame_state.table_ptr_off)?;
+            } else {
+                let sym_name = tables.materialize_term(*term_idx, terms, registry, statics);
+                emit_load_sym_addr(asm, Reg::X9, pending_relocs, sym_name)?;
+            }
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::ThreadLocalPointer(id) => {
@@ -2559,11 +4314,47 @@ fn lower_assign<'a>(
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::SizeOf(ty) => {
+            if let Ty::Term(term_idx) = *ty {
+                if generic::term_is_dynamic(term_idx, frame_state.generic_param_count, terms)
+                    && frame_state.table_ptr_off.is_some()
+                {
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X9,
+                        GenericArg::Known(term_idx),
+                        false,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                    )?;
+                    return emit_store_slot_word(asm, Reg::X9, local, 0, frame_state);
+                }
+            }
             let sz = layout::ty_size(*ty, terms, registry) as u64;
             asm.mov_imm64(Reg::X9, sz)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::AlignOf(ty) => {
+            if let Ty::Term(term_idx) = *ty {
+                if generic::term_is_dynamic(term_idx, frame_state.generic_param_count, terms)
+                    && frame_state.table_ptr_off.is_some()
+                {
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X9,
+                        GenericArg::Known(term_idx),
+                        true,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                    )?;
+                    return emit_store_slot_word(asm, Reg::X9, local, 0, frame_state);
+                }
+            }
             let al = layout::ty_align(*ty, terms, registry) as u64;
             asm.mov_imm64(Reg::X9, al)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
@@ -2622,7 +4413,76 @@ fn lower_assign<'a>(
         }
         Rvalue::Load(place) => {
             emit_place_addr(asm, place, terms, registry, Reg::X9, frame_state)?;
-            let sz = layout::ty_size(place.ty, terms, registry);
+            // `place.ty` may be the base container type before field/index projections;
+            // the destination local always carries the exact loaded value type.
+            let load_ty = frame_state.local_ty(local).unwrap_or(place.ty);
+            if let Some(term_idx) = open_term_index(load_ty, frame_state.generic_param_count) {
+                let dst_off = frame_state.slot_offset(local);
+                emit_lea_sp(asm, Reg::X10, dst_off)?;
+                generic::emit_measure_from(
+                    asm,
+                    Reg::X11,
+                    GenericArg::Known(term_idx),
+                    false,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    frame_state.table_ptr_off,
+                    &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                )?;
+                return emit_copy_bytes_dynamic(asm, Reg::X10, Reg::X9, Reg::X11);
+            }
+            if let Ty::Term(arr_ti) = load_ty {
+                if let Some(Term::Array(elem_ti, len_ti)) = terms.get(arr_ti as usize) {
+                    if frame_state.table_ptr_off.is_some()
+                        && (*elem_ti < frame_state.generic_param_count
+                            || *len_ti < frame_state.generic_param_count)
+                    {
+                        let dst_off = frame_state.slot_offset(local);
+                        emit_lea_sp(asm, Reg::X10, dst_off)?;
+                        // Compute `elem_size` into X11.
+                        let elem_arg_ti = match terms.get(*elem_ti as usize) {
+                            Some(Term::Type(Ty::Term(t))) => *t,
+                            _ => *elem_ti,
+                        };
+                        if elem_arg_ti < frame_state.generic_param_count {
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X11,
+                                GenericArg::Known(elem_arg_ti),
+                                false,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                            )?;
+                        } else {
+                            let esz = layout::ty_size(Ty::Term(*elem_ti), terms, registry);
+                            asm.mov_imm64(Reg::X11, esz as u64)?;
+                        }
+                        // Compute `len` into X12.
+                        if *len_ti < frame_state.generic_param_count {
+                            generic::emit_load_table_slot(
+                                asm,
+                                Reg::X12,
+                                *len_ti,
+                                frame_state.table_ptr_off,
+                            )?;
+                            asm.ldr64(Reg::X12, Reg::X12, generic::TABLE_SIZE_OFF)?;
+                        } else {
+                            let n = match terms.get(*len_ti as usize) {
+                                Some(Term::Const(v)) => *v,
+                                _ => 0,
+                            };
+                            asm.mov_imm64(Reg::X12, n)?;
+                        }
+                        asm.mul(Reg::X11, Reg::X11, Reg::X12);
+                        return emit_copy_bytes_dynamic(asm, Reg::X10, Reg::X9, Reg::X11);
+                    }
+                }
+            }
+            let sz = layout::ty_size(load_ty, terms, registry);
             if sz == 16 {
                 asm.ldr64(Reg::X10, Reg::X9, 0)?;
                 emit_store_slot_word(asm, Reg::X10, local, 0, frame_state)?;
@@ -2633,7 +4493,7 @@ fn lower_assign<'a>(
                 emit_lea_sp(asm, Reg::X10, dst_off)?;
                 emit_copy_bytes_inline(asm, Reg::X10, Reg::X9, sz, pending_relocs)
             } else {
-                emit_load_typed(asm, Reg::X10, Reg::X9, place.ty, terms, registry)?;
+                emit_load_typed(asm, Reg::X10, Reg::X9, load_ty, terms, registry)?;
                 emit_store_slot_word(asm, Reg::X10, local, 0, frame_state)
             }
         }
@@ -2664,17 +4524,70 @@ fn lower_assign<'a>(
             let total_off = src_base.wrapping_add(byte_off);
             if *field_idx == 0 && byte_off == 0 && frame_state.promoted.contains_key(src_local) {
                 emit_load_slot_word(asm, Reg::X9, *src_local, 0, frame_state)?;
-            } else {
-                emit_load_sp_off(asm, Reg::X9, total_off)?;
+                return emit_store_slot_word(asm, Reg::X9, local, 0, frame_state);
             }
+            if let Some(dst_ty) = frame_state.local_ty(local) {
+                if let Some(term_idx) = open_term_index(dst_ty, frame_state.generic_param_count) {
+                    let dst_off = frame_state.slot_offset(local);
+                    emit_lea_sp(asm, Reg::X9, dst_off)?;
+                    emit_lea_sp(asm, Reg::X10, total_off)?;
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X11,
+                        GenericArg::Known(term_idx),
+                        false,
+                        frame_state.generic_param_count,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                    )?;
+                    return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11);
+                }
+                let dst_sz = layout::ty_size(dst_ty, terms, registry);
+                if dst_sz > 16 {
+                    let dst_off = frame_state.slot_offset(local);
+                    emit_lea_sp(asm, Reg::X9, dst_off)?;
+                    emit_lea_sp(asm, Reg::X10, total_off)?;
+                    return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, dst_sz, pending_relocs);
+                }
+                if dst_sz == 16 && !frame_state.promoted.contains_key(&local) {
+                    emit_load_sp_off(asm, Reg::X9, total_off)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                    emit_load_sp_off(asm, Reg::X9, total_off.wrapping_add(8))?;
+                    return emit_store_slot_word(asm, Reg::X9, local, 8, frame_state);
+                }
+                if dst_sz == 1 || dst_sz == 2 || dst_sz == 4 {
+                    emit_lea_sp(asm, Reg::X10, total_off)?;
+                    if dst_sz == 1 {
+                        asm.ldrb8(Reg::X9, Reg::X10, 0)?;
+                    } else if dst_sz == 2 {
+                        asm.ldrh16(Reg::X9, Reg::X10, 0)?;
+                    } else {
+                        asm.ldr32(Reg::X9, Reg::X10, 0)?;
+                    }
+                    return emit_store_slot_word(asm, Reg::X9, local, 0, frame_state);
+                }
+            }
+            emit_load_sp_off(asm, Reg::X9, total_off)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::ConstValue(term_idx) => {
-            let val = match terms.get(*term_idx as usize) {
-                Some(Term::Const(n)) => *n,
-                _ => 0,
-            };
-            asm.mov_imm64(Reg::X9, val)?;
+            if *term_idx < frame_state.generic_param_count && frame_state.table_ptr_off.is_some() {
+                generic::emit_load_table_slot(
+                    asm,
+                    Reg::X9,
+                    *term_idx,
+                    frame_state.table_ptr_off,
+                )?;
+                asm.ldr64(Reg::X9, Reg::X9, generic::TABLE_SIZE_OFF)?;
+            } else {
+                let val = match terms.get(*term_idx as usize) {
+                    Some(Term::Const(n)) => *n,
+                    _ => 0,
+                };
+                asm.mov_imm64(Reg::X9, val)?;
+            }
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::Construct(ty, variant, fields) => {
@@ -2688,12 +4601,130 @@ fn lower_assign<'a>(
             }
             let mut idx = 0usize;
             while idx < parts.len() {
-                let foff = layout::field_offset(*ty, *variant, idx as u32, terms, registry);
-                emit_load_operand(asm, parts[idx], Reg::X9, frame_state)?;
-                if !tagged && idx == 0 && foff == 0 && frame_state.promoted.contains_key(&local) {
-                    emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                let mut dyn_dst_used = false;
+                if emit_dynamic_field_offset(
+                    asm,
+                    Reg::X14,
+                    *ty,
+                    *variant,
+                    idx as u32,
+                    terms,
+                    registry,
+                    frame_state,
+                )? {
+                    emit_lea_sp(asm, Reg::X9, dst_base)?;
+                    asm.add_reg(Reg::X9, Reg::X9, Reg::X14);
+                    dyn_dst_used = true;
+                }
+                let foff = if dyn_dst_used {
+                    0
+                } else if let Ty::Term(ti) = *ty {
+                    match terms.get(ti as usize) {
+                        Some(Term::FixedArray(elem_ty, _)) => {
+                            (idx as u32).wrapping_mul(layout::ty_size(*elem_ty, terms, registry))
+                        }
+                        Some(Term::Array(elem_ti, _)) => (idx as u32)
+                            .wrapping_mul(layout::ty_size(Ty::Term(*elem_ti), terms, registry)),
+                        _ => layout::field_offset(*ty, *variant, idx as u32, terms, registry),
+                    }
                 } else {
-                    emit_store_sp_off(asm, Reg::X9, dst_base.wrapping_add(foff))?;
+                    layout::field_offset(*ty, *variant, idx as u32, terms, registry)
+                };
+                let field_sz = match parts[idx] {
+                    Operand::Copy(src_l) => match frame_state.local_ty(src_l) {
+                        Some(src_ty) => layout::ty_size(src_ty, terms, registry),
+                        None => 8,
+                    },
+                    Operand::Constant(t, _) | Operand::WideConstant(t, _) => {
+                        layout::ty_size(t, terms, registry)
+                    }
+                };
+                if let Operand::Copy(src_l) = parts[idx] {
+                    if let Some(src_ty) = frame_state.local_ty(src_l) {
+                        if let Some(term_idx) =
+                            open_term_index(src_ty, frame_state.generic_param_count)
+                        {
+                            let src_off = frame_state.slot_offset(src_l);
+                            if !dyn_dst_used {
+                                emit_lea_sp(asm, Reg::X9, dst_base.wrapping_add(foff))?;
+                            }
+                            emit_lea_sp(asm, Reg::X10, src_off)?;
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X11,
+                                GenericArg::Known(term_idx),
+                                false,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                            )?;
+                            emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11)?;
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    if field_sz > 16 {
+                        let src_off = frame_state.slot_offset(src_l);
+                        if !dyn_dst_used {
+                            emit_lea_sp(asm, Reg::X9, dst_base.wrapping_add(foff))?;
+                        }
+                        emit_lea_sp(asm, Reg::X10, src_off)?;
+                        emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, field_sz, pending_relocs)?;
+                        idx += 1;
+                        continue;
+                    }
+                    if field_sz == 16 {
+                        if dyn_dst_used {
+                            asm.mov_reg(Reg::X10, Reg::X9)?;
+                            emit_load_slot_word(asm, Reg::X9, src_l, 0, frame_state)?;
+                            asm.str64(Reg::X9, Reg::X10, 0)?;
+                            emit_load_slot_word(asm, Reg::X9, src_l, 8, frame_state)?;
+                            asm.str64(Reg::X9, Reg::X10, 8)?;
+                        } else {
+                            emit_load_slot_word(asm, Reg::X9, src_l, 0, frame_state)?;
+                            emit_store_sp_off(asm, Reg::X9, dst_base.wrapping_add(foff))?;
+                            emit_load_slot_word(asm, Reg::X9, src_l, 8, frame_state)?;
+                            emit_store_sp_off(
+                                asm,
+                                Reg::X9,
+                                dst_base.wrapping_add(foff).wrapping_add(8),
+                            )?;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                if dyn_dst_used {
+                    asm.mov_reg(Reg::X10, Reg::X9)?;
+                    emit_load_operand(asm, parts[idx], Reg::X9, frame_state)?;
+                    if field_sz == 1 {
+                        asm.strb8(Reg::X9, Reg::X10, 0)?;
+                    } else if field_sz == 2 {
+                        asm.strh16(Reg::X9, Reg::X10, 0)?;
+                    } else if field_sz == 4 {
+                        asm.str32(Reg::X9, Reg::X10, 0)?;
+                    } else {
+                        asm.str64(Reg::X9, Reg::X10, 0)?;
+                    }
+                } else {
+                    emit_load_operand(asm, parts[idx], Reg::X9, frame_state)?;
+                    if !tagged && idx == 0 && foff == 0 && frame_state.promoted.contains_key(&local)
+                    {
+                        emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                    } else if field_sz == 1 || field_sz == 2 || field_sz == 4 {
+                        emit_lea_sp(asm, Reg::X10, dst_base.wrapping_add(foff))?;
+                        if field_sz == 1 {
+                            asm.strb8(Reg::X9, Reg::X10, 0)?;
+                        } else if field_sz == 2 {
+                            asm.strh16(Reg::X9, Reg::X10, 0)?;
+                        } else {
+                            asm.str32(Reg::X9, Reg::X10, 0)?;
+                        }
+                    } else {
+                        emit_store_sp_off(asm, Reg::X9, dst_base.wrapping_add(foff))?;
+                    }
                 }
                 idx += 1;
             }
@@ -3384,6 +5415,35 @@ fn elem_stride_bytes(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> u32
     layout::ty_size(ty, terms, registry)
 }
 
+fn resolve_open_elem_term(
+    ty: Ty,
+    terms: &[Term<'_>],
+    generic_param_count: u32,
+) -> Option<mir::TermIndex> {
+    let Ty::Term(ti) = ty else {
+        return None;
+    };
+    if ti < generic_param_count {
+        return Some(ti);
+    }
+    let mut cur = ti;
+    let mut depth = 0u32;
+    while depth < 4 {
+        if cur < generic_param_count {
+            return Some(cur);
+        }
+        match terms.get(cur as usize) {
+            Some(Term::Array(e_ti, _)) => cur = *e_ti,
+            Some(Term::FixedArray(Ty::Term(e_ti), _)) => cur = *e_ti,
+            Some(Term::Type(Ty::Term(e_ti))) => cur = *e_ti,
+            Some(Term::MaybeUninit(Ty::Term(e_ti))) => cur = *e_ti,
+            _ => return None,
+        }
+        depth += 1;
+    }
+    None
+}
+
 fn emit_place_addr(
     asm: &mut Assembler,
     place: &Place<'_>,
@@ -3393,34 +5453,163 @@ fn emit_place_addr(
     frame_state: &FrameState,
 ) -> Result<(), String> {
     emit_load_operand(asm, place.pointer, dst, frame_state)?;
+    let mut cur_ty: Option<Ty> = Some(place.ty);
+    let mut cur_id: Option<ItemId> = match place.ty {
+        Ty::Term(ti) => match terms.get(ti as usize) {
+            Some(Term::Named(id, _)) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    };
     for proj in place.projections.clone() {
         match proj {
             Projection::Field(variant, field_idx) => {
-                let off = layout::field_offset(place.ty, variant, field_idx, terms, registry);
-                if off > 0 {
-                    if off <= 0xfff {
-                        asm.add_imm(dst, dst, off as u16, false)?;
-                    } else {
-                        asm.mov_imm64(Reg::X11, off as u64)?;
-                        asm.add_reg(dst, dst, Reg::X11);
+                let mut used_dyn = false;
+                if let Some(ty) = cur_ty {
+                    if emit_dynamic_field_offset(
+                        asm,
+                        Reg::X14,
+                        ty,
+                        variant,
+                        field_idx,
+                        terms,
+                        registry,
+                        frame_state,
+                    )? {
+                        asm.add_reg(dst, dst, Reg::X14);
+                        used_dyn = true;
                     }
                 }
+                if !used_dyn {
+                    let off = if let Some(ty) = cur_ty {
+                        layout::field_offset(ty, variant, field_idx, terms, registry)
+                    } else {
+                        match cur_id {
+                            Some(ref id) => {
+                                layout::field_offset_by_id(id, variant, field_idx, registry)
+                            }
+                            None => field_idx.wrapping_mul(8),
+                        }
+                    };
+                    if off > 0 {
+                        if off <= 0xfff {
+                            asm.add_imm(dst, dst, off as u16, false)?;
+                        } else {
+                            asm.mov_imm64(Reg::X11, off as u64)?;
+                            asm.add_reg(dst, dst, Reg::X11);
+                        }
+                    }
+                }
+                cur_ty = None;
+                cur_id = match cur_id {
+                    Some(ref id) => layout::field_named_id_by_id(id, variant, field_idx, registry),
+                    None => None,
+                };
             }
             Projection::Further(idx_op) => {
-                let stride = layout::ty_size(place.ty, terms, registry);
-                emit_load_operand(asm, idx_op, Reg::X11, frame_state)?;
-                if stride != 1 {
-                    asm.mov_imm64(Reg::X12, stride as u64)?;
-                    asm.mul(Reg::X11, Reg::X11, Reg::X12);
+                // Compute stride into X12 first (X11/X12/X13 free as scratch for
+                // `emit_dynamic_named_layout`), then load index into X11.
+                let mut used_dyn = false;
+                if frame_state.table_ptr_off.is_some() {
+                    if let Some(term_idx) =
+                        resolve_open_elem_term(place.ty, terms, frame_state.generic_param_count)
+                    {
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X12,
+                            GenericArg::Known(term_idx),
+                            false,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                        )?;
+                        used_dyn = true;
+                    } else if let Ty::Term(ti) = place.ty {
+                        // Also unwrap `MaybeUninit<Pair<K, V>>` style single-field wrappers.
+                        let target_ti = match terms.get(ti as usize) {
+                            Some(Term::Named(id, args)) => {
+                                let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+                                if let Some(def) = registry.get(id) {
+                                    if def.variants.len() == 1 && def.variants[0].len() == 1 {
+                                        if let Ty::Term(fi) = def.variants[0][0] {
+                                            resolve_def_field_arg(fi, def, &arg_list).unwrap_or(ti)
+                                        } else {
+                                            ti
+                                        }
+                                    } else {
+                                        ti
+                                    }
+                                } else {
+                                    ti
+                                }
+                            }
+                            _ => ti,
+                        };
+                        if target_ti < frame_state.generic_param_count {
+                            generic::emit_measure_from(
+                                asm,
+                                Reg::X12,
+                                GenericArg::Known(target_ti),
+                                false,
+                                frame_state.generic_param_count,
+                                terms,
+                                registry,
+                                frame_state.table_ptr_off,
+                                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                            )?;
+                            used_dyn = true;
+                        } else if emit_dynamic_named_layout(
+                            asm,
+                            Reg::X14,
+                            Reg::X15,
+                            target_ti,
+                            terms,
+                            registry,
+                            frame_state,
+                        )? {
+                            asm.mov_reg(Reg::X12, Reg::X14)?;
+                            used_dyn = true;
+                        }
+                    }
                 }
+                if !used_dyn {
+                    let stride = layout::ty_size(place.ty, terms, registry);
+                    asm.mov_imm64(Reg::X12, stride as u64)?;
+                }
+                emit_load_operand(asm, idx_op, Reg::X11, frame_state)?;
+                asm.mul(Reg::X11, Reg::X11, Reg::X12);
                 asm.add_reg(dst, dst, Reg::X11);
             }
             Projection::Element(idx_op) => {
-                let stride = elem_stride_bytes(place.ty, terms, registry);
                 emit_load_operand(asm, idx_op, Reg::X11, frame_state)?;
-                if stride != 1 {
-                    asm.mov_imm64(Reg::X12, stride as u64)?;
-                    asm.mul(Reg::X11, Reg::X11, Reg::X12);
+                let mut used_dyn = false;
+                if frame_state.table_ptr_off.is_some() {
+                    if let Some(term_idx) =
+                        resolve_open_elem_term(place.ty, terms, frame_state.generic_param_count)
+                    {
+                        generic::emit_measure_from(
+                            asm,
+                            Reg::X12,
+                            GenericArg::Known(term_idx),
+                            false,
+                            frame_state.generic_param_count,
+                            terms,
+                            registry,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                        )?;
+                        asm.mul(Reg::X11, Reg::X11, Reg::X12);
+                        used_dyn = true;
+                    }
+                }
+                if !used_dyn {
+                    let stride = elem_stride_bytes(place.ty, terms, registry);
+                    if stride != 1 {
+                        asm.mov_imm64(Reg::X12, stride as u64)?;
+                        asm.mul(Reg::X11, Reg::X11, Reg::X12);
+                    }
                 }
                 asm.add_reg(dst, dst, Reg::X11);
             }
@@ -3749,7 +5938,8 @@ fn emit_lea_sp(asm: &mut Assembler, dst: Reg, off: u32) -> Result<(), String> {
         asm.add_imm(dst, Reg::SP, off as u16, false)
     } else {
         asm.mov_imm64(dst, off as u64)?;
-        asm.add_reg(dst, Reg::SP, dst);
+        asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+        asm.add_reg(dst, Reg::X12, dst);
         Ok(())
     }
 }
@@ -3759,7 +5949,8 @@ fn emit_load_sp_off(asm: &mut Assembler, dst: Reg, off: u32) -> Result<(), Strin
         return asm.ldr64(dst, Reg::SP, off);
     }
     asm.mov_imm64(Reg::X11, off as u64)?;
-    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+    asm.add_reg(Reg::X11, Reg::X12, Reg::X11);
     asm.ldr64(dst, Reg::X11, 0)
 }
 
@@ -3768,7 +5959,8 @@ fn emit_store_sp_off(asm: &mut Assembler, src: Reg, off: u32) -> Result<(), Stri
         return asm.str64(src, Reg::SP, off);
     }
     asm.mov_imm64(Reg::X11, off as u64)?;
-    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+    asm.add_reg(Reg::X11, Reg::X12, Reg::X11);
     asm.str64(src, Reg::X11, 0)
 }
 
@@ -3842,7 +6034,8 @@ fn emit_load_slot_q(
         return asm.ldr_q(vt, Reg::SP, off);
     }
     asm.mov_imm64(Reg::X11, off as u64)?;
-    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+    asm.add_reg(Reg::X11, Reg::X12, Reg::X11);
     asm.ldr_q(vt, Reg::X11, 0)
 }
 
@@ -3857,26 +6050,27 @@ fn emit_store_slot_q(
         return asm.str_q(vt, Reg::SP, off);
     }
     asm.mov_imm64(Reg::X11, off as u64)?;
-    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.add_imm(Reg::X12, Reg::SP, 0, false)?;
+    asm.add_reg(Reg::X11, Reg::X12, Reg::X11);
     asm.str_q(vt, Reg::X11, 0)
 }
 
 fn emit_adjust_sp(asm: &mut Assembler, frame_size: u32, add: bool) -> Result<(), String> {
-    if frame_size == 0 {
+    let mut remaining = frame_size;
+    while remaining > 0xfff {
+        if add {
+            asm.add_imm(Reg::SP, Reg::SP, 0xff0, false)?;
+        } else {
+            asm.sub_imm(Reg::SP, Reg::SP, 0xff0, false)?;
+        }
+        remaining -= 0xff0;
+    }
+    if remaining == 0 {
         return Ok(());
     }
-    if frame_size <= 0xfff {
-        return if add {
-            asm.add_imm(Reg::SP, Reg::SP, frame_size as u16, false)
-        } else {
-            asm.sub_imm(Reg::SP, Reg::SP, frame_size as u16, false)
-        };
-    }
-    asm.mov_imm64(Reg::X11, frame_size as u64)?;
     if add {
-        asm.add_reg(Reg::SP, Reg::SP, Reg::X11);
+        asm.add_imm(Reg::SP, Reg::SP, remaining as u16, false)
     } else {
-        asm.sub_reg(Reg::SP, Reg::SP, Reg::X11);
+        asm.sub_imm(Reg::SP, Reg::SP, remaining as u16, false)
     }
-    Ok(())
 }

@@ -10,6 +10,7 @@ cc_library(
     srcs = [
         "darwin_syscalls.c",
         "darwin_syscalls_stubs.c",
+        "global_alloc_darwin.c",
     ],
     hdrs = ["darwin_syscalls.h"],
     copts = [

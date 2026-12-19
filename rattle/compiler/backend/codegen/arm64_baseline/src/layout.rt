@@ -66,6 +66,8 @@ pub enum OwnedTerm {
     Const(u64),
     Array(u32, u32),
     Simd(u32, u32),
+    Impl(ItemId),
+    Part(u32, u32),
     Other,
 }
 
@@ -83,7 +85,9 @@ impl OwnedTerm {
             Term::Const(n) => OwnedTerm::Const(*n),
             Term::Array(e, l) => OwnedTerm::Array(*e, *l),
             Term::Simd(e, l) => OwnedTerm::Simd(*e, *l),
-            Term::Impl(_, _) | Term::Part(_, _) | Term::Apply(_, _) => OwnedTerm::Other,
+            Term::Impl(id, _) => OwnedTerm::Impl(*id),
+            Term::Part(w, p) => OwnedTerm::Part(*w, *p),
+            Term::Apply(_, _) => OwnedTerm::Other,
         }
     }
 }
@@ -127,7 +131,17 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
         variants.push(fields);
     }
     let discriminants: Vec<i64> = td.repr.discriminants.clone().collect();
-    let mut terms: Vec<OwnedTerm> = Vec::new();
+    // In Rattle MIR, `TermIndex` is offset by `generics.parameter_count`:
+    // indices `0..parameter_count` are generic parameters, and `parameter_count..`
+    // index into `generics.terms`. Pad the front with `OwnedTerm::Other` placeholders
+    // so direct indexing `def.terms[term_idx]` always resolves the right term.
+    let mut terms: Vec<OwnedTerm> =
+        Vec::with_capacity((td.generics.parameter_count as usize) + td.generics.terms.len());
+    let mut gp = 0u32;
+    while gp < td.generics.parameter_count {
+        terms.push(OwnedTerm::Other);
+        gp += 1;
+    }
     for t in td.generics.terms.clone() {
         terms.push(OwnedTerm::from_mir(&t));
     }
@@ -268,12 +282,23 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
             let total = lane.size.wrapping_mul(count);
             Layout::new(total, total.clamp(1, 16))
         }
-        Term::Named(id, _) => {
+        Term::Named(id, args) => {
             if let Some(def) = registry.get(id) {
-                named_def_layout(def, registry, depth + 1)
+                let arg_layouts: Vec<Layout> = args
+                    .clone()
+                    .map(|ai| match terms.get(ai as usize) {
+                        Some(t) => term_layout_depth(t, terms, registry, depth + 1),
+                        None => Layout::new(8, 8),
+                    })
+                    .collect();
+                if arg_layouts.is_empty() {
+                    named_def_layout(def, registry, depth + 1)
+                } else {
+                    named_def_layout_with_args(def, &arg_layouts, registry, depth + 1)
+                }
             } else {
-                // Unknown named type: default to 2-word (16 byte, 8 align) safe slot.
-                Layout::new(16, 8)
+                // Unknown named type: default to pointer/word size (8 bytes, 8 align).
+                Layout::new(8, 8)
             }
         }
         Term::Const(_) | Term::Impl(_, _) | Term::Part(_, _) | Term::Apply(_, _) => {
@@ -349,15 +374,26 @@ fn owned_term_layout_depth(
             if let Some(def) = registry.get(id) {
                 named_def_layout(def, registry, depth + 1)
             } else {
-                Layout::new(16, 8)
+                Layout::new(8, 8)
             }
         }
-        OwnedTerm::Const(_) | OwnedTerm::Other => Layout::new(8, 8),
+        OwnedTerm::Const(_) | OwnedTerm::Impl(_) | OwnedTerm::Part(_, _) | OwnedTerm::Other => {
+            Layout::new(8, 8)
+        }
     }
 }
 
 /// Computes the byte size and alignment of a named struct or enum definition.
 pub fn named_def_layout(def: &OwnedTypeDef, registry: &TypeRegistry, depth: u32) -> Layout {
+    named_def_layout_with_args(def, &[], registry, depth)
+}
+
+pub fn named_def_layout_with_args(
+    def: &OwnedTypeDef,
+    arg_layouts: &[Layout],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> Layout {
     if depth >= MAX_LAYOUT_DEPTH {
         return Layout::new(16, 8);
     }
@@ -380,7 +416,10 @@ pub fn named_def_layout(def: &OwnedTypeDef, registry: &TypeRegistry, depth: u32)
         let fields = &def.variants[v_idx];
         let mut f_idx = 0usize;
         while f_idx < fields.len() {
-            let fl = owned_ty_layout_depth(fields[f_idx], &def.terms, registry, depth + 1);
+            let fl = match fields[f_idx] {
+                Ty::Term(ti) if (ti as usize) < arg_layouts.len() => arg_layouts[ti as usize],
+                other => owned_ty_layout_depth(other, &def.terms, registry, depth + 1),
+            };
             if fl.align > max_align {
                 max_align = fl.align;
             }
@@ -397,23 +436,74 @@ pub fn named_def_layout(def: &OwnedTypeDef, registry: &TypeRegistry, depth: u32)
     Layout::new(align_up_u32(max_size, max_align), max_align)
 }
 
-/// Returns the byte offset of `(variant, field_idx)` within `ty`.
-///
-/// For unknown types or structs without a `TypeRegistry` entry, falls back to
-/// uniform 8-byte word offsets (`field_idx * 8`).
-pub fn field_offset(
+/// Returns the field type of `(variant, field_idx)` within `ty`, resolving
+/// `Term::Named` definitions in `registry` so nested `Projection::Field` steps
+/// track the inner struct's layout instead of reusing the outer container type.
+pub fn field_ty(
     ty: Ty,
     variant: u32,
     field_idx: u32,
     terms: &[Term<'_>],
     registry: &TypeRegistry,
-) -> u32 {
+) -> Option<Ty> {
     let Ty::Term(term_idx) = ty else {
-        return field_idx.wrapping_mul(8);
+        return None;
     };
     let Some(Term::Named(id, _)) = terms.get(term_idx as usize) else {
-        return field_idx.wrapping_mul(8);
+        return None;
     };
+    let Some(def) = registry.get(id) else {
+        return None;
+    };
+    let fty = *def.variants.get(variant as usize)?.get(field_idx as usize)?;
+    // If the field type refers to one of `def`'s own terms (like `Slice<u8>` inside `RefStr`),
+    // return `Some(fty)` only if it is a concrete scalar; for `Ty::Term`, resolve via `def.terms`
+    // only when matching a `Term::Type(scalar)` or `Term::Named(inner_id, _)`.
+    if let Ty::Term(fi) = fty {
+        if let Some(OwnedTerm::Type(inner)) = def.terms.get(fi as usize) {
+            return Some(*inner);
+        }
+        return None;
+    }
+    Some(fty)
+}
+
+/// Returns the `ItemId` of the named type of field `(variant, field_idx)` within `ty`,
+/// if that field is itself a `Term::Named`.
+pub fn field_named_id(
+    ty: Ty,
+    variant: u32,
+    field_idx: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> Option<ItemId> {
+    let Ty::Term(term_idx) = ty else {
+        return None;
+    };
+    let Some(Term::Named(id, _)) = terms.get(term_idx as usize) else {
+        return None;
+    };
+    let Some(def) = registry.get(id) else {
+        return None;
+    };
+    let fty = *def.variants.get(variant as usize)?.get(field_idx as usize)?;
+    let Ty::Term(fi) = fty else {
+        return None;
+    };
+    if let Some(OwnedTerm::Named(inner_id, _)) = def.terms.get(fi as usize) {
+        return Some(*inner_id);
+    }
+    None
+}
+
+/// Returns the byte offset of `(variant, field_idx)` within a named type looked up directly
+/// by `ItemId` in `registry`.
+pub fn field_offset_by_id(
+    id: &ItemId,
+    variant: u32,
+    field_idx: u32,
+    registry: &TypeRegistry,
+) -> u32 {
     let Some(def) = registry.get(id) else {
         return field_idx.wrapping_mul(8);
     };
@@ -441,6 +531,86 @@ pub fn field_offset(
     }
     if let Some(fty) = fields.get(field_idx as usize) {
         let fl = owned_ty_layout_depth(*fty, &def.terms, registry, 0);
+        cursor = align_up_u32(cursor, fl.align);
+    }
+    cursor
+}
+
+/// Steps from a named type `id` to the `ItemId` of field `(variant, field_idx)` if named.
+pub fn field_named_id_by_id(
+    id: &ItemId,
+    variant: u32,
+    field_idx: u32,
+    registry: &TypeRegistry,
+) -> Option<ItemId> {
+    let def = registry.get(id)?;
+    let fty = *def.variants.get(variant as usize)?.get(field_idx as usize)?;
+    let Ty::Term(fi) = fty else {
+        return None;
+    };
+    if let Some(OwnedTerm::Named(inner_id, _)) = def.terms.get(fi as usize) {
+        return Some(*inner_id);
+    }
+    None
+}
+
+/// Returns the byte offset of `(variant, field_idx)` within `ty`.
+///
+/// For unknown types or structs without a `TypeRegistry` entry, falls back to
+/// uniform 8-byte word offsets (`field_idx * 8`).
+pub fn field_offset(
+    ty: Ty,
+    variant: u32,
+    field_idx: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> u32 {
+    let Ty::Term(term_idx) = ty else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(Term::Named(id, args)) = terms.get(term_idx as usize) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(def) = registry.get(id) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(fields) = def.variants.get(variant as usize) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let arg_layouts: Vec<Layout> = args
+        .clone()
+        .map(|ai| match terms.get(ai as usize) {
+            Some(t) => term_layout_depth(t, terms, registry, 1),
+            None => Layout::new(8, 8),
+        })
+        .collect();
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_size = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => int_ty_layout(int_ty).size,
+            None => 8,
+        }
+    } else {
+        0
+    };
+    let mut cursor = tag_size;
+    let mut i = 0u32;
+    while i < field_idx {
+        if let Some(fty) = fields.get(i as usize) {
+            let fl = match *fty {
+                Ty::Term(ti) if (ti as usize) < arg_layouts.len() => arg_layouts[ti as usize],
+                other => owned_ty_layout_depth(other, &def.terms, registry, 0),
+            };
+            cursor = align_up_u32(cursor, fl.align);
+            cursor = cursor.wrapping_add(fl.size);
+        }
+        i += 1;
+    }
+    if let Some(fty) = fields.get(field_idx as usize) {
+        let fl = match *fty {
+            Ty::Term(ti) if (ti as usize) < arg_layouts.len() => arg_layouts[ti as usize],
+            other => owned_ty_layout_depth(other, &def.terms, registry, 0),
+        };
         cursor = align_up_u32(cursor, fl.align);
     }
     cursor

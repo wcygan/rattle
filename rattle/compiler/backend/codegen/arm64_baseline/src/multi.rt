@@ -103,6 +103,39 @@ impl StaticPool {
         self.entries.get(idx)
     }
 
+    /// Emits an arbitrary initialized symbol into `__DATA,__data` with optional 64-bit
+    /// `ARM64_RELOC_UNSIGNED` pointer relocations (used for witness and call-site tables).
+    pub fn add_raw_data(
+        &mut self,
+        sym_name: String,
+        bytes: Vec<u8>,
+        relocs: Vec<(u32, String)>,
+        align: u64,
+    ) {
+        let align = align.max(1).min(16);
+        let aligned = align_up_u64(self.data.len() as u64, align) as usize;
+        while self.data.len() < aligned {
+            self.data.push(0);
+        }
+        let off = self.data.len() as u64;
+        let byte_len = bytes.len() as u64;
+        self.data.extend_from_slice(&bytes);
+        for (rel_off, target_sym) in relocs {
+            self.ptr_relocs.push(StaticPtrReloc {
+                offset: (off as u32).wrapping_add(rel_off),
+                target_sym,
+                in_data: true,
+            });
+        }
+        self.entries.push(PlacedStatic {
+            id: ItemId::root(sym_name.as_str()),
+            sym_name,
+            section: StaticSection::Data,
+            sect_offset: off,
+            byte_len,
+        });
+    }
+
     /// Collects all `Declaration::Static` and `Declaration::ThreadLocal` entries from a slice of declarations.
     pub fn collect_declarations(
         &mut self,
@@ -131,8 +164,8 @@ impl StaticPool {
     /// Allocates a zero-initialized TLS slot in `__DATA,__bss` addressed via `x28 + sym`.
     fn add_tls(&mut self, id: ItemId, ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) {
         let layout = ty_layout(ty, terms, registry);
-        let align = (layout.align as u64).max(8).min(16);
-        let byte_len = (layout.size as u64).max(8);
+        let align = (layout.align as u64).max(16).min(16);
+        let byte_len = (layout.size as u64).max(128);
         let off = align_up_u64(self.bss_size, align);
         self.bss_size = off.wrapping_add(byte_len);
         let idx = self.entries.len();
