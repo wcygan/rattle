@@ -8,6 +8,7 @@ pub mod Stored
 pub mod Rope
 pub mod Relocation
 pub mod Group
+pub mod Macho
 pub mod File
 pub mod Directory
 pub mod Code
@@ -18,6 +19,8 @@ pub from Rattle.object.crate.invariants.File {𝓁} use
     file-all_or_none, file-checksums_of, file-copy_imports, file-cut, file-groups_in, file-index_of,
     file-room_for
 pub from Rattle.object.crate.invariants.Group {𝓁} use group-groups, group-measure_first
+pub from Rattle.object.crate.invariants.Macho {𝓁} use
+    macho-build_object, macho-pad_to, macho-push_fixed_str16
 pub from Rattle.object.crate.invariants.Relocation {𝓁} use relocation-has_near
 pub from Rattle.object.crate.invariants.Rope {𝓁} use
     rope-impl-Rope-extend, rope-impl-Rope-from_chunks, rope-impl-Rope-write_to, rope-len_of

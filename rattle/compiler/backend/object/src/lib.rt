@@ -15,6 +15,7 @@ mod directory;
 mod file;
 mod group;
 mod item;
+pub mod macho;
 mod relocation;
 mod rope;
 mod stored;

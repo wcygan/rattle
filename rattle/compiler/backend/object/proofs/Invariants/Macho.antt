@@ -1,0 +1,25 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Macho {𝓁} ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ⊤
+use Rattle.object.crate.given {𝓁} as goal
+
+abbrev pub macho-build_object : goal.macho-build_object-given {0}
+macho-build_object = record {
+  loop-sym = λ _. ⊤;
+  loop-pad = λ _. ⊤;
+  loop-step = λ _. ⊤;
+  loop-s = λ _. ⊤;
+}
+
+abbrev pub macho-push_fixed_str16 : goal.macho-push_fixed_str16-given {0}
+macho-push_fixed_str16 = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub macho-pad_to : goal.macho-pad_to-given {0}
+macho-pad_to = record {
+  loop-pad = λ _. ⊤;
+}
