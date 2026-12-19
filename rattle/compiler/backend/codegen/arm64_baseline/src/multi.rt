@@ -37,6 +37,11 @@ pub fn mangle_vtable_symbol(id: ItemId) -> String {
     format!("_rt_vtable_{:016x}", id.to_bits())
 }
 
+/// Deterministic Mach-O symbol name for a thread-local static: `_rt_tls_<16-lowercase-hex>`.
+pub fn mangle_tls_symbol(id: ItemId) -> String {
+    format!("_rt_tls_{:016x}", id.to_bits())
+}
+
 /// Target Mach-O section for a lowered `Declaration::Static`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticSection {
@@ -98,22 +103,47 @@ impl StaticPool {
         self.entries.get(idx)
     }
 
-    /// Collects all `Declaration::Static` entries from a slice of declarations.
+    /// Collects all `Declaration::Static` and `Declaration::ThreadLocal` entries from a slice of declarations.
     pub fn collect_declarations(
         &mut self,
         declarations: &[Declared],
         registry: &TypeRegistry,
     ) -> Result<(), String> {
         for decl in declarations {
-            let Declaration::Static(st) = decl.declaration.get() else {
-                continue;
-            };
-            if self.by_id.contains_key(&st.id) {
-                continue;
+            match decl.declaration.get() {
+                Declaration::Static(st) => {
+                    if !self.by_id.contains_key(&st.id) {
+                        self.add_static(&st, registry)?;
+                    }
+                }
+                Declaration::ThreadLocal(tl) => {
+                    if !self.by_id.contains_key(&decl.id) {
+                        let terms: Vec<Term<'_>> = tl.terms.clone().collect();
+                        self.add_tls(decl.id, tl.ty, &terms, registry);
+                    }
+                }
+                _ => {}
             }
-            self.add_static(&st, registry)?;
         }
         Ok(())
+    }
+
+    /// Allocates a zero-initialized TLS slot in `__DATA,__bss` addressed via `x28 + sym`.
+    fn add_tls(&mut self, id: ItemId, ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) {
+        let layout = ty_layout(ty, terms, registry);
+        let align = (layout.align as u64).max(8).min(16);
+        let byte_len = (layout.size as u64).max(8);
+        let off = align_up_u64(self.bss_size, align);
+        self.bss_size = off.wrapping_add(byte_len);
+        let idx = self.entries.len();
+        self.entries.push(PlacedStatic {
+            id,
+            sym_name: mangle_tls_symbol(id),
+            section: StaticSection::Bss,
+            sect_offset: off,
+            byte_len,
+        });
+        self.by_id.insert(id, idx);
     }
 
     fn add_static(&mut self, st: &Static<'_>, registry: &TypeRegistry) -> Result<(), String> {
@@ -164,7 +194,9 @@ impl StaticPool {
             let off = align_up_u64(self.bss_size, align);
             self.bss_size = off.wrapping_add(bytes.len() as u64);
             (StaticSection::Bss, off)
-        } else if st.writable {
+        } else if st.writable || !relocs.is_empty() {
+            // In Mach-O ARM64, pointer relocations (`ARM64_RELOC_UNSIGNED`) are illegal in
+            // `__TEXT,__const`; place relocated statics in `__DATA,__data` so dyld can rebase them.
             let aligned = align_up_u64(self.data.len() as u64, align) as usize;
             while self.data.len() < aligned {
                 self.data.push(0);
@@ -312,8 +344,11 @@ fn encode_constant(
         Constant::Table(term_idx) => {
             let off = out.len() as u32;
             out.extend_from_slice(&0u64.to_le_bytes());
-            // Use deterministic synthetic name for witness table terms.
-            relocs.push((off, format!("_rt_table_{term_idx}")));
+            if let Some(scalar_idx) = crate::generic::scalar_table_index(Ty::Term(*term_idx)) {
+                relocs.push((off, crate::generic::mangle_scalar_table_symbol(scalar_idx)));
+            } else {
+                relocs.push((off, crate::generic::mangle_term_table_symbol(*term_idx)));
+            }
         }
         Constant::Aggregate(_, _variant, fields) => {
             if let Some(raw_bytes) = fields.as_bytes() {

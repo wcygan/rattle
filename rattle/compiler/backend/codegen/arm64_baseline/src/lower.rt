@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::atomics::{self, AtomicWidth};
 use crate::floats::{self, FloatBinOp, FloatCmp, FloatUnOp, FloatWidth};
+use crate::generic;
 use crate::layout::{self, TypeRegistry};
 use crate::macho_full::{FullMachoObject, FullReloc, FullRelocKind, FullSymbol};
 use crate::multi::{self, StaticPool, StaticSection};
@@ -151,6 +152,10 @@ struct FrameState {
     /// When the function returns an aggregate > 16 bytes, `x8` holds the hidden return buffer
     /// pointer on entry; this holds its saved stack offset.
     sret_ptr_off: Option<u32>,
+    /// When the function is generic (`parameter_count > 0`), `x17` (`generic::TABLE_REG`) holds
+    /// the caller-supplied site/witness table pointer on entry; this holds its saved stack offset.
+    table_ptr_off: Option<u32>,
+    generic_param_count: u32,
 }
 
 impl FrameState {
@@ -1199,6 +1204,15 @@ fn lower_function(
         None
     };
 
+    // Reserve generic site/witness table slot (`x17`) if the function has generic parameters.
+    let table_ptr_off = if f.generics.parameter_count > 0 {
+        let off = frame_cursor;
+        frame_cursor += 16;
+        Some(off)
+    } else {
+        None
+    };
+
     let mut storage_offsets = HashMap::new();
     scan_with_storage(
         f.body.clone(),
@@ -1222,6 +1236,8 @@ fn lower_function(
         saved_pairs,
         with_runtime,
         sret_ptr_off,
+        table_ptr_off,
+        generic_param_count: f.generics.parameter_count,
     };
 
     asm.define_label(label)?;
@@ -1230,8 +1246,16 @@ fn lower_function(
     emit_save_callee_saved(asm, frame_state.saved_pairs)?;
     emit_adjust_sp(asm, frame_size, false)?;
 
+    if is_main && !with_runtime {
+        // Main thread starts with TLS delta register `x28 = 0`.
+        asm.movz(Reg::X28, 0, 0)?;
+    }
+
     if let Some(sret_off) = frame_state.sret_ptr_off {
         emit_store_sp_off(asm, Reg::X8, sret_off)?;
+    }
+    if let Some(tbl_off) = frame_state.table_ptr_off {
+        emit_store_sp_off(asm, generic::TABLE_REG, tbl_off)?;
     }
 
     let mut p = 0usize;
@@ -1877,8 +1901,7 @@ fn lower_body<'a>(
                             emit_store_slot_word(asm, Reg::X1, local, 8, frame_state)?;
                         }
                     }
-                    FunctionRef::Method(_, _, method_idx, _) => {
-                        // Emit placeholder indirect dispatch through method slot 0.
+                    FunctionRef::Method(witness, _, method_idx, _) => {
                         let mut i = 0usize;
                         while i < arg_list.len() && i < 4 {
                             let r0 = Reg::gpr((i * 2) as u32)?;
@@ -1886,15 +1909,21 @@ fn lower_body<'a>(
                             emit_pass_arg_pair(asm, arg_list[i], r0, r1, frame_state)?;
                             i += 1;
                         }
-                        asm.movz(Reg::X9, method_idx as u16, 0)?;
-                        emit_rt_call(
+                        generic::emit_load_method_fn_ptr(
                             asm,
-                            pending_relocs,
-                            PendingSym::Named(format!("_rt_method_{method_idx}")),
-                        );
+                            Reg::X9,
+                            witness,
+                            method_idx,
+                            frame_state.table_ptr_off,
+                            &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+                        )?;
+                        emit_blr(asm, patchups, Reg::X9);
                         emit_store_slot_word(asm, Reg::X0, local, 0, frame_state)?;
+                        if !frame_state.promoted.contains_key(&local) {
+                            emit_store_slot_word(asm, Reg::X1, local, 8, frame_state)?;
+                        }
                     }
-                    FunctionRef::Function(callee, _) => {
+                    FunctionRef::Function(callee, generic_args) => {
                         let callee_bits = callee.to_bits();
                         if callee == enter_main_id {
                             asm.movz(Reg::X9, 0, 0)?;
@@ -2216,6 +2245,9 @@ fn lower_body<'a>(
                             if extra_bytes > 0 {
                                 emit_adjust_sp(asm, extra_bytes, false)?;
                             }
+                            if generic_args.len() > 0 {
+                                let _ = generic::emit_reload_table_reg(asm, frame_state.table_ptr_off)?;
+                            }
                             let ext_sym = multi::mangle_fn_symbol(callee);
                             emit_rt_call(asm, pending_relocs, PendingSym::Named(ext_sym));
                             if extra_bytes > 0 {
@@ -2517,13 +2549,13 @@ fn lower_assign<'a>(
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::TablePointer(term_idx) => {
-            let sym_name = format!("_rt_table_{term_idx}");
-            emit_load_sym_addr(asm, Reg::X9, pending_relocs, sym_name)?;
+            generic::emit_load_table_slot(asm, Reg::X9, *term_idx, frame_state.table_ptr_off)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::ThreadLocalPointer(id) => {
-            let sym_name = format!("_rt_tls_{:016x}", id.to_bits());
+            let sym_name = multi::mangle_tls_symbol(*id);
             emit_load_sym_addr(asm, Reg::X9, pending_relocs, sym_name)?;
+            asm.add_reg(Reg::X9, Reg::X9, Reg::X28);
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::SizeOf(ty) => {
@@ -2536,12 +2568,52 @@ fn lower_assign<'a>(
             asm.mov_imm64(Reg::X9, al)?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
-        Rvalue::SizeFrom(_) | Rvalue::AlignFrom(_) => {
-            asm.movz(Reg::X9, 8, 0)?;
+        Rvalue::SizeFrom(arg) => {
+            generic::emit_measure_from(
+                asm,
+                Reg::X9,
+                *arg,
+                false,
+                frame_state.generic_param_count,
+                terms,
+                registry,
+                frame_state.table_ptr_off,
+                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+            )?;
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
-        Rvalue::IsSame(_, _) => {
-            asm.movz(Reg::X9, 0, 0)?;
+        Rvalue::AlignFrom(arg) => {
+            generic::emit_measure_from(
+                asm,
+                Reg::X9,
+                *arg,
+                true,
+                frame_state.generic_param_count,
+                terms,
+                registry,
+                frame_state.table_ptr_off,
+                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+            )?;
+            emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
+        }
+        Rvalue::IsSame(left, right) => {
+            generic::emit_load_witness_ptr(
+                asm,
+                Reg::X9,
+                *left,
+                frame_state.table_ptr_off,
+                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+            )?;
+            asm.mov_reg(Reg::X10, Reg::X9)?;
+            generic::emit_load_witness_ptr(
+                asm,
+                Reg::X9,
+                *right,
+                frame_state.table_ptr_off,
+                &mut |a, op, dst| emit_load_operand(a, op, dst, frame_state),
+            )?;
+            asm.cmp_reg(Reg::X10, Reg::X9);
+            emit_cset(asm, patchups, Reg::X9, Cond::EQ);
             emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)
         }
         Rvalue::AddressOf(place) => {

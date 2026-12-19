@@ -9,6 +9,7 @@ rattle_library(
     srcs = [
         "src/atomics.rt",
         "src/floats.rt",
+        "src/generic.rt",
         "src/layout.rt",
         "src/lib.rt",
         "src/lower.rt",
