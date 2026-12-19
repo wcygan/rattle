@@ -1,0 +1,479 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Recursive type layout engine for AArch64 baseline codegen.
+//!
+//! Computes byte size, alignment, enum tag offset/size/discriminants, and variant field
+//! offsets across structs, tuples, arrays, SIMD vectors, and enums declared in one or more
+//! `.rtb` bundles.
+
+use base::ItemId;
+use mir::{Declaration, Format, IntTy, Term, Ty, TypeDefinition};
+use mir_library::Declared;
+use std::collections::HashMap;
+
+/// Maximum recursion depth guarding against malformed cyclic MIR type graphs.
+const MAX_LAYOUT_DEPTH: u32 = 32;
+
+/// Byte size and alignment of a type on AArch64 Darwin (LP64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub size: u32,
+    pub align: u32,
+}
+
+impl Layout {
+    pub fn new(size: u32, align: u32) -> Self {
+        Layout {
+            size,
+            align: if align == 0 { 1 } else { align },
+        }
+    }
+
+    pub fn zero() -> Self {
+        Layout { size: 0, align: 1 }
+    }
+
+    pub fn is_scalar_word(self) -> bool {
+        self.size <= 8
+    }
+
+    pub fn is_large_aggregate(self) -> bool {
+        self.size > 16
+    }
+}
+
+/// Owned snapshot of a type declaration's variant field types and repr metadata,
+/// decoupled from `.rtb` borrow lifetimes for cross-crate lookup.
+#[derive(Drop)]
+pub struct OwnedTypeDef {
+    pub id: ItemId,
+    pub variants: Vec<Vec<Ty>>,
+    pub tag_ty: Option<IntTy>,
+    pub discriminants: Vec<i64>,
+    pub min_align: u32,
+    pub terms: Vec<OwnedTerm>,
+}
+
+/// Owned simplified representation of `mir::Term` for cross-crate layout queries.
+#[derive(Drop)]
+pub enum OwnedTerm {
+    Type(Ty),
+    FixedArray(Ty, u64),
+    FixedSimd(Ty, u32),
+    MaybeUninit(Ty),
+    Named(ItemId, Vec<u32>),
+    Const(u64),
+    Array(u32, u32),
+    Simd(u32, u32),
+    Other,
+}
+
+impl OwnedTerm {
+    pub fn from_mir(term: &Term<'_>) -> Self {
+        match term {
+            Term::Type(ty) => OwnedTerm::Type(*ty),
+            Term::FixedArray(ty, n) => OwnedTerm::FixedArray(*ty, *n),
+            Term::FixedSimd(ty, n) => OwnedTerm::FixedSimd(*ty, *n),
+            Term::MaybeUninit(ty) => OwnedTerm::MaybeUninit(*ty),
+            Term::Named(id, args) => {
+                let collected: Vec<u32> = args.clone().collect();
+                OwnedTerm::Named(*id, collected)
+            }
+            Term::Const(n) => OwnedTerm::Const(*n),
+            Term::Array(e, l) => OwnedTerm::Array(*e, *l),
+            Term::Simd(e, l) => OwnedTerm::Simd(*e, *l),
+            Term::Impl(_, _) | Term::Part(_, _) | Term::Apply(_, _) => OwnedTerm::Other,
+        }
+    }
+}
+
+/// Registry of all `Declaration::Type` entries collected across one or more `.rtb` crates.
+#[derive(Drop)]
+pub struct TypeRegistry {
+    defs: HashMap<ItemId, OwnedTypeDef>,
+}
+
+impl TypeRegistry {
+    pub fn new() -> Self {
+        TypeRegistry {
+            defs: HashMap::new(),
+        }
+    }
+
+    /// Registers all `Declaration::Type` entries from a slice of declarations.
+    pub fn register_declarations(&mut self, decls: &[Declared]) {
+        for decl in decls {
+            if let Declaration::Type(td) = decl.declaration.get() {
+                let owned = owned_type_def(decl.id, &td);
+                self.defs.insert(decl.id, owned);
+            }
+        }
+    }
+
+    pub fn get(&self, id: &ItemId) -> Option<&OwnedTypeDef> {
+        self.defs.get(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+}
+
+fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
+    let mut variants: Vec<Vec<Ty>> = Vec::new();
+    for v in td.variants.clone() {
+        let fields: Vec<Ty> = v.collect();
+        variants.push(fields);
+    }
+    let discriminants: Vec<i64> = td.repr.discriminants.clone().collect();
+    let mut terms: Vec<OwnedTerm> = Vec::new();
+    for t in td.generics.terms.clone() {
+        terms.push(OwnedTerm::from_mir(&t));
+    }
+    let min_align = if td.repr.align == 0 {
+        1
+    } else {
+        td.repr.align as u32
+    };
+    OwnedTypeDef {
+        id,
+        variants,
+        tag_ty: td.repr.tag,
+        discriminants,
+        min_align,
+        terms,
+    }
+}
+
+/// Rounds `value` up to a multiple of `align` (power of two or arbitrary non-zero).
+pub fn align_up_u32(value: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value.wrapping_add(align.wrapping_sub(rem))
+    }
+}
+
+/// Rounds `value` up to a multiple of `align`.
+pub fn align_up_u64(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value.wrapping_add(align.wrapping_sub(rem))
+    }
+}
+
+/// Returns the byte layout of an `IntTy`.
+pub fn int_ty_layout(int_ty: IntTy) -> Layout {
+    match int_ty {
+        IntTy::U8 | IntTy::I8 => Layout::new(1, 1),
+        IntTy::U16 | IntTy::I16 => Layout::new(2, 2),
+        IntTy::U32 | IntTy::I32 => Layout::new(4, 4),
+        IntTy::U64 | IntTy::I64 => Layout::new(8, 8),
+        IntTy::U128 | IntTy::I128 => Layout::new(16, 16),
+    }
+}
+
+/// Returns the byte layout of a scalar `Ty` (or `None` if it is a `Ty::Term`).
+pub fn scalar_layout(ty: Ty) -> Option<Layout> {
+    match ty {
+        Ty::Unit => Some(Layout::zero()),
+        Ty::Bool => Some(Layout::new(1, 1)),
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => Some(Layout::new(8, 8)),
+        Ty::Int(int_ty) => Some(int_ty_layout(int_ty)),
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => Some(Layout::new(4, 4)),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => Some(Layout::new(8, 8)),
+        Ty::Term(_) => None,
+    }
+}
+
+/// Computes the byte layout of `ty` within the context of `terms` and `registry`.
+pub fn ty_layout(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> Layout {
+    ty_layout_depth(ty, terms, registry, 0)
+}
+
+/// Convenience helper returning just the byte size of `ty`.
+pub fn ty_size(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> u32 {
+    ty_layout(ty, terms, registry).size
+}
+
+/// Convenience helper returning just the byte alignment of `ty`.
+pub fn ty_align(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> u32 {
+    ty_layout(ty, terms, registry).align
+}
+
+fn ty_layout_depth(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry, depth: u32) -> Layout {
+    if let Some(l) = scalar_layout(ty) {
+        return l;
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Layout::new(8, 8);
+    }
+    let Ty::Term(term_idx) = ty else {
+        return Layout::new(8, 8);
+    };
+    let Some(term) = terms.get(term_idx as usize) else {
+        return Layout::new(8, 8);
+    };
+    term_layout_depth(term, terms, registry, depth + 1)
+}
+
+fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistry, depth: u32) -> Layout {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Layout::new(8, 8);
+    }
+    match term {
+        Term::Type(inner_ty) => ty_layout_depth(*inner_ty, terms, registry, depth + 1),
+        Term::MaybeUninit(inner_ty) => ty_layout_depth(*inner_ty, terms, registry, depth + 1),
+        Term::FixedArray(elem_ty, count) => {
+            let elem = ty_layout_depth(*elem_ty, terms, registry, depth + 1);
+            let stride = align_up_u32(elem.size, elem.align);
+            Layout::new(stride.wrapping_mul(*count as u32), elem.align)
+        }
+        Term::Array(elem_idx, len_idx) => {
+            let elem = match terms.get(*elem_idx as usize) {
+                Some(t) => term_layout_depth(t, terms, registry, depth + 1),
+                None => Layout::new(8, 8),
+            };
+            let count = match terms.get(*len_idx as usize) {
+                Some(Term::Const(n)) => *n as u32,
+                _ => 0,
+            };
+            let stride = align_up_u32(elem.size, elem.align);
+            Layout::new(stride.wrapping_mul(count), elem.align)
+        }
+        Term::FixedSimd(lane_ty, count) => {
+            let lane = ty_layout_depth(*lane_ty, terms, registry, depth + 1);
+            let total = lane.size.wrapping_mul(*count);
+            Layout::new(total, total.clamp(1, 16))
+        }
+        Term::Simd(lane_idx, len_idx) => {
+            let lane = match terms.get(*lane_idx as usize) {
+                Some(t) => term_layout_depth(t, terms, registry, depth + 1),
+                None => Layout::new(1, 1),
+            };
+            let count = match terms.get(*len_idx as usize) {
+                Some(Term::Const(n)) => *n as u32,
+                _ => 16,
+            };
+            let total = lane.size.wrapping_mul(count);
+            Layout::new(total, total.clamp(1, 16))
+        }
+        Term::Named(id, _) => {
+            if let Some(def) = registry.get(id) {
+                named_def_layout(def, registry, depth + 1)
+            } else {
+                // Unknown named type: default to 2-word (16 byte, 8 align) safe slot.
+                Layout::new(16, 8)
+            }
+        }
+        Term::Const(_) | Term::Impl(_, _) | Term::Part(_, _) | Term::Apply(_, _) => {
+            Layout::new(8, 8)
+        }
+    }
+}
+
+fn owned_ty_layout_depth(ty: Ty, owned_terms: &[OwnedTerm], registry: &TypeRegistry, depth: u32) -> Layout {
+    if let Some(l) = scalar_layout(ty) {
+        return l;
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Layout::new(8, 8);
+    }
+    let Ty::Term(term_idx) = ty else {
+        return Layout::new(8, 8);
+    };
+    let Some(term) = owned_terms.get(term_idx as usize) else {
+        return Layout::new(8, 8);
+    };
+    owned_term_layout_depth(term, owned_terms, registry, depth + 1)
+}
+
+fn owned_term_layout_depth(
+    term: &OwnedTerm,
+    owned_terms: &[OwnedTerm],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> Layout {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Layout::new(8, 8);
+    }
+    match term {
+        OwnedTerm::Type(t) | OwnedTerm::MaybeUninit(t) => {
+            owned_ty_layout_depth(*t, owned_terms, registry, depth + 1)
+        }
+        OwnedTerm::FixedArray(elem_ty, count) => {
+            let elem = owned_ty_layout_depth(*elem_ty, owned_terms, registry, depth + 1);
+            let stride = align_up_u32(elem.size, elem.align);
+            Layout::new(stride.wrapping_mul(*count as u32), elem.align)
+        }
+        OwnedTerm::Array(elem_idx, len_idx) => {
+            let elem = match owned_terms.get(*elem_idx as usize) {
+                Some(t) => owned_term_layout_depth(t, owned_terms, registry, depth + 1),
+                None => Layout::new(8, 8),
+            };
+            let count = match owned_terms.get(*len_idx as usize) {
+                Some(OwnedTerm::Const(n)) => *n as u32,
+                _ => 0,
+            };
+            let stride = align_up_u32(elem.size, elem.align);
+            Layout::new(stride.wrapping_mul(count), elem.align)
+        }
+        OwnedTerm::FixedSimd(lane_ty, count) => {
+            let lane = owned_ty_layout_depth(*lane_ty, owned_terms, registry, depth + 1);
+            let total = lane.size.wrapping_mul(*count);
+            Layout::new(total, total.clamp(1, 16))
+        }
+        OwnedTerm::Simd(lane_idx, len_idx) => {
+            let lane = match owned_terms.get(*lane_idx as usize) {
+                Some(t) => owned_term_layout_depth(t, owned_terms, registry, depth + 1),
+                None => Layout::new(1, 1),
+            };
+            let count = match owned_terms.get(*len_idx as usize) {
+                Some(OwnedTerm::Const(n)) => *n as u32,
+                _ => 16,
+            };
+            let total = lane.size.wrapping_mul(count);
+            Layout::new(total, total.clamp(1, 16))
+        }
+        OwnedTerm::Named(id, _) => {
+            if let Some(def) = registry.get(id) {
+                named_def_layout(def, registry, depth + 1)
+            } else {
+                Layout::new(16, 8)
+            }
+        }
+        OwnedTerm::Const(_) | OwnedTerm::Other => Layout::new(8, 8),
+    }
+}
+
+/// Computes the byte size and alignment of a named struct or enum definition.
+pub fn named_def_layout(def: &OwnedTypeDef, registry: &TypeRegistry, depth: u32) -> Layout {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Layout::new(16, 8);
+    }
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_layout = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => int_ty_layout(int_ty),
+            None => Layout::new(8, 8), // Default uniform 8-byte discriminant slot
+        }
+    } else {
+        Layout::zero()
+    };
+
+    let mut max_align = def.min_align.max(tag_layout.align);
+    let mut max_size = tag_layout.size;
+
+    let mut v_idx = 0usize;
+    while v_idx < def.variants.len() {
+        let mut cursor = tag_layout.size;
+        let fields = &def.variants[v_idx];
+        let mut f_idx = 0usize;
+        while f_idx < fields.len() {
+            let fl = owned_ty_layout_depth(fields[f_idx], &def.terms, registry, depth + 1);
+            if fl.align > max_align {
+                max_align = fl.align;
+            }
+            cursor = align_up_u32(cursor, fl.align);
+            cursor = cursor.wrapping_add(fl.size);
+            f_idx += 1;
+        }
+        if cursor > max_size {
+            max_size = cursor;
+        }
+        v_idx += 1;
+    }
+
+    Layout::new(align_up_u32(max_size, max_align), max_align)
+}
+
+/// Returns the byte offset of `(variant, field_idx)` within `ty`.
+///
+/// For unknown types or structs without a `TypeRegistry` entry, falls back to
+/// uniform 8-byte word offsets (`field_idx * 8`).
+pub fn field_offset(
+    ty: Ty,
+    variant: u32,
+    field_idx: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> u32 {
+    let Ty::Term(term_idx) = ty else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(Term::Named(id, _)) = terms.get(term_idx as usize) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(def) = registry.get(id) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let Some(fields) = def.variants.get(variant as usize) else {
+        return field_idx.wrapping_mul(8);
+    };
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_size = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => int_ty_layout(int_ty).size,
+            None => 8,
+        }
+    } else {
+        0
+    };
+    let mut cursor = tag_size;
+    let mut i = 0u32;
+    while i < field_idx {
+        if let Some(fty) = fields.get(i as usize) {
+            let fl = owned_ty_layout_depth(*fty, &def.terms, registry, 0);
+            cursor = align_up_u32(cursor, fl.align);
+            cursor = cursor.wrapping_add(fl.size);
+        }
+        i += 1;
+    }
+    if let Some(fty) = fields.get(field_idx as usize) {
+        let fl = owned_ty_layout_depth(*fty, &def.terms, registry, 0);
+        cursor = align_up_u32(cursor, fl.align);
+    }
+    cursor
+}
+
+/// Returns the discriminant value encoded for `variant` in a named enum `ty`.
+/// Uses `repr.discriminants[variant]` if present, otherwise `variant as u64`.
+pub fn variant_discriminant(
+    ty: Ty,
+    variant: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> u64 {
+    if let Ty::Term(term_idx) = ty {
+        if let Some(Term::Named(id, _)) = terms.get(term_idx as usize) {
+            if let Some(def) = registry.get(id) {
+                if let Some(d) = def.discriminants.get(variant as usize) {
+                    return *d as u64;
+                }
+            }
+        }
+    }
+    variant as u64
+}
+
+/// Returns whether `ty` is a multi-variant enum (needs discriminant tag slot).
+pub fn is_tagged_enum(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> bool {
+    if let Ty::Term(term_idx) = ty {
+        if let Some(Term::Named(id, _)) = terms.get(term_idx as usize) {
+            if let Some(def) = registry.get(id) {
+                return def.variants.len() > 1 || def.tag_ty.is_some();
+            }
+        }
+    }
+    false
+}
