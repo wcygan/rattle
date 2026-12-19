@@ -42,6 +42,13 @@ enum PendingSym {
     Malloc,
     Free,
     Exit,
+    Socket,
+    Setsockopt,
+    Bind,
+    Listen,
+    Accept,
+    Connect,
+    ClockGettimeNsecNp,
     Cstring(usize),
 }
 
@@ -514,6 +521,13 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
     let mut malloc_sym: Option<u32> = None;
     let mut free_sym: Option<u32> = None;
     let mut exit_sym: Option<u32> = None;
+    let mut socket_sym: Option<u32> = None;
+    let mut setsockopt_sym: Option<u32> = None;
+    let mut bind_sym: Option<u32> = None;
+    let mut listen_sym: Option<u32> = None;
+    let mut accept_sym: Option<u32> = None;
+    let mut connect_sym: Option<u32> = None;
+    let mut clock_gettime_nsec_np_sym: Option<u32> = None;
     let mut cstring_syms: HashMap<usize, u32> = HashMap::new();
     let mut relocs: Vec<Reloc> = Vec::with_capacity(pending_relocs.len());
 
@@ -596,6 +610,76 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
                     let idx = symbols.len() as u32;
                     symbols.push(Symbol::ext_undef("_exit".to_string()));
                     exit_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Socket => {
+                if let Some(idx) = socket_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_socket".to_string()));
+                    socket_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Setsockopt => {
+                if let Some(idx) = setsockopt_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_setsockopt".to_string()));
+                    setsockopt_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Bind => {
+                if let Some(idx) = bind_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_bind".to_string()));
+                    bind_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Listen => {
+                if let Some(idx) = listen_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_listen".to_string()));
+                    listen_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Accept => {
+                if let Some(idx) = accept_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_accept".to_string()));
+                    accept_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Connect => {
+                if let Some(idx) = connect_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_connect".to_string()));
+                    connect_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::ClockGettimeNsecNp => {
+                if let Some(idx) = clock_gettime_nsec_np_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_clock_gettime_nsec_np".to_string()));
+                    clock_gettime_nsec_np_sym = Some(idx);
                     idx
                 }
             }
@@ -1019,12 +1103,171 @@ fn lower_function(
         asm.define_label(label)?;
         asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
         asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
         asm.mov_reg(Reg::X1, Reg::X2)?;
         asm.mov_reg(Reg::X2, Reg::X4)?;
         let bl_off = asm.bl_reloc();
         pending_relocs.push(PendingReloc {
             offset: bl_off,
             sym: PendingSym::Read,
+            kind: RelocKind::Branch26,
+        });
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_socket") {
+        // int socket(int domain, int type, int protocol)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        emit_zext32(asm, Reg::X1)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_zext32(asm, Reg::X2)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Socket,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_setsockopt_int") {
+        // int setsockopt(int socket, int level, int option_name, &val, sizeof(int))
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.sub_imm(Reg::SP, Reg::SP, 16, false)?;
+        asm.str32(Reg::X6, Reg::SP, 0)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        emit_zext32(asm, Reg::X1)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_zext32(asm, Reg::X2)?;
+        asm.mov_reg(Reg::X3, Reg::SP)?;
+        asm.movz(Reg::X4, 4, 0)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Setsockopt,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.add_imm(Reg::SP, Reg::SP, 16, false)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_bind") {
+        // int bind(int socket, const struct sockaddr *address, socklen_t address_len)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_zext32(asm, Reg::X2)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Bind,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_listen") {
+        // int listen(int socket, int backlog)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        emit_zext32(asm, Reg::X1)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Listen,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_accept") {
+        // int accept(int socket, struct sockaddr *address, socklen_t *address_len)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Accept,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_connect") {
+        // int connect(int socket, const struct sockaddr *address, socklen_t address_len)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_zext32(asm, Reg::X2)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Connect,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_close") {
+        // int close(int fildes)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::Close,
+            kind: RelocKind::Branch26,
+        });
+        emit_sext32(asm, Reg::X0)?;
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_clock_gettime_nsec_np") {
+        // uint64_t clock_gettime_nsec_np(clockid_t clock_id)
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_zext32(asm, Reg::X0)?;
+        let bl_off = asm.bl_reloc();
+        pending_relocs.push(PendingReloc {
+            offset: bl_off,
+            sym: PendingSym::ClockGettimeNsecNp,
             kind: RelocKind::Branch26,
         });
         asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
@@ -2018,6 +2261,19 @@ fn emit_store_slot_word(
     asm.mov_imm64(Reg::X11, off as u64)?;
     asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
     asm.str64(src, Reg::X11, 0)
+}
+
+fn emit_zext32(asm: &mut Assembler, reg: Reg) -> Result<(), String> {
+    asm.mov_imm64(Reg::X9, 0xffff_ffff)?;
+    asm.and_reg(reg, reg, Reg::X9);
+    Ok(())
+}
+
+fn emit_sext32(asm: &mut Assembler, reg: Reg) -> Result<(), String> {
+    asm.movz(Reg::X9, 32, 0)?;
+    asm.lsl_reg(reg, reg, Reg::X9);
+    asm.asr_reg(reg, reg, Reg::X9);
+    Ok(())
 }
 
 fn emit_adjust_sp(asm: &mut Assembler, frame_size: u32, add: bool) -> Result<(), String> {

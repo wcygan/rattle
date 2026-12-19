@@ -1,0 +1,253 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Minimal single-threaded HTTP/1.1 benchmark server using raw Darwin TCP sockets.
+// Matches `rattle/examples/http_bench/server.py` protocol:
+//   - binds 127.0.0.1:18080 with SO_REUSEADDR=1 and listen backlog 128
+//   - sets TCP_NODELAY=1 on each accepted connection
+//   - \r\n\r\n header framing, case-insensitive `Connection: close` check
+//   - fixed 200 OK `Hello, world!` (Content-Length: 13) response
+
+// macOS Darwin socket constants (NOT Linux values).
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const SOL_SOCKET: i32 = 0xffff;
+const SO_REUSEADDR: i32 = 0x0004;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const SOCKADDR_IN_LEN: u32 = 16;
+const PORT: u16 = 18080;
+const BUF_CAP: usize = 16384;
+
+// Lowered by `rattle/tools/arm64-darwin/src/lower.rt` to libSystem relocations.
+fn darwin_malloc(_size: usize) -> usize {
+    0usize
+}
+fn darwin_free(_ptr: usize) {}
+fn darwin_store_u8(_ptr: usize, _off: usize, _val: u8) {}
+fn darwin_load_u8(_ptr: usize, _off: usize) -> u8 {
+    0u8
+}
+fn darwin_write_ptr(_fd: i32, _ptr: usize, _len: usize) -> isize {
+    0isize
+}
+fn darwin_read_ptr(_fd: i32, _ptr: usize, _len: usize) -> isize {
+    0isize
+}
+fn darwin_socket(_domain: i32, _ty: i32, _proto: i32) -> i32 {
+    -1i32
+}
+fn darwin_setsockopt_int(_fd: i32, _level: i32, _optname: i32, _val: i32) -> i32 {
+    -1i32
+}
+fn darwin_bind(_fd: i32, _addr_ptr: usize, _addrlen: u32) -> i32 {
+    -1i32
+}
+fn darwin_listen(_fd: i32, _backlog: i32) -> i32 {
+    -1i32
+}
+fn darwin_accept(_fd: i32, _addr_ptr: usize, _addrlen_ptr: usize) -> i32 {
+    -1i32
+}
+fn darwin_close(_fd: i32) -> i32 {
+    -1i32
+}
+
+fn copy_slice_to_buf(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = darwin_malloc(len);
+    if ptr == 0usize {
+        return 0usize;
+    }
+    let mut i = 0usize;
+    while i < len {
+        darwin_store_u8(ptr, i, src[i]);
+        i += 1usize;
+    }
+    ptr
+}
+
+// Builds a 16-byte Darwin `struct sockaddr_in` for 127.0.0.1:`port`.
+fn alloc_sockaddr_loopback(port: u16) -> usize {
+    let addr = darwin_malloc(16usize);
+    if addr == 0usize {
+        return 0usize;
+    }
+    darwin_store_u8(addr, 0usize, 16u8); // sin_len
+    darwin_store_u8(addr, 1usize, 2u8); // sin_family = AF_INET
+    darwin_store_u8(addr, 2usize, ((port >> 8u16) & 0xffu16) as u8); // sin_port BE hi
+    darwin_store_u8(addr, 3usize, (port & 0xffu16) as u8); // sin_port BE lo
+    darwin_store_u8(addr, 4usize, 127u8); // 127.0.0.1
+    darwin_store_u8(addr, 5usize, 0u8);
+    darwin_store_u8(addr, 6usize, 0u8);
+    darwin_store_u8(addr, 7usize, 1u8);
+    let mut i = 8usize;
+    while i < 16usize {
+        darwin_store_u8(addr, i, 0u8);
+        i += 1usize;
+    }
+    addr
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn find_header_end(buf: usize, len: usize) -> isize {
+    if len < 4usize {
+        return -1isize;
+    }
+    let mut i = 0usize;
+    let limit = len - 3usize;
+    while i < limit {
+        if darwin_load_u8(buf, i) == 13u8
+            && darwin_load_u8(buf, i + 1usize) == 10u8
+            && darwin_load_u8(buf, i + 2usize) == 13u8
+            && darwin_load_u8(buf, i + 3usize) == 10u8
+        {
+            return i as isize;
+        }
+        i += 1usize;
+    }
+    -1isize
+}
+
+fn matches_lower_at(buf: usize, pos: usize, needle: &[u8]) -> bool {
+    let mut j = 0usize;
+    while j < needle.len() {
+        if to_lower(darwin_load_u8(buf, pos + j)) != needle[j] {
+            return false;
+        }
+        j += 1usize;
+    }
+    true
+}
+
+fn wants_close(buf: usize, req_len: usize) -> bool {
+    let needle = b"connection: close";
+    let nlen = needle.len();
+    if req_len < nlen {
+        return false;
+    }
+    let mut i = 0usize;
+    let limit = req_len - nlen + 1usize;
+    while i < limit {
+        if matches_lower_at(buf, i, needle) {
+            return true;
+        }
+        i += 1usize;
+    }
+    false
+}
+
+fn write_all(fd: i32, ptr: usize, len: usize) -> bool {
+    let mut off = 0usize;
+    while off < len {
+        let n = darwin_write_ptr(fd, ptr + off, len - off);
+        if n <= 0isize {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn shift_left(buf: usize, start: usize, len: usize) {
+    let mut i = 0usize;
+    while i < len {
+        let b = darwin_load_u8(buf, start + i);
+        darwin_store_u8(buf, i, b);
+        i += 1usize;
+    }
+}
+
+fn handle_conn(conn: i32, buf: usize, resp_ka: usize, resp_close: usize) {
+    let _ = darwin_setsockopt_int(conn, IPPROTO_TCP, TCP_NODELAY, 1i32);
+    let resp_ka_len = 102usize;
+    let resp_close_len = 97usize;
+    let mut len = 0usize;
+
+    loop {
+        let mut end = find_header_end(buf, len);
+        while end < 0isize {
+            if len >= BUF_CAP {
+                let _ = darwin_close(conn);
+                return;
+            }
+            let space = BUF_CAP - len;
+            let chunk = if space > 4096usize { 4096usize } else { space };
+            let n = darwin_read_ptr(conn, buf + len, chunk);
+            if n <= 0isize {
+                let _ = darwin_close(conn);
+                return;
+            }
+            len += n as usize;
+            end = find_header_end(buf, len);
+        }
+
+        let req_len = (end as usize) + 4usize;
+        let close = wants_close(buf, req_len);
+        let rem = len - req_len;
+        if rem > 0usize {
+            shift_left(buf, req_len, rem);
+        }
+        len = rem;
+
+        if close {
+            let _ = write_all(conn, resp_close, resp_close_len);
+            let _ = darwin_close(conn);
+            return;
+        }
+        if write_all(conn, resp_ka, resp_ka_len) == false {
+            let _ = darwin_close(conn);
+            return;
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let resp_ka_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, world!";
+    let resp_close_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, world!";
+
+    let resp_ka = copy_slice_to_buf(resp_ka_bytes);
+    let resp_close = copy_slice_to_buf(resp_close_bytes);
+    let buf = darwin_malloc(BUF_CAP);
+    let addr = alloc_sockaddr_loopback(PORT);
+    if resp_ka == 0usize || resp_close == 0usize || buf == 0usize || addr == 0usize {
+        let _ = std::os::linux::write(2, b"http_server_darwin: malloc failed\n");
+        return 1;
+    }
+
+    let srv = darwin_socket(AF_INET, SOCK_STREAM, 0i32);
+    if srv < 0i32 {
+        let _ = std::os::linux::write(2, b"http_server_darwin: socket failed\n");
+        return 2;
+    }
+    if darwin_setsockopt_int(srv, SOL_SOCKET, SO_REUSEADDR, 1i32) != 0i32 {
+        let _ = std::os::linux::write(2, b"http_server_darwin: setsockopt failed\n");
+        return 3;
+    }
+    if darwin_bind(srv, addr, SOCKADDR_IN_LEN) != 0i32 {
+        let _ = std::os::linux::write(2, b"http_server_darwin: bind failed\n");
+        return 4;
+    }
+    if darwin_listen(srv, 128i32) != 0i32 {
+        let _ = std::os::linux::write(2, b"http_server_darwin: listen failed\n");
+        return 5;
+    }
+
+    let _ = std::os::linux::write(1, b"listening on 127.0.0.1:18080\n");
+
+    loop {
+        let conn = darwin_accept(srv, 0usize, 0usize);
+        if conn < 0i32 {
+            continue;
+        }
+        handle_conn(conn, buf, resp_ka, resp_close);
+    }
+}

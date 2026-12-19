@@ -1,0 +1,421 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Minimal HTTP/1.1 benchmark client using raw Darwin TCP sockets and
+// `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` monotonic timing.
+// Matches `rattle/examples/http_bench/client.py` protocol:
+//   - connects to 127.0.0.1:18080 with TCP_NODELAY=1
+//   - \r\n\r\n header framing, case-insensitive `Content-Length:` parsing
+//   - verifies response body equals `Hello, world!`
+//   - runs 10,000 keep-alive reqs and 1,000 new-conn reqs (1 warmup each)
+
+// macOS Darwin socket and clock constants (NOT Linux values).
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const SOCKADDR_IN_LEN: u32 = 16;
+const CLOCK_UPTIME_RAW: u32 = 8;
+const PORT: u16 = 18080;
+const BUF_CAP: usize = 16384;
+const KEEPALIVE_REQS: u64 = 10000;
+const NEWCONN_REQS: u64 = 1000;
+
+// Lowered by `rattle/tools/arm64-darwin/src/lower.rt` to libSystem relocations.
+fn darwin_malloc(_size: usize) -> usize {
+    0usize
+}
+fn darwin_free(_ptr: usize) {}
+fn darwin_store_u8(_ptr: usize, _off: usize, _val: u8) {}
+fn darwin_load_u8(_ptr: usize, _off: usize) -> u8 {
+    0u8
+}
+fn darwin_write_ptr(_fd: i32, _ptr: usize, _len: usize) -> isize {
+    0isize
+}
+fn darwin_read_ptr(_fd: i32, _ptr: usize, _len: usize) -> isize {
+    0isize
+}
+fn darwin_socket(_domain: i32, _ty: i32, _proto: i32) -> i32 {
+    -1i32
+}
+fn darwin_setsockopt_int(_fd: i32, _level: i32, _optname: i32, _val: i32) -> i32 {
+    -1i32
+}
+fn darwin_connect(_fd: i32, _addr_ptr: usize, _addrlen: u32) -> i32 {
+    -1i32
+}
+fn darwin_close(_fd: i32) -> i32 {
+    -1i32
+}
+fn darwin_clock_gettime_nsec_np(_clock_id: u32) -> u64 {
+    0u64
+}
+
+fn copy_slice_to_buf(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = darwin_malloc(len);
+    if ptr == 0usize {
+        return 0usize;
+    }
+    let mut i = 0usize;
+    while i < len {
+        darwin_store_u8(ptr, i, src[i]);
+        i += 1usize;
+    }
+    ptr
+}
+
+// Builds a 16-byte Darwin `struct sockaddr_in` for 127.0.0.1:`port`.
+fn alloc_sockaddr_loopback(port: u16) -> usize {
+    let addr = darwin_malloc(16usize);
+    if addr == 0usize {
+        return 0usize;
+    }
+    darwin_store_u8(addr, 0usize, 16u8); // sin_len
+    darwin_store_u8(addr, 1usize, 2u8); // sin_family = AF_INET
+    darwin_store_u8(addr, 2usize, ((port >> 8u16) & 0xffu16) as u8); // sin_port BE hi
+    darwin_store_u8(addr, 3usize, (port & 0xffu16) as u8); // sin_port BE lo
+    darwin_store_u8(addr, 4usize, 127u8); // 127.0.0.1
+    darwin_store_u8(addr, 5usize, 0u8);
+    darwin_store_u8(addr, 6usize, 0u8);
+    darwin_store_u8(addr, 7usize, 1u8);
+    let mut i = 8usize;
+    while i < 16usize {
+        darwin_store_u8(addr, i, 0u8);
+        i += 1usize;
+    }
+    addr
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn find_header_end(buf: usize, len: usize) -> isize {
+    if len < 4usize {
+        return -1isize;
+    }
+    let mut i = 0usize;
+    let limit = len - 3usize;
+    while i < limit {
+        if darwin_load_u8(buf, i) == 13u8
+            && darwin_load_u8(buf, i + 1usize) == 10u8
+            && darwin_load_u8(buf, i + 2usize) == 13u8
+            && darwin_load_u8(buf, i + 3usize) == 10u8
+        {
+            return i as isize;
+        }
+        i += 1usize;
+    }
+    -1isize
+}
+
+fn matches_lower_at(buf: usize, pos: usize, needle: &[u8]) -> bool {
+    let mut j = 0usize;
+    while j < needle.len() {
+        if to_lower(darwin_load_u8(buf, pos + j)) != needle[j] {
+            return false;
+        }
+        j += 1usize;
+    }
+    true
+}
+
+fn parse_content_length(buf: usize, hdr_end: usize) -> usize {
+    let key = b"content-length:";
+    let klen = key.len();
+    let mut i = 0usize;
+    while i < hdr_end {
+        // Advance to start of next header line.
+        while i < hdr_end && darwin_load_u8(buf, i) != 10u8 {
+            i += 1usize;
+        }
+        if i >= hdr_end {
+            break;
+        }
+        i += 1usize;
+        if i + klen <= hdr_end && matches_lower_at(buf, i, key) {
+            let mut p = i + klen;
+            while p < hdr_end && (darwin_load_u8(buf, p) == b' ' || darwin_load_u8(buf, p) == 9u8) {
+                p += 1usize;
+            }
+            let mut val = 0usize;
+            while p < hdr_end {
+                let d = darwin_load_u8(buf, p);
+                if d >= b'0' && d <= b'9' {
+                    val = val * 10usize + ((d - b'0') as usize);
+                    p += 1usize;
+                } else {
+                    break;
+                }
+            }
+            return val;
+        }
+    }
+    0usize
+}
+
+fn write_all(fd: i32, ptr: usize, len: usize) -> bool {
+    let mut off = 0usize;
+    while off < len {
+        let n = darwin_write_ptr(fd, ptr + off, len - off);
+        if n <= 0isize {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn shift_left(buf: usize, start: usize, len: usize) {
+    let mut i = 0usize;
+    while i < len {
+        let b = darwin_load_u8(buf, start + i);
+        darwin_store_u8(buf, i, b);
+        i += 1usize;
+    }
+}
+
+fn body_equals_hello(buf: usize, body_start: usize, body_len: usize) -> bool {
+    let expected = b"Hello, world!";
+    if body_len != expected.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < body_len {
+        if darwin_load_u8(buf, body_start + i) != expected[i] {
+            return false;
+        }
+        i += 1usize;
+    }
+    true
+}
+
+// Reads one HTTP response into `buf`, verifies body is `Hello, world!`,
+// and returns the number of leftover bytes kept at the start of `buf`,
+// or `-1` on error.
+fn read_and_verify_response(fd: i32, buf: usize, cur_len: usize) -> isize {
+    let mut len = cur_len;
+    let mut end = find_header_end(buf, len);
+    while end < 0isize {
+        if len >= BUF_CAP {
+            return -1isize;
+        }
+        let space = BUF_CAP - len;
+        let chunk = if space > 4096usize { 4096usize } else { space };
+        let n = darwin_read_ptr(fd, buf + len, chunk);
+        if n <= 0isize {
+            return -1isize;
+        }
+        len += n as usize;
+        end = find_header_end(buf, len);
+    }
+
+    let hdr_end = end as usize;
+    let body_len = parse_content_length(buf, hdr_end);
+    let body_start = hdr_end + 4usize;
+    let total = body_start + body_len;
+    while len < total {
+        if len >= BUF_CAP {
+            return -1isize;
+        }
+        let space = BUF_CAP - len;
+        let chunk = if space > 4096usize { 4096usize } else { space };
+        let n = darwin_read_ptr(fd, buf + len, chunk);
+        if n <= 0isize {
+            return -1isize;
+        }
+        len += n as usize;
+    }
+
+    if body_equals_hello(buf, body_start, body_len) == false {
+        return -1isize;
+    }
+
+    let rem = len - total;
+    if rem > 0usize {
+        shift_left(buf, total, rem);
+    }
+    rem as isize
+}
+
+fn connect_loopback(addr: usize) -> i32 {
+    let fd = darwin_socket(AF_INET, SOCK_STREAM, 0i32);
+    if fd < 0i32 {
+        return -1i32;
+    }
+    if darwin_connect(fd, addr, SOCKADDR_IN_LEN) != 0i32 {
+        let _ = darwin_close(fd);
+        return -1i32;
+    }
+    let _ = darwin_setsockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, 1i32);
+    fd
+}
+
+fn print_u64(val: u64, out: usize) {
+    let mut tmp = darwin_malloc(24usize);
+    if tmp == 0usize {
+        return;
+    }
+    let mut n = val;
+    let mut len = 0usize;
+    if n == 0u64 {
+        darwin_store_u8(out, 0usize, b'0');
+        let _ = darwin_write_ptr(1i32, out, 1usize);
+        darwin_free(tmp);
+        return;
+    }
+    while n > 0u64 {
+        let digit = (n % 10u64) as u8;
+        darwin_store_u8(tmp, len, b'0' + digit);
+        len += 1usize;
+        n /= 10u64;
+    }
+    let mut i = 0usize;
+    while i < len {
+        darwin_store_u8(out, i, darwin_load_u8(tmp, len - 1usize - i));
+        i += 1usize;
+    }
+    let _ = darwin_write_ptr(1i32, out, len);
+    darwin_free(tmp);
+}
+
+fn print_2dec(whole: u64, frac: u64, out: usize) {
+    print_u64(whole, out);
+    darwin_store_u8(out, 0usize, b'.');
+    darwin_store_u8(out, 1usize, b'0' + ((frac / 10u64) as u8));
+    darwin_store_u8(out, 2usize, b'0' + ((frac % 10u64) as u8));
+    let _ = darwin_write_ptr(1i32, out, 3usize);
+}
+
+fn print_result(label: &[u8], count: u64, elapsed_ns: u64, out: usize) {
+    let _ = std::os::linux::write(1, label);
+    print_u64(count, out);
+    let _ = std::os::linux::write(1, b" reqs in ");
+    let ms_100 = (elapsed_ns + 5000u64) / 10000u64;
+    print_2dec(ms_100 / 100u64, ms_100 % 100u64, out);
+    let _ = std::os::linux::write(1, b" ms (");
+    let rps = if elapsed_ns > 0u64 {
+        (count * 1_000_000_000u64) / elapsed_ns
+    } else {
+        0u64
+    };
+    print_u64(rps, out);
+    let _ = std::os::linux::write(1, b" req/s, ");
+    let us_100 = (elapsed_ns + (count * 5u64)) / (count * 10u64);
+    print_2dec(us_100 / 100u64, us_100 % 100u64, out);
+    let _ = std::os::linux::write(1, b" us/req)\n");
+}
+
+fn bench_keepalive(addr: usize, buf: usize, req: usize, req_len: usize) -> u64 {
+    let fd = connect_loopback(addr);
+    if fd < 0i32 {
+        let _ = std::os::linux::write(2, b"http_client_darwin: keepalive connect failed\n");
+        return 0u64;
+    }
+    let mut buf_len = 0usize;
+    // Warmup
+    if write_all(fd, req, req_len) == false {
+        let _ = darwin_close(fd);
+        return 0u64;
+    }
+    let rem0 = read_and_verify_response(fd, buf, buf_len);
+    if rem0 < 0isize {
+        let _ = darwin_close(fd);
+        return 0u64;
+    }
+    buf_len = rem0 as usize;
+
+    let t0 = darwin_clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    let mut i = 0u64;
+    while i < KEEPALIVE_REQS {
+        if write_all(fd, req, req_len) == false {
+            let _ = darwin_close(fd);
+            return 0u64;
+        }
+        let rem = read_and_verify_response(fd, buf, buf_len);
+        if rem < 0isize {
+            let _ = darwin_close(fd);
+            return 0u64;
+        }
+        buf_len = rem as usize;
+        i += 1u64;
+    }
+    let elapsed = darwin_clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    let _ = darwin_close(fd);
+    elapsed
+}
+
+fn bench_newconn(addr: usize, buf: usize, req: usize, req_len: usize) -> u64 {
+    // Warmup
+    let wfd = connect_loopback(addr);
+    if wfd < 0i32 {
+        let _ = std::os::linux::write(2, b"http_client_darwin: newconn connect failed\n");
+        return 0u64;
+    }
+    if write_all(wfd, req, req_len) == false {
+        let _ = darwin_close(wfd);
+        return 0u64;
+    }
+    if read_and_verify_response(wfd, buf, 0usize) < 0isize {
+        let _ = darwin_close(wfd);
+        return 0u64;
+    }
+    let _ = darwin_close(wfd);
+
+    let t0 = darwin_clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    let mut i = 0u64;
+    while i < NEWCONN_REQS {
+        let fd = connect_loopback(addr);
+        if fd < 0i32 {
+            return 0u64;
+        }
+        if write_all(fd, req, req_len) == false {
+            let _ = darwin_close(fd);
+            return 0u64;
+        }
+        if read_and_verify_response(fd, buf, 0usize) < 0isize {
+            let _ = darwin_close(fd);
+            return 0u64;
+        }
+        let _ = darwin_close(fd);
+        i += 1u64;
+    }
+    darwin_clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let req_ka_bytes = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+    let req_close_bytes = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    let req_ka = copy_slice_to_buf(req_ka_bytes);
+    let req_close = copy_slice_to_buf(req_close_bytes);
+    let buf = darwin_malloc(BUF_CAP);
+    let out = darwin_malloc(32usize);
+    let addr = alloc_sockaddr_loopback(PORT);
+    if req_ka == 0usize || req_close == 0usize || buf == 0usize || out == 0usize || addr == 0usize {
+        let _ = std::os::linux::write(2, b"http_client_darwin: malloc failed\n");
+        return 1;
+    }
+
+    let ka_ns = bench_keepalive(addr, buf, req_ka, req_ka_bytes.len());
+    if ka_ns == 0u64 {
+        let _ = std::os::linux::write(2, b"http_client_darwin: keep-alive failed\n");
+        return 2;
+    }
+    print_result(b"keep-alive: ", KEEPALIVE_REQS, ka_ns, out);
+
+    let nc_ns = bench_newconn(addr, buf, req_close, req_close_bytes.len());
+    if nc_ns == 0u64 {
+        let _ = std::os::linux::write(2, b"http_client_darwin: new-conn failed\n");
+        return 3;
+    }
+    print_result(b"new-conn:   ", NEWCONN_REQS, nc_ns, out);
+    0
+}

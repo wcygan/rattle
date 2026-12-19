@@ -1,0 +1,112 @@
+//! Minimal single-threaded HTTP/1.1 benchmark server for `x86_64-linux`.
+//! Matches `server.py` (raw TCP socket, TCP_NODELAY, `\r\n\r\n` framing, fixed 200 OK body).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::env;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+const RESPONSE_KEEPALIVE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, world!";
+const RESPONSE_CLOSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, world!";
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 4 <= buf.len() {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn wants_close(req: &[u8]) -> bool {
+    let needle = b"connection: close";
+    if req.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= req.len() {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if to_lower(req[i + j]) != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn handle(mut stream: TcpStream) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let mut buf = [0u8; 4096];
+    let mut filled: usize = 0;
+
+    loop {
+        let end = match find_header_end(&buf[..filled]) {
+            Some(e) => e,
+            None => {
+                if filled == buf.len() {
+                    return Ok(());
+                }
+                let n = stream.read(&mut buf[filled..])?;
+                if n == 0 {
+                    return Ok(());
+                }
+                filled += n;
+                continue;
+            }
+        };
+
+        let close = wants_close(&buf[..end]);
+        let remaining = filled - end;
+        let mut k = 0;
+        while k < remaining {
+            buf[k] = buf[end + k];
+            k += 1;
+        }
+        filled = remaining;
+
+        if close {
+            stream.write_all(RESPONSE_CLOSE)?;
+            return Ok(());
+        }
+        stream.write_all(RESPONSE_KEEPALIVE)?;
+    }
+}
+
+fn main() -> io::Result<()> {
+    let mut args = env::try_args().unwrap_or_else(|_| Vec::new().into_iter());
+    let _prog = args.next();
+    let host = args.next().unwrap_or_else(|| String::from("127.0.0.1"));
+    let port = args.next().unwrap_or_else(|| String::from("18080"));
+    let addr = format!("{host}:{port}");
+
+    let listener = TcpListener::bind(addr.as_str())?;
+    println!("listening on {addr}");
+
+    for incoming in listener.incoming() {
+        if let Ok(stream) = incoming {
+            let _ = handle(stream);
+        }
+    }
+    Ok(())
+}

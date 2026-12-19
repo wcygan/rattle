@@ -1,0 +1,206 @@
+//! Minimal HTTP/1.1 benchmark client for `x86_64-linux`.
+//! Matches `client.py` (keep-alive and per-request connection modes).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::env;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Instant;
+
+const REQ_KEEPALIVE: &[u8] =
+    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+const REQ_CLOSE: &[u8] =
+    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+const EXPECTED_BODY: &[u8] = b"Hello, world!";
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 4 <= buf.len() {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_content_length(headers: &[u8]) -> usize {
+    let key = b"content-length:";
+    if headers.len() < key.len() {
+        return 0;
+    }
+    let mut i = 0;
+    while i + key.len() <= headers.len() {
+        let mut matched = true;
+        let mut j = 0;
+        while j < key.len() {
+            let b = headers[i + j];
+            let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            if lower != key[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            let mut k = i + key.len();
+            while k < headers.len() && (headers[k] == b' ' || headers[k] == b'\t') {
+                k += 1;
+            }
+            let mut val: usize = 0;
+            while k < headers.len() && headers[k] >= b'0' && headers[k] <= b'9' {
+                val = val * 10 + ((headers[k] - b'0') as usize);
+                k += 1;
+            }
+            return val;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn read_expected_response(stream: &mut TcpStream, buf: &mut [u8; 4096], filled: &mut usize) -> io::Result<bool> {
+    loop {
+        if let Some(end) = find_header_end(&buf[..*filled]) {
+            let content_len = parse_content_length(&buf[..end]);
+            let total = end + content_len;
+            if total > buf.len() {
+                return Ok(false);
+            }
+            while *filled < total {
+                let n = stream.read(&mut buf[*filled..])?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                *filled += n;
+            }
+            let ok = &buf[end..total] == EXPECTED_BODY;
+            let remaining = *filled - total;
+            let mut k = 0;
+            while k < remaining {
+                buf[k] = buf[total + k];
+                k += 1;
+            }
+            *filled = remaining;
+            return Ok(ok);
+        }
+        if *filled == buf.len() {
+            return Ok(false);
+        }
+        let n = stream.read(&mut buf[*filled..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        *filled += n;
+    }
+}
+
+fn parse_usize(s: &str, default: usize) -> usize {
+    let mut val: usize = 0;
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return default;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return default;
+        }
+        val = val * 10 + ((b - b'0') as usize);
+        i += 1;
+    }
+    val
+}
+
+fn bench_keepalive(addr: &str, count: usize) -> io::Result<()> {
+    let mut stream = TcpStream::connect(addr)?;
+    let _ = stream.set_nodelay(true);
+    let mut buf = [0u8; 4096];
+    let mut filled: usize = 0;
+
+    // Warmup
+    stream.write_all(REQ_KEEPALIVE)?;
+    if !read_expected_response(&mut stream, &mut buf, &mut filled)? {
+        println!("keep-alive warmup failed");
+        return Ok(());
+    }
+
+    let start = Instant::now();
+    let mut i = 0;
+    while i < count {
+        stream.write_all(REQ_KEEPALIVE)?;
+        if !read_expected_response(&mut stream, &mut buf, &mut filled)? {
+            println!("keep-alive request {i} failed");
+            return Ok(());
+        }
+        i += 1;
+    }
+    let elapsed_ns = start.elapsed().as_nanos();
+    let elapsed_ms = (elapsed_ns as f64) / 1_000_000.0;
+    let rps = (count as f64) / ((elapsed_ns as f64) / 1_000_000_000.0);
+    let us = ((elapsed_ns as f64) / (count as f64)) / 1_000.0;
+    println!("keep-alive: {count} reqs in {elapsed_ms:.2} ms ({rps:.0} req/s, {us:.2} us/req)");
+    Ok(())
+}
+
+fn bench_close(addr: &str, count: usize) -> io::Result<()> {
+    let mut buf = [0u8; 4096];
+
+    // Warmup
+    {
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let mut filled: usize = 0;
+        stream.write_all(REQ_CLOSE)?;
+        if !read_expected_response(&mut stream, &mut buf, &mut filled)? {
+            println!("new-conn warmup failed");
+            return Ok(());
+        }
+    }
+
+    let start = Instant::now();
+    let mut i = 0;
+    while i < count {
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let mut filled: usize = 0;
+        stream.write_all(REQ_CLOSE)?;
+        if !read_expected_response(&mut stream, &mut buf, &mut filled)? {
+            println!("new-conn request {i} failed");
+            return Ok(());
+        }
+        i += 1;
+    }
+    let elapsed_ns = start.elapsed().as_nanos();
+    let elapsed_ms = (elapsed_ns as f64) / 1_000_000.0;
+    let rps = (count as f64) / ((elapsed_ns as f64) / 1_000_000_000.0);
+    let us = ((elapsed_ns as f64) / (count as f64)) / 1_000.0;
+    println!("new-conn:   {count} reqs in {elapsed_ms:.2} ms ({rps:.0} req/s, {us:.2} us/req)");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = env::try_args().unwrap_or_else(|_| Vec::new().into_iter());
+    let _prog = args.next();
+    let host = args.next().unwrap_or_else(|| String::from("127.0.0.1"));
+    let port = args.next().unwrap_or_else(|| String::from("18080"));
+    let keepalive_n = args
+        .next()
+        .map(|s| parse_usize(s.as_str(), 10_000))
+        .unwrap_or(10_000);
+    let close_n = args
+        .next()
+        .map(|s| parse_usize(s.as_str(), 1_000))
+        .unwrap_or(1_000);
+    let addr = format!("{host}:{port}");
+
+    bench_keepalive(addr.as_str(), keepalive_n)?;
+    bench_close(addr.as_str(), close_n)?;
+    Ok(())
+}
