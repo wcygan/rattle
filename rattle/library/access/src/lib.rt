@@ -5,6 +5,8 @@
 //!
 //! The proof of every accessor is in `specs/`. It names `os`'s contracts, which `os`'s own specs can't.
 
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
+
 // For the macro.
 pub use core::mem::forget;
 pub use core::option::Option;

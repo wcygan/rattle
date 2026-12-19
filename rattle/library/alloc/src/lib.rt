@@ -4,6 +4,7 @@
 //! Vectors and boxes, in any allocator. `std` has them under the same names.
 
 #![total]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 
 pub mod alloc;
 pub mod boxed;

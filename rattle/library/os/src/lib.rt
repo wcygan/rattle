@@ -4,6 +4,7 @@
 //! What needs an operating system, but no heap.
 
 #![total]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 
 mod intrinsics;
 pub mod lock;

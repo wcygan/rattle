@@ -4,6 +4,7 @@
 //! A bump allocator. Each thread cuts blocks from a chunk of its own, and nothing is given back.
 
 #![total]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 
 use core::alloc::{AllocError, Allocator};
 use core::cell::UnsafeCell;

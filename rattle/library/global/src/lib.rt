@@ -5,6 +5,8 @@
 //!
 //! Each function has the allowance `fallible_allocations`, so the allocator's crate has to list its methods too.
 
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
+
 use core::alloc::{AllocError, Allocator};
 use core::marker::{Owns, PhantomData};
 

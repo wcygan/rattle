@@ -3,6 +3,7 @@
 //! A bump arena in one block, which it is given or takes from another allocator.
 
 #![total]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 
 mod given;
 pub mod local;
