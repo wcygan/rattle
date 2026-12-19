@@ -2216,12 +2216,8 @@ fn lower_body<'a>(
                             if extra_bytes > 0 {
                                 emit_adjust_sp(asm, extra_bytes, false)?;
                             }
-                            if let Some(target_label) = fn_labels.get(&callee).copied() {
-                                asm.bl(target_label);
-                            } else {
-                                let ext_sym = multi::mangle_fn_symbol(callee);
-                                emit_rt_call(asm, pending_relocs, PendingSym::Named(ext_sym));
-                            }
+                            let ext_sym = multi::mangle_fn_symbol(callee);
+                            emit_rt_call(asm, pending_relocs, PendingSym::Named(ext_sym));
                             if extra_bytes > 0 {
                                 emit_adjust_sp(asm, extra_bytes, true)?;
                             }
