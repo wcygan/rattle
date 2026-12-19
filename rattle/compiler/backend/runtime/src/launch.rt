@@ -175,6 +175,10 @@ pub fn claim_stack(asm: &mut Assembler, reserve: i32, failed: Label)
     asm.emit(Cmov(Condition::Above, R12, R14));
 }
 
+/// Guard-page bytes above the lowest mapped stack page.
+pub const STACK_GUARD_BYTES_LINUX: i32 = 4096;
+pub const STACK_GUARD_BYTES_DARWIN: i32 = 16384;
+
 /// Has Linux read the lowest page, so that a refusal is an error and not a fault. The stack ends
 /// a page above that, at `rbx`. It jumps to `failed` if that leaves no room for a call.
 fn probe(asm: &mut Assembler, reserve: i32, failed: Label)
@@ -187,7 +191,7 @@ fn probe(asm: &mut Assembler, reserve: i32, failed: Label)
     asm.emit(Mov(Rbx, Reg(Rbp)));
     asm.emit(Alu(Sub, Rbx, Reg(Rsi)));
     asm.emit(Mov(Rsi, Reg(Rbx)));
-    asm.emit(Alu(Add, Rbx, Imm(4096)));
+    asm.emit(Alu(Add, Rbx, Imm(STACK_GUARD_BYTES_LINUX)));
 
     asm.emit(Lea(Rcx, at(Rbx, reserve)));
     asm.emit(Alu(Add, Rcx, Imm(16)));

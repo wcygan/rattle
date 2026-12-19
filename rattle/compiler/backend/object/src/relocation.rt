@@ -246,3 +246,73 @@ fn overwrite(bytes: &mut [u8], offset: usize, word: u32)
 {
     bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
 }
+
+/// AArch64 relocation kinds used by both Mach-O (`ARM64_RELOC_*`) and ELF64 (`R_AARCH64_*`).
+///
+/// Kept separate from [`Field`] because [`Field`]'s AnTT proofs assume arbitrary-address
+/// translation invariance (`relocate-shift`), whereas `Page21` / `PageOff12` are invariant
+/// only under page-aligned load bases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arm64Reloc {
+    /// 26-bit PC-relative signed word offset (`bl` / `b`, ±128 MiB).
+    Branch26,
+    /// 21-bit PC-relative signed page offset (`adrp`, 4 KiB page on both Linux and Mach-O ABI).
+    Page21,
+    /// 12-bit unsigned offset within a 4 KiB page (`add` / `ldr` / `str`).
+    PageOff12,
+}
+
+impl Arm64Reloc {
+    /// Mach-O `r_type` constant from `<mach-o/arm64/reloc.h>`.
+    #[inline]
+    pub fn macho_type(self) -> u8 {
+        match self {
+            Arm64Reloc::Branch26 => 2,
+            Arm64Reloc::Page21 => 3,
+            Arm64Reloc::PageOff12 => 4,
+        }
+    }
+
+    /// ELF64 `R_AARCH64_*` relocation type constant.
+    #[inline]
+    pub fn elf_type(self) -> u32 {
+        match self {
+            Arm64Reloc::Branch26 => 283,
+            Arm64Reloc::Page21 => 275,
+            Arm64Reloc::PageOff12 => 277,
+        }
+    }
+
+    /// Whether this relocation is PC-relative (`r_pcrel = 1` in Mach-O).
+    #[inline]
+    pub fn is_pcrel(self) -> bool {
+        match self {
+            Arm64Reloc::Branch26 | Arm64Reloc::Page21 => true,
+            Arm64Reloc::PageOff12 => false,
+        }
+    }
+
+    /// Encodes the relocation field into an existing 32-bit AArch64 instruction word.
+    #[inline]
+    pub fn patch(self, insn: u32, place: u64, target: u64) -> u32 {
+        match self {
+            Arm64Reloc::Branch26 => {
+                let delta = target.wrapping_sub(place);
+                let imm26 = ((delta >> 2) & 0x03ff_ffff) as u32;
+                (insn & 0xfc00_0000) | imm26
+            }
+            Arm64Reloc::Page21 => {
+                let target_page = (target & !0xfffu64) >> 12;
+                let place_page = (place & !0xfffu64) >> 12;
+                let page_delta = (target_page.wrapping_sub(place_page) & 0x1f_ffff) as u32;
+                let immlo = (page_delta & 0x3) << 29;
+                let immhi = ((page_delta >> 2) & 0x7_ffff) << 5;
+                (insn & 0x9f00_001f) | immlo | immhi
+            }
+            Arm64Reloc::PageOff12 => {
+                let off12 = (target & 0xfff) as u32;
+                (insn & 0xffc0_03ff) | (off12 << 10)
+            }
+        }
+    }
+}

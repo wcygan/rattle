@@ -13,6 +13,28 @@ use object::Contents;
 
 pub const PAGE_BYTES: u64 = 4096;
 
+/// Target page sizes and shifts.
+///
+/// Linux (`x86_64-linux`, `aarch64-linux`) defaults to 4 KiB pages; Apple Silicon macOS
+/// (`aarch64-apple-darwin`) uses 16 KiB pages.
+pub const PAGE_BYTES_LINUX: u64 = 4096;
+pub const PAGE_SHIFT_LINUX: u32 = 12;
+pub const PAGE_BYTES_DARWIN: u64 = 16384;
+pub const PAGE_SHIFT_DARWIN: u32 = 14;
+
+/// Rounds `size` up to the next multiple of `page_bytes` (must be a power of two).
+#[inline]
+pub fn round_up_to_page(size: u64, page_bytes: u64) -> u64 {
+    let mask = page_bytes.wrapping_sub(1);
+    (size.wrapping_add(mask)) & !mask
+}
+
+/// Rounds `addr` down to the containing multiple of `page_bytes` (must be a power of two).
+#[inline]
+pub fn round_down_to_page(addr: u64, page_bytes: u64) -> u64 {
+    addr & !(page_bytes.wrapping_sub(1))
+}
+
 /// A page of headers, and a page of padding for each section.
 const OVERHEAD_BYTES: u64 = 8 * PAGE_BYTES;
 

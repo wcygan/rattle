@@ -27,7 +27,7 @@ pub use contents::{Contents, Data, Pointer};
 pub use file::BlockTooLarge;
 pub use group::{Group, Kinds, groups};
 pub use item::{Declaration, Definition, Object, foreign_id};
-pub use relocation::{Field, Relocation, has_near};
+pub use relocation::{Arm64Reloc, Field, Relocation, has_near};
 pub use rope::{Rope, RopeBuilder, Run};
 pub use stored::{
     FOOTER_BYTES, Import, Linkable, Place, StoredObject, Waiting, needs_of_declaration,

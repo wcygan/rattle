@@ -212,3 +212,26 @@ pub fn round_down_to_pages(asm: &mut Assembler)
     asm.emit(ShiftImm(ShiftOp::Shr, Rsi, 12));
     asm.emit(ShiftImm(ShiftOp::Shl, Rsi, 12));
 }
+
+/// Page geometry for a target operating system.
+pub const PAGE_BYTES_LINUX: u64 = 4096;
+pub const PAGE_SHIFT_LINUX: u8 = 12;
+pub const PAGE_BYTES_DARWIN: u64 = 16384;
+pub const PAGE_SHIFT_DARWIN: u8 = 14;
+
+/// Rounds `rsi` up to whole pages using `page_shift` (`12` for Linux 4 KiB, `14` for Darwin 16 KiB).
+pub fn round_up_to_pages_with_shift(asm: &mut Assembler, page_shift: u8)
+    requires { page_shift < 31 }
+{
+    let mask = ((1u64 << (page_shift as u32)).wrapping_sub(1) & 0x7fff_ffff) as i32;
+    asm.emit(Alu(AluOp::Add, Rsi, Imm(mask)));
+    round_down_to_pages_with_shift(asm, page_shift);
+}
+
+/// Rounds `rsi` down to whole pages using `page_shift` (`12` for Linux 4 KiB, `14` for Darwin 16 KiB).
+pub fn round_down_to_pages_with_shift(asm: &mut Assembler, page_shift: u8)
+    requires { page_shift < 64 }
+{
+    asm.emit(ShiftImm(ShiftOp::Shr, Rsi, page_shift));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rsi, page_shift));
+}
