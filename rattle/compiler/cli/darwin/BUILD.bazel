@@ -1,0 +1,30 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rattle_darwin",
+    proved = False,
+    root = "src/main.rt",
+    srcs = [
+        "src/driver_bridge.rt",
+        "src/main.rt",
+    ],
+    deps = [
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen/arm64_baseline",
+        "//compiler/backend/object",
+        "//compiler/backend/runtime/darwin:runtime_darwin",
+        "//compiler/base",
+        "//compiler/cli/header:file_header",
+        "//compiler/driver",
+        "//compiler/driver/files",
+        "//compiler/encoding",
+        "//compiler/engine",
+        "//compiler/limits",
+        "//compiler/pool",
+        "//compiler/resolve",
+        "//library/std",
+    ],
+)

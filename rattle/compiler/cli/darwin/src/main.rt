@@ -1,0 +1,371 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-darwin` — developer CLI for compiling, checking, proving, and running
+//! Rattle programs targeting Apple Silicon (`aarch64-apple-darwin`).
+//!
+//! Subcommands:
+//!   rattle-darwin check <file.rt> [options]
+//!   rattle-darwin prove <file.rt> [options]
+//!   rattle-darwin build <file.rt> -o <out> [options]
+//!   rattle-darwin run   <file.rt> [options]
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod driver_bridge;
+
+use driver_bridge::SessionConfig;
+use pool::Pool;
+use std::fs;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+usage:
+  rattle-darwin check <file.rt> [options]
+  rattle-darwin prove <file.rt> [options]
+  rattle-darwin build <file.rt> -o <out> [options]
+  rattle-darwin run   <file.rt> [options]
+
+options:
+  -o, --output <path>             output executable (or object with --emit-object-only)
+  --crate-name <name>             crate name (defaults to file stem)
+  --interface <file.rti>          dependency interface (repeatable)
+  --codegen-interface <file.rtg>  dependency codegen interface (repeatable)
+  --sdk <path>                    macOS SDK path for /usr/bin/ld
+  --syscalls <darwin_syscalls.o>  optional Darwin syscall shim object to link
+  --emit-runtime <runtime.o>      also emit Darwin runtime Mach-O object
+  --emit-object-only              write ARM64 Mach-O .o without invoking /usr/bin/ld
+  --emit-plan                     print external tool commands (antt / /usr/bin/ld / run)
+  --threads <n>                   worker threads (default: 1)
+  --max-type-depth <n>            type nesting limit (default: 128)
+  -h, --help                      show this help";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Check,
+    Prove,
+    Build,
+    Run,
+}
+
+#[derive(Drop)]
+struct Options {
+    cmd: Command,
+    input: String,
+    output: Option<String>,
+    crate_name: Option<String>,
+    interfaces: Vec<String>,
+    codegen_interfaces: Vec<String>,
+    sdk: Option<String>,
+    syscalls_obj: Option<String>,
+    emit_runtime: Option<String>,
+    emit_object_only: bool,
+    emit_plan: bool,
+    threads: usize,
+    max_type_depth: u32,
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(mut arguments) = std::env::try_args() else {
+        eprintln!("error: can't read arguments as UTF-8");
+        return ExitCode::FAILURE;
+    };
+    arguments.next();
+    let args: Vec<String> = arguments.collect();
+
+    if args.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    }
+    for arg in &args {
+        if arg.as_str() == "-h" || arg.as_str() == "--help" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let options = match parse_args(&args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run(&options) {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let cmd = match args[0].as_str() {
+        "check" => Command::Check,
+        "prove" => Command::Prove,
+        "build" => Command::Build,
+        "run" => Command::Run,
+        other => return Err(format!("unknown subcommand `{other}`")),
+    };
+
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut crate_name: Option<String> = None;
+    let mut interfaces: Vec<String> = Vec::new();
+    let mut codegen_interfaces: Vec<String> = Vec::new();
+    let mut sdk: Option<String> = None;
+    let mut syscalls_obj: Option<String> = None;
+    let mut emit_runtime: Option<String> = None;
+    let mut emit_object_only = false;
+    let mut emit_plan = false;
+    let mut threads: usize = 1;
+    let mut max_type_depth: u32 = 128;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-o" || arg == "--output" {
+            i += 1;
+            output = Some(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--output=") {
+            output = Some(String::from(val));
+            i += 1;
+        } else if arg == "--crate-name" {
+            i += 1;
+            crate_name = Some(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(String::from(val));
+            i += 1;
+        } else if arg == "--interface" {
+            i += 1;
+            interfaces.push(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--interface=") {
+            interfaces.push(String::from(val));
+            i += 1;
+        } else if arg == "--codegen-interface" {
+            i += 1;
+            codegen_interfaces.push(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--codegen-interface=") {
+            codegen_interfaces.push(String::from(val));
+            i += 1;
+        } else if arg == "--sdk" {
+            i += 1;
+            sdk = Some(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--sdk=") {
+            sdk = Some(String::from(val));
+            i += 1;
+        } else if arg == "--syscalls" {
+            i += 1;
+            syscalls_obj = Some(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--syscalls=") {
+            syscalls_obj = Some(String::from(val));
+            i += 1;
+        } else if arg == "--emit-runtime" {
+            i += 1;
+            emit_runtime = Some(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--emit-runtime=") {
+            emit_runtime = Some(String::from(val));
+            i += 1;
+        } else if arg == "--emit-object-only" {
+            emit_object_only = true;
+            i += 1;
+        } else if arg == "--emit-plan" {
+            emit_plan = true;
+            i += 1;
+        } else if arg == "--threads" {
+            i += 1;
+            let raw = next_value(args, i, arg)?;
+            threads = parse_usize(raw.as_str()).ok_or_else(|| format!("invalid `--threads` value `{raw}`"))?;
+            i += 1;
+        } else if arg == "--max-type-depth" {
+            i += 1;
+            let raw = next_value(args, i, arg)?;
+            let parsed = parse_usize(raw.as_str())
+                .ok_or_else(|| format!("invalid `--max-type-depth` value `{raw}`"))?;
+            max_type_depth = parsed as u32;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}`"));
+        } else if input.is_none() {
+            input = Some(String::from(arg));
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument `{arg}`"));
+        }
+    }
+
+    let Some(input) = input else {
+        return Err(String::from("missing input `<file.rt>`"));
+    };
+
+    if matches!(cmd, Command::Build) && output.is_none() && !emit_plan {
+        return Err(String::from("`build` requires `-o <out>`"));
+    }
+
+    Ok(Options {
+        cmd,
+        input,
+        output,
+        crate_name,
+        interfaces,
+        codegen_interfaces,
+        sdk,
+        syscalls_obj,
+        emit_runtime,
+        emit_object_only,
+        emit_plan,
+        threads: threads.max(1),
+        max_type_depth,
+    })
+}
+
+fn next_value(args: &[String], index: usize, flag: &str) -> Result<String, String> {
+    if index >= args.len() {
+        return Err(format!("missing value after `{flag}`"));
+    }
+    Ok(args[index].clone())
+}
+
+fn parse_usize(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val: usize = 0;
+    for b in s.bytes() {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(val)
+}
+
+#[unconfined]
+fn run(opts: &Options) -> Result<(), String> {
+    let crate_name = match &opts.crate_name {
+        Some(name) => name.clone(),
+        None => driver_bridge::crate_name_from_path(opts.input.as_str()),
+    };
+    let cfg = SessionConfig {
+        crate_name,
+        root_file: opts.input.clone(),
+        interfaces: opts.interfaces.clone(),
+        codegen_interfaces: opts.codegen_interfaces.clone(),
+        threads: opts.threads,
+        max_type_depth: opts.max_type_depth,
+    };
+    let pool = Pool::new(opts.threads);
+
+    match opts.cmd {
+        Command::Check => {
+            let units = driver_bridge::check_crate(&cfg, &pool)?;
+            println!("ok: checked `{}` ({units} MIR batch(es))", opts.input);
+            Ok(())
+        }
+        Command::Prove => {
+            let modules = driver_bridge::prepare_proofs(&cfg, &pool)?;
+            let antt_bin = std::env::var("ANTT_BIN").unwrap_or_else(|_| String::from("antt"));
+            println!("ok: prepared proof session for `{}` ({modules} module(s))", opts.input);
+            if opts.emit_plan {
+                println!("PLAN_ANTT\t{antt_bin}\tcheck\t{}", opts.input);
+            } else {
+                println!("note: run `{antt_bin} check` on the generated `.antt` obligations (use `scripts/darwin-dev.sh prove` on macOS)");
+            }
+            Ok(())
+        }
+        Command::Build => build_cmd(opts, &cfg, &pool, false),
+        Command::Run => build_cmd(opts, &cfg, &pool, true),
+    }
+}
+
+#[unconfined]
+fn build_cmd(
+    opts: &Options,
+    cfg: &SessionConfig,
+    pool: &Pool,
+    is_run: bool,
+) -> Result<(), String> {
+    let out_path = opts
+        .output
+        .clone()
+        .unwrap_or_else(|| format!("/tmp/rattle-darwin-{}", cfg.crate_name));
+    let obj_path = if opts.emit_object_only {
+        out_path.clone()
+    } else {
+        format!("{out_path}.o")
+    };
+    let rt_path = opts
+        .emit_runtime
+        .clone()
+        .unwrap_or_else(|| format!("{out_path}.runtime.o"));
+
+    let bodies = driver_bridge::lower_to_bodies(cfg, pool)?;
+    let obj_bytes = driver_bridge::compile_macho_object(&bodies, true)?;
+    fs::write(&obj_path, &obj_bytes)
+        .map_err(|err| format!("can't write object `{obj_path}`: {err}"))?;
+
+    let mut extra_objects: Vec<String> = Vec::new();
+    if opts.emit_runtime.is_some() || !opts.emit_object_only {
+        let rt_bytes = driver_bridge::emit_darwin_runtime()?;
+        fs::write(&rt_path, &rt_bytes)
+            .map_err(|err| format!("can't write runtime object `{rt_path}`: {err}"))?;
+        extra_objects.push(rt_path.clone());
+    }
+    if let Some(sys_obj) = &opts.syscalls_obj {
+        extra_objects.push(sys_obj.clone());
+    }
+
+    if opts.emit_object_only {
+        println!("ok: wrote ARM64 Mach-O object `{obj_path}` ({} bytes)", obj_bytes.len());
+        return Ok(());
+    }
+
+    let sdk_path = opts
+        .sdk
+        .clone()
+        .or_else(|| std::env::var("SDKROOT").ok())
+        .unwrap_or_else(|| String::from("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"));
+    let ld_args = driver_bridge::build_darwin_link_args(
+        sdk_path.as_str(),
+        obj_path.as_str(),
+        &extra_objects,
+        out_path.as_str(),
+    );
+
+    if opts.emit_plan {
+        print_plan_line("PLAN_LD", "/usr/bin/ld", &ld_args);
+        if is_run {
+            println!("PLAN_EXEC\t{out_path}");
+        }
+        return Ok(());
+    }
+
+    println!("ok: wrote `{obj_path}` and `{rt_path}`");
+    println!("link command: /usr/bin/ld {}", ld_args.join(" "));
+    if is_run {
+        println!("run command: {out_path}");
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn print_plan_line(tag: &str, tool: &str, args: &[String]) {
+    let mut line = String::from(tag);
+    line.push('\t');
+    line.push_str(tool);
+    for arg in args {
+        line.push('\t');
+        line.push_str(arg);
+    }
+    println!("{line}");
+}
