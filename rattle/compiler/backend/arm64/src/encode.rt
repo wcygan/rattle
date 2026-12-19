@@ -1,0 +1,487 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure 32-bit little-endian AArch64 instruction encodings (Apple AAPCS64 safe).
+//!
+//! Bit layouts match the formal `arm64-model/Arm64/Isa.lean` specification.
+//! Register `x18`/`w18` is intentionally absent from [`Reg`] and rejected by [`Reg::gpr`].
+
+/// Callee-saved GPR reserved for thread-local storage (mirrors `r14` on x86-64).
+pub const TLS_REG: Reg = Reg::X28;
+
+/// AArch64 general-purpose registers (excluding Darwin-reserved `x18`), plus `SP`/`XZR`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reg {
+    X0,
+    X1,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
+    X7,
+    X8,
+    X9,
+    X10,
+    X11,
+    X12,
+    X13,
+    X14,
+    X15,
+    X16,
+    X17,
+    // x18 is intentionally omitted: reserved as the platform register on Darwin AAPCS64.
+    X19,
+    X20,
+    X21,
+    X22,
+    X23,
+    X24,
+    X25,
+    X26,
+    X27,
+    /// Reserved for TLS (`TLS_REG`).
+    X28,
+    /// Frame pointer (FP).
+    X29,
+    /// Link register (LR).
+    X30,
+    SP,
+    XZR,
+}
+
+impl Reg {
+    /// Converts a 5-bit GPR index (`0..=30`, excluding `18`) into a [`Reg`].
+    pub fn gpr(index: u32) -> Result<Self, String> {
+        match index {
+            0 => Ok(Reg::X0),
+            1 => Ok(Reg::X1),
+            2 => Ok(Reg::X2),
+            3 => Ok(Reg::X3),
+            4 => Ok(Reg::X4),
+            5 => Ok(Reg::X5),
+            6 => Ok(Reg::X6),
+            7 => Ok(Reg::X7),
+            8 => Ok(Reg::X8),
+            9 => Ok(Reg::X9),
+            10 => Ok(Reg::X10),
+            11 => Ok(Reg::X11),
+            12 => Ok(Reg::X12),
+            13 => Ok(Reg::X13),
+            14 => Ok(Reg::X14),
+            15 => Ok(Reg::X15),
+            16 => Ok(Reg::X16),
+            17 => Ok(Reg::X17),
+            18 => Err("register x18 is reserved on Darwin AAPCS64".to_string()),
+            19 => Ok(Reg::X19),
+            20 => Ok(Reg::X20),
+            21 => Ok(Reg::X21),
+            22 => Ok(Reg::X22),
+            23 => Ok(Reg::X23),
+            24 => Ok(Reg::X24),
+            25 => Ok(Reg::X25),
+            26 => Ok(Reg::X26),
+            27 => Ok(Reg::X27),
+            28 => Ok(Reg::X28),
+            29 => Ok(Reg::X29),
+            30 => Ok(Reg::X30),
+            _ => Err(format!("invalid AArch64 GPR index {index}")),
+        }
+    }
+
+    /// Returns the 5-bit hardware encoding (`0..=31`, never `18`).
+    #[inline]
+    pub fn code(self) -> u32 {
+        match self {
+            Reg::X0 => 0,
+            Reg::X1 => 1,
+            Reg::X2 => 2,
+            Reg::X3 => 3,
+            Reg::X4 => 4,
+            Reg::X5 => 5,
+            Reg::X6 => 6,
+            Reg::X7 => 7,
+            Reg::X8 => 8,
+            Reg::X9 => 9,
+            Reg::X10 => 10,
+            Reg::X11 => 11,
+            Reg::X12 => 12,
+            Reg::X13 => 13,
+            Reg::X14 => 14,
+            Reg::X15 => 15,
+            Reg::X16 => 16,
+            Reg::X17 => 17,
+            Reg::X19 => 19,
+            Reg::X20 => 20,
+            Reg::X21 => 21,
+            Reg::X22 => 22,
+            Reg::X23 => 23,
+            Reg::X24 => 24,
+            Reg::X25 => 25,
+            Reg::X26 => 26,
+            Reg::X27 => 27,
+            Reg::X28 => 28,
+            Reg::X29 => 29,
+            Reg::X30 => 30,
+            Reg::SP | Reg::XZR => 31,
+        }
+    }
+
+    /// Whether a register is eligible for basic-block slot/constant caching.
+    /// Excludes `x18` (platform), `x28` (TLS), `x29`/`x30` (FP/LR), and `SP`/`XZR`.
+    #[inline]
+    pub fn is_cacheable_gpr(self) -> bool {
+        let c = self.code();
+        c < 28 && c != 18
+    }
+}
+
+/// AArch64 4-bit condition codes (excluding NV=0b1111).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cond {
+    EQ,
+    NE,
+    CS,
+    CC,
+    MI,
+    PL,
+    VS,
+    VC,
+    HI,
+    LS,
+    GE,
+    LT,
+    GT,
+    LE,
+    AL,
+}
+
+impl Cond {
+    #[inline]
+    pub fn code(self) -> u32 {
+        match self {
+            Cond::EQ => 0x0,
+            Cond::NE => 0x1,
+            Cond::CS => 0x2,
+            Cond::CC => 0x3,
+            Cond::MI => 0x4,
+            Cond::PL => 0x5,
+            Cond::VS => 0x6,
+            Cond::VC => 0x7,
+            Cond::HI => 0x8,
+            Cond::LS => 0x9,
+            Cond::GE => 0xa,
+            Cond::LT => 0xb,
+            Cond::GT => 0xc,
+            Cond::LE => 0xd,
+            Cond::AL => 0xe,
+        }
+    }
+}
+
+// --- Helper validators ---
+
+pub fn shift_hw64(shift: u32) -> Result<u32, String> {
+    match shift {
+        0 => Ok(0),
+        16 => Ok(1),
+        32 => Ok(2),
+        48 => Ok(3),
+        _ => Err(format!("invalid 64-bit MOVZ/MOVK shift {shift}")),
+    }
+}
+
+pub fn scaled_uoff(offset: u32, scale: u32) -> Result<u32, String> {
+    if offset % scale != 0 {
+        return Err(format!("unaligned offset {offset} for scale {scale}"));
+    }
+    let imm12 = offset / scale;
+    if imm12 > 0xfff {
+        return Err(format!(
+            "unsigned offset {offset} out of 12-bit scaled range"
+        ));
+    }
+    Ok(imm12)
+}
+
+pub fn signed_pair_imm7(offset: i32) -> Result<u32, String> {
+    if offset % 8 != 0 {
+        return Err(format!("unaligned STP/LDP offset {offset}"));
+    }
+    let imm = offset / 8;
+    if imm < -64 || imm > 63 {
+        return Err(format!(
+            "STP/LDP offset {offset} out of range (-512..=504)"
+        ));
+    }
+    Ok((imm as u32) & 0x7f)
+}
+
+pub fn low_mask_imms(val: u64) -> Option<u32> {
+    match val {
+        0x1 => Some(0),
+        0xff => Some(7),
+        0xffff => Some(15),
+        0xffff_ffff => Some(31),
+        _ => None,
+    }
+}
+
+// --- Pure 32-bit instruction encoders ---
+
+#[inline]
+pub fn enc_movz(rd: Reg, imm16: u16, shift: u32) -> Result<u32, String> {
+    let hw = shift_hw64(shift)?;
+    Ok(0xd280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_movk(rd: Reg, imm16: u16, shift: u32) -> Result<u32, String> {
+    let hw = shift_hw64(shift)?;
+    Ok(0xf280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_movn(rd: Reg, imm16: u16, shift: u32) -> Result<u32, String> {
+    let hw = shift_hw64(shift)?;
+    Ok(0x9280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_add_imm(rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> Result<u32, String> {
+    if imm12 > 0xfff {
+        return Err(format!("ADD immediate {imm12} out of 12-bit range"));
+    }
+    let sh = if shift12 { 1 } else { 0 };
+    Ok(0x9100_0000 | (sh << 22) | ((imm12 as u32) << 10) | (rn.code() << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_sub_imm(rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> Result<u32, String> {
+    if imm12 > 0xfff {
+        return Err(format!("SUB immediate {imm12} out of 12-bit range"));
+    }
+    let sh = if shift12 { 1 } else { 0 };
+    Ok(0xd100_0000 | (sh << 22) | ((imm12 as u32) << 10) | (rn.code() << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_subs_imm(rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> Result<u32, String> {
+    if imm12 > 0xfff {
+        return Err(format!("SUBS immediate {imm12} out of 12-bit range"));
+    }
+    let sh = if shift12 { 1 } else { 0 };
+    Ok(0xf100_0000 | (sh << 22) | ((imm12 as u32) << 10) | (rn.code() << 5) | rd.code())
+}
+
+#[inline]
+pub fn enc_cmp_imm(rn: Reg, imm12: u16, shift12: bool) -> Result<u32, String> {
+    enc_subs_imm(Reg::XZR, rn, imm12, shift12)
+}
+
+#[inline]
+pub fn enc_add_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x8b00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_sub_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xcb00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_cmp_reg(rn: Reg, rm: Reg) -> u32 {
+    0xeb00_001f | (rm.code() << 16) | (rn.code() << 5)
+}
+
+#[inline]
+pub fn enc_mul(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9b00_7c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_msub(rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
+    0x9b00_8000 | (rm.code() << 16) | (ra.code() << 10) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_udiv(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9ac0_0800 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_sdiv(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9ac0_0c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_and_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x8a00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_orr_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xaa00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_eor_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0xca00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_lsl_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9ac0_2000 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_lsr_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9ac0_2400 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+#[inline]
+pub fn enc_asr_reg(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x9ac0_2800 | (rm.code() << 16) | (rn.code() << 5) | rd.code()
+}
+
+// --- Zero/sign extension to 32-bit (for Apple AAPCS64 narrow integer C calls) ---
+
+/// `UXTB Wd, Wn` (`UBFM Wd, Wn, #0, #7`) — zero-extends low 8 bits into 32-bit `Wd` (and zeroes upper 32 bits of `Xd`).
+#[inline]
+pub fn enc_uxtb(rd: Reg, rn: Reg) -> u32 {
+    0x5300_1c00 | (rn.code() << 5) | rd.code()
+}
+
+/// `UXTH Wd, Wn` (`UBFM Wd, Wn, #0, #15`) — zero-extends low 16 bits into 32-bit `Wd`.
+#[inline]
+pub fn enc_uxth(rd: Reg, rn: Reg) -> u32 {
+    0x5300_3c00 | (rn.code() << 5) | rd.code()
+}
+
+/// `SXTB Wd, Wn` (`SBFM Wd, Wn, #0, #7`) — sign-extends low 8 bits into 32-bit `Wd`.
+#[inline]
+pub fn enc_sxtb(rd: Reg, rn: Reg) -> u32 {
+    0x1300_1c00 | (rn.code() << 5) | rd.code()
+}
+
+/// `SXTH Wd, Wn` (`SBFM Wd, Wn, #0, #15`) — sign-extends low 16 bits into 32-bit `Wd`.
+#[inline]
+pub fn enc_sxth(rd: Reg, rn: Reg) -> u32 {
+    0x1300_3c00 | (rn.code() << 5) | rd.code()
+}
+
+// --- Loads / Stores ---
+
+#[inline]
+pub fn enc_ldr64(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 8)?;
+    Ok(0xf940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_str64(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 8)?;
+    Ok(0xf900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_ldr32(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 4)?;
+    Ok(0xb940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_str32(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 4)?;
+    Ok(0xb900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_ldrh16(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 2)?;
+    Ok(0x7940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_strh16(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 2)?;
+    Ok(0x7900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_ldrb8(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 1)?;
+    Ok(0x3940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_strb8(rt: Reg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 1)?;
+    Ok(0x3900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code())
+}
+
+#[inline]
+pub fn enc_stp_pre(rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<u32, String> {
+    let imm7 = signed_pair_imm7(offset)?;
+    Ok(0xa980_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+}
+
+#[inline]
+pub fn enc_ldp_post(rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<u32, String> {
+    let imm7 = signed_pair_imm7(offset)?;
+    Ok(0xa8c0_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+}
+
+#[inline]
+pub fn enc_stp_off(rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<u32, String> {
+    let imm7 = signed_pair_imm7(offset)?;
+    Ok(0xa900_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+}
+
+#[inline]
+pub fn enc_ldp_off(rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<u32, String> {
+    let imm7 = signed_pair_imm7(offset)?;
+    Ok(0xa940_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
+}
+
+// --- Branches / System ---
+
+#[inline]
+pub fn enc_b(imm26: u32) -> u32 {
+    0x1400_0000 | (imm26 & 0x03ff_ffff)
+}
+
+#[inline]
+pub fn enc_bl(imm26: u32) -> u32 {
+    0x9400_0000 | (imm26 & 0x03ff_ffff)
+}
+
+#[inline]
+pub fn enc_b_cond(cond: Cond, imm19: u32) -> u32 {
+    0x5400_0000 | ((imm19 & 0x7_ffff) << 5) | cond.code()
+}
+
+#[inline]
+pub fn enc_ret(rn: Reg) -> u32 {
+    0xd65f_0000 | (rn.code() << 5)
+}
+
+#[inline]
+pub fn enc_svc(imm16: u16) -> u32 {
+    0xd400_0001 | ((imm16 as u32) << 5)
+}
+
+#[inline]
+pub fn enc_brk(imm16: u16) -> u32 {
+    0xd420_0000 | ((imm16 as u32) << 5)
+}
+
+#[inline]
+pub fn enc_adrp_placeholder(rd: Reg) -> u32 {
+    0x9000_0000 | rd.code()
+}
+
+#[inline]
+pub fn enc_add_pageoff12_placeholder(rd: Reg, rn: Reg) -> u32 {
+    0x9100_0000 | (rn.code() << 5) | rd.code()
+}

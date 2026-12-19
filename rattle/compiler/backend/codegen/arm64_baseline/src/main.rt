@@ -1,0 +1,200 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone CLI driver for `arm64_baseline`.
+//!
+//! Usage:
+//! - `arm64_compile --demo-hello --output <OUT.o>`
+//! - `arm64_compile [--lib] <INPUT.rtb> --output <OUT.o>`
+//! - `arm64_compile --print-link-args <SDK_PATH> <OBJ_PATH> <OUT_PATH>`
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use file_header::Header;
+use mir_library::Bodies;
+use object::macho;
+use std::fs;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+usage:
+  arm64_compile --demo-hello --output <OUT.o>
+  arm64_compile [--lib] <INPUT.rtb> --output <OUT.o>
+  arm64_compile --print-link-args <SDK_PATH> <OBJ_PATH> <OUT_PATH>";
+
+#[derive(Drop)]
+struct Options {
+    demo_hello: bool,
+    lib_mode: bool,
+    input: Option<String>,
+    output: Option<String>,
+    link_args: Option<(String, String, String)>,
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(mut arguments) = std::env::try_args() else {
+        eprintln!("error: can't read arguments as UTF-8");
+        return ExitCode::FAILURE;
+    };
+    arguments.next();
+    let args: Vec<String> = arguments.collect();
+
+    for arg in &args {
+        if arg.as_str() == "-h" || arg.as_str() == "--help" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let options = match parse_args(&args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run(&options) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    if !args.is_empty() && args[0].as_str() == "--print-link-args" {
+        if args.len() != 4 {
+            return Err("expected 3 arguments after `--print-link-args`".to_string());
+        }
+        return Ok(Options {
+            demo_hello: false,
+            lib_mode: false,
+            input: None,
+            output: None,
+            link_args: Some((args[1].clone(), args[2].clone(), args[3].clone())),
+        });
+    }
+
+    let mut demo_hello = false;
+    let mut lib_mode = false;
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--demo-hello" {
+            demo_hello = true;
+            i += 1;
+        } else if arg == "--lib" {
+            lib_mode = true;
+            i += 1;
+        } else if arg == "-o" || arg == "--output" {
+            if i + 1 >= args.len() {
+                return Err(format!("missing path after `{arg}`"));
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(path) = arg.strip_prefix("--output=") {
+            if path.is_empty() {
+                return Err("empty path in `--output=`".to_string());
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(path.to_string());
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}`"));
+        } else if input.is_none() {
+            input = Some(arg.to_string());
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument `{arg}`"));
+        }
+    }
+
+    if output.is_none() {
+        return Err("missing `--output <path>`".to_string());
+    }
+    if demo_hello && lib_mode {
+        return Err("`--demo-hello` and `--lib` are mutually exclusive".to_string());
+    }
+    if demo_hello && input.is_some() {
+        return Err("`--demo-hello` does not take an input `.rtb` file".to_string());
+    }
+    if !demo_hello && input.is_none() {
+        return Err("missing input `.rtb` file".to_string());
+    }
+
+    Ok(Options {
+        demo_hello,
+        lib_mode,
+        input,
+        output,
+        link_args: None,
+    })
+}
+
+#[unconfined]
+fn run(options: &Options) -> Result<(), String> {
+    if let Some((sdk, obj, out)) = &options.link_args {
+        for flag in macho::darwin_link_args(sdk.as_str(), obj.as_str(), out.as_str()) {
+            println!("{flag}");
+        }
+        return Ok(());
+    }
+
+    let Some(out_path) = &options.output else {
+        return Err("missing `--output <path>`".to_string());
+    };
+
+    let obj = if options.demo_hello {
+        arm64_baseline::compile_demo_hello()?
+    } else {
+        let Some(in_path) = &options.input else {
+            return Err("missing input `.rtb` file".to_string());
+        };
+        let bodies = load_rtb(in_path)?;
+        if options.lib_mode {
+            arm64_baseline::compile_lib_to_macho(&bodies)?
+        } else {
+            arm64_baseline::compile_to_macho(&bodies)?
+        }
+    };
+
+    fs::write(out_path, &obj).map_err(|err| format!("can't write `{out_path}`: {err}"))?;
+    Ok(())
+}
+
+#[unconfined]
+fn load_rtb(path: &str) -> Result<Bodies, String> {
+    let raw = fs::read(path).map_err(|err| format!("can't read `{path}`: {err}"))?;
+    let Some((header, _)) = Header::split(&raw) else {
+        return Err(damaged(path));
+    };
+    if header.kind != b"bodies" {
+        let kind = String::from_utf8_lossy(header.kind);
+        return Err(format!("{path}: expected `.rtb` (`bodies`), got `{kind}`"));
+    }
+
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| damaged(path))?,
+        None => raw.as_slice(),
+    };
+
+    let (_, rest) = Header::split(bytes).ok_or_else(|| damaged(path))?;
+    let (_, rest) = file_header::split_versions(rest).ok_or_else(|| damaged(path))?;
+    let (_, rest) = codegen::split_limits(rest).ok_or_else(|| damaged(path))?;
+    encoding::from_bytes(rest).map_err(|_| damaged(path))
+}
+
+fn damaged(path: &str) -> String {
+    format!("{path}: damaged, or not a valid `.rtb` file")
+}

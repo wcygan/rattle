@@ -1,0 +1,37 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "arm64_baseline",
+    proved = False,
+    srcs = [
+        "src/lib.rt",
+        "src/lower.rt",
+    ],
+    deps = [
+        "//compiler/backend/arm64",
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/object",
+        "//compiler/base",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "arm64_compile",
+    proved = False,
+    root = "src/main.rt",
+    srcs = ["src/main.rt"],
+    deps = [
+        ":arm64_baseline",
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen",
+        "//compiler/backend/object",
+        "//compiler/cli/header:file_header",
+        "//compiler/encoding",
+        "//library/std",
+    ],
+)

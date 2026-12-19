@@ -1,0 +1,684 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-pass AArch64 assembler with label/branch fixups, basic-block peephole
+//! caches, and relocation emission using [`object::Arm64Reloc`].
+
+use crate::encode::{
+    self, Cond, Reg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
+    enc_adrp_placeholder, enc_and_reg, enc_asr_reg, enc_b, enc_b_cond, enc_bl, enc_brk,
+    enc_cmp_imm, enc_cmp_reg, enc_eor_reg, enc_ldp_off, enc_ldp_post, enc_ldr32, enc_ldr64,
+    enc_ldrb8, enc_ldrh16, enc_lsl_reg, enc_lsr_reg, enc_movk, enc_movz, enc_msub, enc_mul,
+    enc_orr_reg, enc_ret, enc_sdiv, enc_stp_off, enc_stp_pre, enc_str32, enc_str64, enc_strb8,
+    enc_strh16, enc_sub_imm, enc_sub_reg, enc_svc, enc_sxtb, enc_sxth, enc_udiv, enc_uxtb,
+    enc_uxth,
+};
+use object::Arm64Reloc;
+
+/// Opaque handle to a code label inside an [`Assembler`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Label {
+    id: usize,
+}
+
+/// Relocation recorded by [`Assembler`] against a symbol table index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingReloc {
+    pub offset: u32,
+    pub sym_index: u32,
+    pub kind: Arm64Reloc,
+}
+
+#[derive(Clone, Copy)]
+enum FixupKind {
+    Branch26,
+    CondBranch19(Cond),
+}
+
+#[derive(Drop)]
+struct Fixup {
+    offset: usize,
+    kind: FixupKind,
+    target: Label,
+}
+
+#[derive(Clone, Copy)]
+struct SlotEntry {
+    offset: u32,
+    reg_code: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ConstEntry {
+    reg_code: u32,
+    value: u64,
+}
+
+/// Little-endian 32-bit AArch64 instruction buffer with local branch fixups,
+/// `object::Arm64Reloc` relocation tracking, and basic-block peephole caching.
+#[derive(Drop)]
+pub struct Assembler {
+    code: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<Fixup>,
+    relocs: Vec<PendingReloc>,
+    slot_cache: Vec<SlotEntry>,
+    const_cache: Vec<ConstEntry>,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Assembler {
+            code: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            relocs: Vec::new(),
+            slot_cache: Vec::new(),
+            const_cache: Vec::new(),
+        }
+    }
+
+    pub fn pos(&self) -> usize {
+        self.code.len()
+    }
+
+    pub fn create_label(&mut self) -> Label {
+        let id = self.labels.len();
+        self.labels.push(None);
+        Label { id }
+    }
+
+    pub fn define_label(&mut self, label: Label) -> Result<(), String> {
+        self.clear_caches();
+        let pos = self.code.len();
+        let Some(slot) = self.labels.get_mut(label.id) else {
+            return Err("invalid label".to_string());
+        };
+        if slot.is_some() {
+            return Err("label defined more than once".to_string());
+        }
+        *slot = Some(pos);
+        Ok(())
+    }
+
+    fn emit_u32(&mut self, insn: u32) {
+        self.code.extend_from_slice(&insn.to_le_bytes());
+    }
+
+    fn patch_u32(&mut self, offset: usize, insn: u32) {
+        let bytes = insn.to_le_bytes();
+        self.code[offset] = bytes[0];
+        self.code[offset + 1] = bytes[1];
+        self.code[offset + 2] = bytes[2];
+        self.code[offset + 3] = bytes[3];
+    }
+
+    // --- Basic-block peephole slot & constant caches ---
+
+    fn clear_caches(&mut self) {
+        self.slot_cache.clear();
+        self.const_cache.clear();
+    }
+
+    fn invalidate_reg(&mut self, rd: Reg) {
+        if matches!(rd, Reg::SP) {
+            self.clear_caches();
+            return;
+        }
+        let code = rd.code();
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].reg_code == code {
+                self.slot_cache.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.const_cache.len() {
+            if self.const_cache[j].reg_code == code {
+                self.const_cache.swap_remove(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn lookup_const(&self, reg: Reg) -> Option<u64> {
+        if !reg.is_cacheable_gpr() {
+            return None;
+        }
+        let code = reg.code();
+        let mut i = 0;
+        while i < self.const_cache.len() {
+            if self.const_cache[i].reg_code == code {
+                return Some(self.const_cache[i].value);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn record_const(&mut self, reg: Reg, value: u64) {
+        if !reg.is_cacheable_gpr() {
+            return;
+        }
+        let code = reg.code();
+        let mut i = 0;
+        while i < self.const_cache.len() {
+            if self.const_cache[i].reg_code == code {
+                self.const_cache[i].value = value;
+                return;
+            }
+            i += 1;
+        }
+        if self.const_cache.len() >= 16 {
+            self.const_cache.swap_remove(0);
+        }
+        self.const_cache.push(ConstEntry {
+            reg_code: code,
+            value,
+        });
+    }
+
+    fn remove_slot(&mut self, offset: u32) {
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].offset == offset {
+                self.slot_cache.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn lookup_slot(&self, offset: u32) -> Option<u32> {
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].offset == offset {
+                return Some(self.slot_cache[i].reg_code);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn record_slot(&mut self, offset: u32, reg: Reg) {
+        if !reg.is_cacheable_gpr() {
+            return;
+        }
+        self.remove_slot(offset);
+        if self.slot_cache.len() >= 16 {
+            self.slot_cache.swap_remove(0);
+        }
+        self.slot_cache.push(SlotEntry {
+            offset,
+            reg_code: reg.code(),
+        });
+    }
+
+    // --- Move wide (immediate) ---
+
+    pub fn movz(&mut self, rd: Reg, imm16: u16, shift: u32) -> Result<(), String> {
+        self.invalidate_reg(rd);
+        let insn = enc_movz(rd, imm16, shift)?;
+        self.emit_u32(insn);
+        self.record_const(rd, (imm16 as u64) << shift);
+        Ok(())
+    }
+
+    pub fn movk(&mut self, rd: Reg, imm16: u16, shift: u32) -> Result<(), String> {
+        self.invalidate_reg(rd);
+        let insn = enc_movk(rd, imm16, shift)?;
+        self.emit_u32(insn);
+        Ok(())
+    }
+
+    pub fn mov_imm64(&mut self, rd: Reg, val: u64) -> Result<(), String> {
+        if val <= 0xffff {
+            return self.movz(rd, val as u16, 0);
+        }
+        let mut emitted_first = false;
+        let mut shift = 0u32;
+        while shift < 64 {
+            let chunk = ((val >> shift) & 0xffff) as u16;
+            if chunk != 0 {
+                if !emitted_first {
+                    self.movz(rd, chunk, shift)?;
+                    emitted_first = true;
+                } else {
+                    self.movk(rd, chunk, shift)?;
+                }
+            }
+            shift += 16;
+        }
+        Ok(())
+    }
+
+    // --- Data processing (immediate) ---
+
+    pub fn add_imm(&mut self, rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> Result<(), String> {
+        if imm12 == 0 && rd.code() == rn.code() && matches!(rd, Reg::SP) == matches!(rn, Reg::SP) {
+            return Ok(());
+        }
+        self.invalidate_reg(rd);
+        let insn = enc_add_imm(rd, rn, imm12, shift12)?;
+        self.emit_u32(insn);
+        Ok(())
+    }
+
+    pub fn sub_imm(&mut self, rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> Result<(), String> {
+        if imm12 == 0 && rd.code() == rn.code() && matches!(rd, Reg::SP) == matches!(rn, Reg::SP) {
+            return Ok(());
+        }
+        self.invalidate_reg(rd);
+        let insn = enc_sub_imm(rd, rn, imm12, shift12)?;
+        self.emit_u32(insn);
+        Ok(())
+    }
+
+    pub fn cmp_imm(&mut self, rn: Reg, imm12: u16, shift12: bool) -> Result<(), String> {
+        let insn = enc_cmp_imm(rn, imm12, shift12)?;
+        self.emit_u32(insn);
+        Ok(())
+    }
+
+    /// `MOV Rd, Rn` (`ORR Rd, XZR, Rn`, or `ADD Rd, SP, #0` / `ADD SP, Rn, #0` when `SP` is used).
+    pub fn mov_reg(&mut self, rd: Reg, rn: Reg) -> Result<(), String> {
+        if matches!(rd, Reg::SP) || matches!(rn, Reg::SP) {
+            return self.add_imm(rd, rn, 0, false);
+        }
+        if rd.code() == rn.code() {
+            return Ok(());
+        }
+        self.orr_reg(rd, Reg::XZR, rn)
+    }
+
+    // --- Data processing (register) ---
+
+    pub fn add_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+            if let Some(imm) = self.lookup_const(rm) {
+                if imm <= 0xfff {
+                    let _ = self.add_imm(rd, rn, imm as u16, false);
+                    return;
+                }
+            }
+        }
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_add_reg(rd, rn, rm));
+    }
+
+    pub fn sub_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+            if let Some(imm) = self.lookup_const(rm) {
+                if imm <= 0xfff {
+                    let _ = self.sub_imm(rd, rn, imm as u16, false);
+                    return;
+                }
+            }
+        }
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_sub_reg(rd, rn, rm));
+    }
+
+    pub fn cmp_reg(&mut self, rn: Reg, rm: Reg) {
+        if let Some(imm) = self.lookup_const(rm) {
+            if imm <= 0xfff {
+                let _ = self.cmp_imm(rn, imm as u16, false);
+                return;
+            }
+        }
+        self.emit_u32(enc_cmp_reg(rn, rm));
+    }
+
+    pub fn mul(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_mul(rd, rn, rm));
+    }
+
+    pub fn msub(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_msub(rd, rn, rm, ra));
+    }
+
+    pub fn udiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_udiv(rd, rn, rm));
+    }
+
+    pub fn sdiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_sdiv(rd, rn, rm));
+    }
+
+    pub fn and_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(imm) = self.lookup_const(rm) {
+            if let Some(imms) = encode::low_mask_imms(imm) {
+                self.invalidate_reg(rd);
+                self.emit_u32(0x9240_0000 | (imms << 10) | (rn.code() << 5) | rd.code());
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_and_reg(rd, rn, rm));
+    }
+
+    pub fn orr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) -> Result<(), String> {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_orr_reg(rd, rn, rm));
+        Ok(())
+    }
+
+    pub fn eor_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_eor_reg(rd, rn, rm));
+    }
+
+    pub fn lsl_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(sh) = self.lookup_const(rm) {
+            if sh >= 1 && sh <= 63 {
+                let s = sh as u32;
+                let immr = (64 - s) & 0x3f;
+                let imms = (63 - s) & 0x3f;
+                self.invalidate_reg(rd);
+                self.emit_u32(
+                    0xd340_0000 | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code(),
+                );
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_lsl_reg(rd, rn, rm));
+    }
+
+    pub fn lsr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(sh) = self.lookup_const(rm) {
+            if sh >= 1 && sh <= 63 {
+                let s = sh as u32;
+                self.invalidate_reg(rd);
+                self.emit_u32(0xd340_fc00 | (s << 16) | (rn.code() << 5) | rd.code());
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_lsr_reg(rd, rn, rm));
+    }
+
+    pub fn asr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_asr_reg(rd, rn, rm));
+    }
+
+    // --- Narrow integer extension (for Apple AAPCS64 C calls) ---
+
+    pub fn uxtb(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_uxtb(rd, rn));
+    }
+
+    pub fn uxth(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_uxth(rd, rn));
+    }
+
+    pub fn sxtb(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_sxtb(rd, rn));
+    }
+
+    pub fn sxth(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_sxth(rd, rn));
+    }
+
+    // --- Load / Store ---
+
+    pub fn ldr64(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        if matches!(rn, Reg::SP) && rt.is_cacheable_gpr() {
+            if let Some(cached_code) = self.lookup_slot(offset) {
+                if cached_code == rt.code() {
+                    return Ok(());
+                }
+                self.invalidate_reg(rt);
+                self.emit_u32(0xaa00_0000 | (cached_code << 16) | (31u32 << 5) | rt.code());
+                return Ok(());
+            }
+        }
+        self.invalidate_reg(rt);
+        let insn = enc_ldr64(rt, rn, offset)?;
+        self.emit_u32(insn);
+        if matches!(rn, Reg::SP) {
+            self.record_slot(offset, rt);
+        }
+        Ok(())
+    }
+
+    pub fn str64(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        let insn = enc_str64(rt, rn, offset)?;
+        self.emit_u32(insn);
+        if matches!(rn, Reg::SP) {
+            self.record_slot(offset, rt);
+        } else {
+            self.slot_cache.clear();
+        }
+        Ok(())
+    }
+
+    pub fn ldr32(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldr32(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn str32(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_str32(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldrh16(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldrh16(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn strh16(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_strh16(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldrb8(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldrb8(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn strb8(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_strb8(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn stp_pre(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        self.emit_u32(enc_stp_pre(rt1, rt2, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldp_post(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        self.emit_u32(enc_ldp_post(rt1, rt2, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn stp_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        self.emit_u32(enc_stp_off(rt1, rt2, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldp_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        self.emit_u32(enc_ldp_off(rt1, rt2, rn, offset)?);
+        Ok(())
+    }
+
+    // --- Local Branches & Calls ---
+
+    pub fn b(&mut self, target: Label) {
+        self.clear_caches();
+        let offset = self.code.len();
+        self.emit_u32(enc_b(0));
+        self.fixups.push(Fixup {
+            offset,
+            kind: FixupKind::Branch26,
+            target,
+        });
+    }
+
+    pub fn bl(&mut self, target: Label) {
+        self.clear_caches();
+        let offset = self.code.len();
+        self.emit_u32(enc_bl(0));
+        self.fixups.push(Fixup {
+            offset,
+            kind: FixupKind::Branch26,
+            target,
+        });
+    }
+
+    pub fn b_cond(&mut self, cond: Cond, target: Label) {
+        self.clear_caches();
+        let offset = self.code.len();
+        self.emit_u32(enc_b_cond(cond, 0));
+        self.fixups.push(Fixup {
+            offset,
+            kind: FixupKind::CondBranch19(cond),
+            target,
+        });
+    }
+
+    pub fn ret(&mut self, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ret(rn));
+    }
+
+    pub fn svc(&mut self, imm16: u16) {
+        self.clear_caches();
+        self.emit_u32(enc_svc(imm16));
+    }
+
+    pub fn brk(&mut self, imm16: u16) {
+        self.clear_caches();
+        self.emit_u32(enc_brk(imm16));
+    }
+
+    // --- Relocation Placeholders (using object::Arm64Reloc) ---
+
+    /// Emits `BL #0` placeholder and returns its `__text` byte offset for `Arm64Reloc::Branch26`.
+    pub fn bl_reloc(&mut self) -> usize {
+        self.clear_caches();
+        let offset = self.code.len();
+        self.emit_u32(enc_bl(0));
+        offset
+    }
+
+    /// Emits `BL #0` and records an `Arm64Reloc::Branch26` targeting `sym_index`.
+    pub fn bl_reloc_sym(&mut self, sym_index: u32) -> usize {
+        let offset = self.bl_reloc();
+        self.relocs.push(PendingReloc {
+            offset: offset as u32,
+            sym_index,
+            kind: Arm64Reloc::Branch26,
+        });
+        offset
+    }
+
+    /// Emits `ADRP Rd, #0` placeholder and returns its `__text` byte offset for `Arm64Reloc::Page21`.
+    pub fn adrp_reloc(&mut self, rd: Reg) -> usize {
+        self.invalidate_reg(rd);
+        let offset = self.code.len();
+        self.emit_u32(enc_adrp_placeholder(rd));
+        offset
+    }
+
+    /// Emits `ADRP Rd, #0` and records an `Arm64Reloc::Page21` targeting `sym_index`.
+    pub fn adrp_reloc_sym(&mut self, rd: Reg, sym_index: u32) -> usize {
+        let offset = self.adrp_reloc(rd);
+        self.relocs.push(PendingReloc {
+            offset: offset as u32,
+            sym_index,
+            kind: Arm64Reloc::Page21,
+        });
+        offset
+    }
+
+    /// Emits `ADD Rd, Rn, #0` placeholder and returns its `__text` byte offset for `Arm64Reloc::PageOff12`.
+    pub fn add_pageoff12_reloc(&mut self, rd: Reg, rn: Reg) -> usize {
+        self.invalidate_reg(rd);
+        let offset = self.code.len();
+        self.emit_u32(enc_add_pageoff12_placeholder(rd, rn));
+        offset
+    }
+
+    /// Emits `ADD Rd, Rn, #0` and records an `Arm64Reloc::PageOff12` targeting `sym_index`.
+    pub fn add_pageoff12_reloc_sym(&mut self, rd: Reg, rn: Reg, sym_index: u32) -> usize {
+        let offset = self.add_pageoff12_reloc(rd, rn);
+        self.relocs.push(PendingReloc {
+            offset: offset as u32,
+            sym_index,
+            kind: Arm64Reloc::PageOff12,
+        });
+        offset
+    }
+
+    /// Resolves all internal branch fixups and returns `(code, recorded_relocs)`.
+    pub fn finish(mut self) -> Result<(Vec<u8>, Vec<PendingReloc>), String> {
+        let mut i = 0;
+        while i < self.fixups.len() {
+            let off = self.fixups[i].offset;
+            let kind = self.fixups[i].kind;
+            let target = self.fixups[i].target;
+
+            let Some(Some(target_off)) = self.labels.get(target.id) else {
+                return Err("reference to undefined label".to_string());
+            };
+
+            let delta = (*target_off as i64) - (off as i64);
+            if delta % 4 != 0 {
+                return Err("unaligned branch target".to_string());
+            }
+            let imm_words = delta / 4;
+
+            let insn = match kind {
+                FixupKind::Branch26 => {
+                    if imm_words < -(1i64 << 25) || imm_words >= (1i64 << 25) {
+                        return Err("26-bit branch target out of range".to_string());
+                    }
+                    if (self.code[off + 3] & 0x80) != 0 {
+                        enc_bl(imm_words as u32)
+                    } else {
+                        enc_b(imm_words as u32)
+                    }
+                }
+                FixupKind::CondBranch19(cond) => {
+                    if imm_words < -(1i64 << 18) || imm_words >= (1i64 << 18) {
+                        return Err("19-bit conditional branch target out of range".to_string());
+                    }
+                    enc_b_cond(cond, imm_words as u32)
+                }
+            };
+            self.patch_u32(off, insn);
+            i += 1;
+        }
+        Ok((self.code, self.relocs))
+    }
+
+    /// Convenience wrapper returning only the finalized `__text` byte buffer.
+    pub fn finish_text(self) -> Result<Vec<u8>, String> {
+        let (code, _relocs) = self.finish()?;
+        Ok(code)
+    }
+}

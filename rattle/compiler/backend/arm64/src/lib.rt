@@ -1,0 +1,19 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 32-bit instruction encoder and single-pass label/fixup assembler.
+//!
+//! Designed for Apple AAPCS64 (Darwin) and generic AArch64 targets:
+//! - Strictly excludes `x18`/`w18` (platform-reserved on Darwin).
+//! - Reserves `x28` for thread-local storage (`TLS_REG`).
+//! - Emits relocations using `object::Arm64Reloc` (`Branch26`, `Page21`, `PageOff12`).
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+pub mod asm;
+pub mod encode;
+
+pub use asm::{Assembler, Label, PendingReloc};
+pub use encode::{Cond, Reg, TLS_REG};
+pub use object::Arm64Reloc;

@@ -1,0 +1,19 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-pass MIR -> AArch64 baseline code generator targeting `object::macho`.
+//!
+//! Enforces Apple AAPCS64 invariants:
+//! - Strictly excludes `x18`/`w18` (platform-reserved on Darwin).
+//! - Maintains 16-byte `sp` alignment across all prologues, epilogues, frames, and calls.
+//! - Reserves `x28` for TLS (`arm64::TLS_REG`).
+//! - Emits leading `_` on all Mach-O external symbols.
+//! - Zero-/sign-extends narrow integer arguments (`i8`/`u8`/`i16`/`u16`) to 32-bit for C calls.
+//! - Passes variadic C arguments (e.g. `_open`'s `mode`) on the stack.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod lower;
+
+pub use lower::{compile_demo_hello, compile_lib_to_macho, compile_to_macho};
