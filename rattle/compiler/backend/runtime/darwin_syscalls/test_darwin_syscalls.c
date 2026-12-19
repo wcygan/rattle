@@ -417,6 +417,115 @@ static void test_networking(void) {
     printf("PASS: networking\n");
 }
 
+/* External stub declarations to verify -ENOSYS (-38) linking and return value. */
+extern int64_t rattle_darwin_sys_epoll_create1(void);
+extern int64_t rattle_darwin_sys_inotify_init1(void);
+extern int64_t rattle_darwin_sys_eventfd2(void);
+extern int64_t rattle_darwin_sys_timerfd_create(void);
+extern int64_t rattle_darwin_sys_memfd_create(void);
+extern int64_t rattle_darwin_sys_signalfd4(void);
+
+static void test_posix_extras_and_stubs(const char *tmpdir) {
+    /* IDs / system info / time */
+    assert(rattle_darwin_sys_getuid() >= 0);
+    assert(rattle_darwin_sys_geteuid() >= 0);
+    assert(rattle_darwin_sys_getgid() >= 0);
+    assert(rattle_darwin_sys_getegid() >= 0);
+    assert(rattle_darwin_sys_getppid() > 0);
+    assert(rattle_darwin_sys_getpgrp() > 0);
+    assert(rattle_darwin_sys_gettid() == rattle_darwin_sys_getpid());
+
+    uint32_t ruid = 0, euid = 0, suid = 0;
+    assert(rattle_darwin_sys_getresuid(&ruid, &euid, &suid) == 0);
+    assert(ruid == (uint32_t)rattle_darwin_sys_getuid());
+    assert(euid == (uint32_t)rattle_darwin_sys_geteuid());
+
+    char uts[390];
+    assert(rattle_darwin_sys_uname(uts) == 0);
+    assert(strcmp(uts, "Darwin") == 0);
+
+    int64_t now = 0;
+    assert(rattle_darwin_sys_time(&now) > 0);
+    assert(now > 0);
+
+    uint8_t tv[16] = {0};
+    assert(rattle_darwin_sys_gettimeofday(tv, NULL) == 0);
+    int64_t sec = 0;
+    memcpy(&sec, tv, 8);
+    assert(sec > 0);
+
+    uint8_t rlim[16] = {0};
+    assert(rattle_darwin_sys_prlimit64(0, 7 /* RLIMIT_NOFILE */, NULL, rlim) == 0);
+    uint64_t cur_nofile = 0;
+    memcpy(&cur_nofile, rlim, 8);
+    assert(cur_nofile > 0);
+
+    /* Non-*at file wrappers, chmod, access, symlink, truncate, stat/lstat */
+    char p1[256], p2[256], plink[256], d1[256];
+    snprintf(p1, sizeof(p1), "%s/posix_a.txt", tmpdir);
+    snprintf(p2, sizeof(p2), "%s/posix_b.txt", tmpdir);
+    snprintf(plink, sizeof(plink), "%s/posix_link", tmpdir);
+    snprintf(d1, sizeof(d1), "%s/posix_dir", tmpdir);
+
+    int64_t fd = rattle_darwin_sys_open(
+        p1, RATTLE_LINUX_O_CREAT | RATTLE_LINUX_O_RDWR | RATTLE_LINUX_O_TRUNC, 0600);
+    assert(fd >= 0);
+    assert(rattle_darwin_sys_write((int32_t)fd, "abcdef", 6) == 6);
+    assert(rattle_darwin_sys_fchmod((int32_t)fd, 0640) == 0);
+    assert(rattle_darwin_sys_close((int32_t)fd) == 0);
+
+    assert(rattle_darwin_sys_access(p1, R_OK | W_OK) == 0);
+    assert(rattle_darwin_sys_truncate(p1, 3) == 0);
+
+    struct rattle_linux_stat st;
+    assert(rattle_darwin_sys_stat(p1, &st) == 0);
+    assert(st.st_size == 3);
+
+    assert(rattle_darwin_sys_symlink(p1, plink) == 0);
+    assert(rattle_darwin_sys_lstat(plink, &st) == 0);
+    assert((st.st_mode & S_IFMT) == S_IFLNK);
+
+    char linkbuf[256] = {0};
+    int64_t nlink = rattle_darwin_sys_readlink(plink, linkbuf, sizeof(linkbuf) - 1);
+    assert(nlink > 0 && strcmp(linkbuf, p1) == 0);
+
+    assert(rattle_darwin_sys_rename(p1, p2) == 0);
+    assert(rattle_darwin_sys_unlink(plink) == 0);
+    assert(rattle_darwin_sys_unlink(p2) == 0);
+
+    assert(rattle_darwin_sys_mkdir(d1, 0700) == 0);
+    assert(rattle_darwin_sys_rmdir(d1) == 0);
+
+    /* socketpair + sendto/recvfrom + pipe + umask */
+    int32_t sv[2] = {-1, -1};
+    assert(rattle_darwin_sys_socketpair(1 /* AF_UNIX */, SOCK_STREAM, 0, sv) == 0);
+    assert(rattle_darwin_sys_sendto(sv[0], "hi", 2, 0, NULL, 0) == 2);
+    char rbuf[8] = {0};
+    assert(rattle_darwin_sys_recvfrom_no_address(sv[1], rbuf, sizeof(rbuf), 0, 0) == 2);
+    assert(strcmp(rbuf, "hi") == 0);
+    assert(rattle_darwin_sys_close(sv[0]) == 0);
+    assert(rattle_darwin_sys_close(sv[1]) == 0);
+
+    int32_t pfd[2] = {-1, -1};
+    assert(rattle_darwin_sys_pipe(pfd) == 0);
+    assert(rattle_darwin_sys_close(pfd[0]) == 0);
+    assert(rattle_darwin_sys_close(pfd[1]) == 0);
+
+    int64_t old_mask = rattle_darwin_sys_umask(0022);
+    assert(old_mask >= 0);
+    assert(rattle_darwin_sys_umask((uint32_t)old_mask) == 0022);
+
+    /* Stubs return Linux -ENOSYS (-38) */
+    assert(rattle_darwin_sys_epoll_create1() == -38);
+    assert(rattle_darwin_sys_inotify_init1() == -38);
+    assert(rattle_darwin_sys_eventfd2() == -38);
+    assert(rattle_darwin_sys_timerfd_create() == -38);
+    assert(rattle_darwin_sys_memfd_create() == -38);
+    assert(rattle_darwin_sys_signalfd4() == -38);
+
+    printf("PASS: posix_extras_and_stubs\n");
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/rattle-darwin-syscalls-XXXXXX";
     assert(mkdtemp(tmpdir) != NULL);
@@ -426,6 +535,7 @@ int main(void) {
     test_process_and_pipes();
     test_clocks_random_signals();
     test_networking();
+    test_posix_extras_and_stubs(tmpdir);
 
     assert(rmdir(tmpdir) == 0);
     printf("ALL DARWIN SYSCALL TESTS PASSED\n");
