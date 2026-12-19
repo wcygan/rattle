@@ -15,10 +15,14 @@
 #![targets("x86_64-linux")]
 #![total(derives)]
 
+pub mod atomics;
+pub mod floats;
 pub mod layout;
 mod lower;
 pub mod macho_full;
 pub mod multi;
+pub mod syscalls;
+pub mod wide;
 
 pub use lower::{
     compile_demo_hello, compile_lib_to_macho, compile_multi_lib_to_macho, compile_multi_to_macho,
