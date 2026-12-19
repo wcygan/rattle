@@ -17,6 +17,7 @@ antt-ide = { path = "../antt-ide" }
 antt-judge = { path = "../../kernels/judge" }
 antt-matches = { path = "../antt-matches" }
 # the core of the elaborator, its tactics, its values and the data that it reads and gives back (docs/elaborator/crates.md)
+antt-process-sys = { path = "../antt-process-sys" }
 antt-refiner = { path = "../antt-refiner" }
 antt-tactics = { path = "../antt-tactics" }
 # everything elaborated enters the kernel through its front door and is re-checked there

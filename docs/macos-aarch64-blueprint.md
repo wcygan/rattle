@@ -2,7 +2,7 @@
 
 Engineering blueprint for adding `BuildTarget::Aarch64Darwin` (`aarch64-apple-darwin`) to Rattle on Apple Silicon macOS. Every file path and line reference in this document was verified against this repository tree.
 
-> **Scope & Status:** Design blueprint only. No changes to `rattle/compiler/`, `rattle/library/std/`, or `antt/` are included here. For the complementary AArch64 Linux ELF design, see [`aarch64-port-blueprint.md`](aarch64-port-blueprint.md).
+> **Scope & Status:** Living engineering blueprint. PRs `#16`–`#25` have landed on `wcygan/rattle` covering `BuildTarget` plumbing, Mach-O `MH_OBJECT` writing, `arm64_baseline` codegen, `runtime/darwin` (all 15 ops), `library/std` Darwin layouts/helpers, and NEON SIMD lowering; Wave 2 integration (including the in-memory `dyld` `LC_UUID` reader in `antt`) is in flight. For the complementary AArch64 Linux ELF design, see [`aarch64-port-blueprint.md`](aarch64-port-blueprint.md).
 
 ---
 
@@ -90,6 +90,18 @@ Apple Silicon macOS follows AAPCS64 with several mandatory platform divergences.
 
 **Decision:** Emit 64-bit relocatable Mach-O objects (`MH_OBJECT`, `magic = 0xfeedfacf`, `cputype = 0x0100000c`) and invoke `/usr/bin/ld` for v1 linking against `libSystem.B.dylib`.
 
+> **v2 Zero-External-Linker Roadmap:** Keeping `MH_OBJECT` + `/usr/bin/ld` as v1 avoids coupling early milestones to dyld internals. A future v2 zero-external-linker path can emit 16 KiB-paged `MH_EXECUTE` binaries directly with `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64_OFFSET`) for rebase/bind slots and preserve an ad-hoc `codesign -s -` signature step (or native `LC_CODE_SIGNATURE` SHA-256 `CodeDirectory` hashing over 4 KiB code pages) so Apple Silicon accepts `execve` without invoking `/usr/bin/ld`.
+
+### 3.2.1 Native Apple Silicon Verification Gate
+
+Every final linked Darwin executable produced by the port must pass the following local Apple Silicon checks before landing:
+
+- `otool -hv <bin>` — confirm 64-bit `ARM64` `MH_EXECUTE` header.
+- `otool -r <obj>` (on intermediate `.o` files) — confirm expected `ARM64_RELOC_{BRANCH26,PAGE21,PAGEOFF12}` relocations.
+- `otool -tv <bin>` — verify zero uses of reserved `x18`/`w18` and 16-byte `sp` alignment at frame adjustments and calls.
+- `xcrun dyld_info -fixups -exports <bin>` — confirm clean dyld fixups and export trie entries.
+- `codesign --verify --strict --verbose=2 <bin>` — confirm valid ad-hoc code signature accepted by the kernel.
+
 ### 3.3 Integration Points with `Starter::Libc`
 
 Rattle already models a libc-started runtime:
@@ -171,16 +183,16 @@ Unlike Linux, where the kernel syscall table and numbers are a frozen ABI, **App
 | `antt/crates/antt-elab/src/artifact.rs` | 522–538 | `build_id_among()` reads only `NT_GNU_BUILD_ID` (`3`) notes named `"GNU\0"`. |
 | `antt/crates/antt-elab/src/artifact.rs` | 543–545 | `build_is_identified()` returns `false` whenever `build_stamp().1.is_some()`. |
 
-**Exact Mach-O `LC_UUID` Fix Design** (no build-flag changes needed because macOS `ld64` writes `LC_UUID` into every linked executable by default):
+**Exact Mach-O `LC_UUID` Implementation** (no build-flag changes needed because macOS `ld64` writes `LC_UUID` into every linked executable by default):
 
-1. On `#[cfg(target_os = "macos")]`, obtain the executable path via `std::env::current_exe()` (backed by `_NSGetExecutablePath` on Darwin; open the file once at startup inside `OnceLock`).
-2. Read the 32-byte `mach_header_64` and verify `magic == 0xfeedfacf` (`MH_MAGIC_64`, little-endian), reading `ncmds` (offset 16, `u32`) and `sizeofcmds` (offset 20, `u32`).
-3. Bound `sizeofcmds` (e.g., `<= 1 << 20`) and walk the load commands starting at offset `32`:
+1. On `#[cfg(target_os = "macos")]`, read the running executable's header directly from `dyld`'s in-memory mapping via `antt_process_sys::loaded_mach_header()` (backed by `_dyld_get_image_header(0)`), eliminating the rebuild-while-running race where opening `std::env::current_exe()` on disk could observe a different binary replaced at the original path.
+2. Validate `magic == 0xfeedfacf` (`MH_MAGIC_64`, little-endian) and bound `sizeofcmds <= 1 << 20`, returning `&'static [u8]` covering the 32-byte `mach_header_64` plus `sizeofcmds` bytes. `antt-process-sys` encapsulates the FFI and slice construction with explicit `// SAFETY:` arguments, preserving `#![forbid(unsafe_code)]` in `antt-elab`.
+3. In `antt-elab/src/artifact.rs`, `macho_uuid_from_bytes(&[u8]) -> Option<String>` walks load commands starting at offset `32`:
    - Each command begins with `cmd: u32` and `cmdsize: u32` (`cmdsize >= 8`).
    - When `cmd == 0x1b` (`LC_UUID`) and `cmdsize == 24`, bytes `8..24` contain the 16-byte linker UUID.
    - Format those 16 bytes as lowercase hex (32 chars) and return `Some(hex)`.
 4. Reuse the exact existing `build_stamp()` format (`"src-{sources}.bid-{id}"`) so cache invalidation and unit tests behave identically on Linux and macOS.
-5. Add a unit test modeled on `a_build_id_is_read_from_a_note_and_from_nothing_else` (`antt/crates/antt-elab/src/artifact.rs:6412-6494`) feeding a synthetic `mach_header_64` + `LC_UUID` buffer to the Mach-O parser.
+5. Unit tests in `antt/crates/antt-elab/src/artifact.rs` validate synthetic `mach_header_64` + `LC_UUID` slices (`a_macho_uuid_is_read_from_lc_uuid_and_from_nothing_else`) and verify `build_is_identified()` returns `true` on macOS directly from the loaded header (`the_loaded_mach_header_identifies_the_build_on_macos`).
 
 ---
 
@@ -204,36 +216,45 @@ On macOS, XNU and `libSystem.B.dylib` are proprietary and much larger than Linux
 
 ---
 
-## 6. Concrete 6-PR Implementation Roadmap
+## 6. Concrete 6-PR Implementation Roadmap & Status
 
-Each PR below is scoped cleanly so it can be filed directly as a GitHub issue and reviewed independently.
+| PR | Scope | Fork Status (`wcygan/rattle`) |
+|---|---|---|
+| PR-1 | `BuildTarget::Aarch64Darwin` & `Aarch64Linux` in `resolve` / `driver` | **Merged** (`#16`) |
+| PR-2 | Mach-O `LC_UUID` build-ID cache support in `antt` (upgraded to in-memory `dyld` header) | **Wave 2 in flight** |
+| PR-3 | `Arm64Reloc` & parameterized `PAGE_SIZE` | **Merged** (`#17`) |
+| PR-4 | Pure-Rattle Mach-O `MH_OBJECT` writer, `arm64_baseline` codegen, and `/usr/bin/ld` link | **Merged** (`#18`, `#19`, `#20`, `#21`) |
+| PR-5 | Darwin `libSystem` runtime emitter (all 15 ops) & `arm64_baseline` unification | **Merged** (`#22`, `#25`) |
+| PR-6 | Darwin `library/std/` OS/stat/kqueue/errno/NEON helpers & `#![targets(...)]` rollout | **Layouts/helpers merged (`#23`, `#24`, `#25`); `#![targets(...)]` rollout in Wave 2** |
 
-### PR-1: Add `BuildTarget::Aarch64Darwin` to `resolve` and `driver`
+Each PR below is scoped cleanly so it can be tracked and reviewed independently.
+
+### PR-1: Add `BuildTarget::Aarch64Darwin` to `resolve` and `driver` — *Merged (`#16`)*
 - **Files:** `rattle/compiler/resolve/src/collect/options.rt`, `rattle/compiler/resolve/specs/Formats/CollectOptionsBuildTarget.antt`, `rattle/compiler/resolve/proofs/Answers/Collect/Options.antt`, `rattle/compiler/resolve/tests/src/errors.rt`, `rattle/compiler/driver/src/outputs.rt`.
 - **Goal:** Recognize `"aarch64-apple-darwin"` in `#![targets(...)]`, serialize it in crate interfaces with passing AnTT proofs, and thread an active target through `driver::Session` (defaulting to `X64Linux`).
 - **Acceptance:** Existing x86-64 Linux tests pass unchanged; unit test verifies `BuildTarget::Aarch64Darwin` parsing, sorting, encoding/decoding, and `UnsupportedTarget` diagnostics.
 
-### PR-2: Mach-O `LC_UUID` Build-ID Support in `antt`
-- **Files:** `antt/crates/antt-elab/src/artifact.rs` (lines 451–545 + new unit tests).
-- **Goal:** Enable `antt`'s incremental artifact cache on macOS Apple Silicon by reading `LC_UUID` (`0x1b`) from the running Mach-O binary via `std::env::current_exe()`.
-- **Acceptance:** `antt check` on macOS reports `build_is_identified() == true` and reuses cached artifacts on warm runs; unit test validates valid and malformed Mach-O headers.
+### PR-2: Mach-O `LC_UUID` Build-ID Support in `antt` — *Wave 2 in flight*
+- **Files:** `antt/crates/antt-process-sys/src/lib.rs`, `antt/crates/antt-elab/Cargo.toml`, `antt/crates/antt-elab/src/artifact.rs`.
+- **Goal:** Enable `antt`'s incremental artifact cache on macOS Apple Silicon by reading `LC_UUID` (`0x1b`) directly from `dyld`'s in-memory `mach_header_64` via `_dyld_get_image_header(0)` (replacing `std::env::current_exe()` on disk).
+- **Acceptance:** `antt check` on macOS reports `build_is_identified() == true` and reuses cached artifacts on warm runs; unit tests validate valid/malformed Mach-O slices and the live `dyld` header while preserving `#![forbid(unsafe_code)]` in `antt-elab`.
 
-### PR-3: Generalize `object` Relocations & Parameterize `PAGE_SIZE`
+### PR-3: Generalize `object` Relocations & Parameterize `PAGE_SIZE` — *Merged (`#17`)*
 - **Files:** `rattle/compiler/backend/object/src/relocation.rt`, `rattle/compiler/backend/link/src/section.rt`, `rattle/compiler/backend/runtime/src/pages.rt`, `rattle/compiler/backend/runtime/src/launch.rt`.
 - **Goal:** Add target-neutral or AArch64 relocation variants (`Branch26`, `Page21`, `PageOff12`) alongside existing x86-64 `Field` variants, and parameterize page size/shift (`4096`/`12` for Linux x86-64, `16384`/`14` for Apple Silicon Darwin).
 - **Acceptance:** Zero behavior change on `x86_64-linux`; unit tests cover 16 KiB rounding and `ARM64_RELOC_*` encoding/decoding.
 
-### PR-4: Pure-Rattle Mach-O `MH_OBJECT` Emitter & `/usr/bin/ld` Driver Integration
+### PR-4: Pure-Rattle Mach-O `MH_OBJECT` Emitter & `/usr/bin/ld` Driver Integration — *Merged (`#18`–`#21`)*
 - **Files:** New `rattle/compiler/backend/object/src/macho.rt` (or `backend/link/src/macho.rt`), `rattle/compiler/backend/codegen/src/program.rt` (wiring `Starter::Libc` for Darwin).
 - **Goal:** Emit valid 64-bit relocatable Mach-O `.o` files (`__TEXT,__text`, `__TEXT,__cstring`, `__DATA`, `LC_BUILD_VERSION`, `LC_SYMTAB`, leading `_` symbols) and link them via `/usr/bin/ld -arch arm64 -lSystem -syslibroot "$(xcrun --show-sdk-path)" -platform_version macos 15.0 15.0`.
-- **Acceptance:** End-to-end smoke test compiles a Rattle program to `.o`, links natively on macOS, passes `file`/`otool -hv`/`nm`, and runs directly on Apple Silicon.
+- **Acceptance:** End-to-end smoke test compiles a Rattle program to `.o`, links natively on macOS, passes the §3.2.1 Apple Silicon verification gate, and runs directly on Apple Silicon.
 
-### PR-5: Darwin `libSystem` Runtime Backend (`runtime/darwin`)
+### PR-5: Darwin `libSystem` Runtime Backend (`runtime/darwin`) — *Merged (`#22`, `#25`)*
 - **Files:** New `rattle/compiler/backend/runtime/src/darwin/` module replacing `linux.rt` and `vdso.rt` when targeting `Aarch64Darwin`.
 - **Goal:** Implement all 15 runtime operations from `linux.rt` on top of stable `libSystem.B.dylib` APIs (16 KiB `mmap`/`munmap`, `pthread_create`/`pthread_exit`, `os_unfair_lock`/`pthread_cond` wait/wake, `clock_gettime`/`mach_absolute_time`, `getrlimit`, `sysctlbyname`, `sigaction`, `_write` panic report, `__exit`, `x28` TLS delta, `x18` strictly untouched, 16-byte `sp` alignment).
 - **Acceptance:** Multi-threaded spawn/join, allocation/unmap, timeout wait/wake, and panic reporting tests pass natively on Apple Silicon.
 
-### PR-6: Port `library/std/` OS Layer & Enable `#![targets("x86_64-linux", "aarch64-apple-darwin")]`
+### PR-6: Port `library/std/` OS Layer & Enable `#![targets("x86_64-linux", "aarch64-apple-darwin")]` — *Layouts/helpers merged (`#23`–`#25`); Wave 2 in flight*
 - **Files:** `rattle/library/std/src/os/` (new `darwin.rt`), `rattle/library/std/src/fs/status.rt`, `rattle/library/std/src/fs/file/calls.rt`, `rattle/library/std/src/collections/hash_table/window.rt`, plus bottom-up `#![targets(...)]` updates across target-independent `rattle/compiler/` crates.
 - **Goal:** Add Darwin 144-byte `struct stat` decoding, `___error()`-based `errno`, `kqueue`/`kevent` event loop, NEON lowering for `window.rt`, and non-variadic wrappers for `openat`/`fcntl`/`ioctl`.
 - **Acceptance:** `std` file I/O, directory traversal, sockets, clocks, `HashMap`, and threads run natively on macOS Apple Silicon without Docker or VMs.

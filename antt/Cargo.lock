@@ -80,6 +80,7 @@ dependencies = [
  "antt-ide",
  "antt-judge",
  "antt-matches",
+ "antt-process-sys",
  "antt-proved",
  "antt-refiner",
  "antt-tactics",

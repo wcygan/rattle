@@ -102,3 +102,51 @@ pub fn pid_alive(pid: u32) -> bool {
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+/// The main executable's in-memory `mach_header_64` and its load commands (`32 + sizeofcmds`
+/// bytes), as mapped by `dyld` when the process started.
+///
+/// Reading from `dyld`'s loaded header instead of opening `std::env::current_exe()` on disk
+/// eliminates the rebuild-while-running race where another file has been placed at the original
+/// executable path. Returns `None` if `dyld` reports no image, if the header is not a 64-bit
+/// little-endian Mach-O header (`MH_MAGIC_64`), or if `sizeofcmds` exceeds 1 MiB.
+#[cfg(target_os = "macos")]
+pub fn loaded_mach_header() -> Option<&'static [u8]> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const HEADER_BYTES: usize = 32;
+    const MAX_CMDS_BYTES: u32 = 1 << 20;
+
+    unsafe extern "C" {
+        fn _dyld_get_image_header(image_index: u32) -> *const u8;
+    }
+
+    // SAFETY: `_dyld_get_image_header(0)` is a read-only libSystem/dyld query taking a plain
+    // integer index. For index 0 it returns either null or a pointer to the main executable's
+    // mapped `mach_header`, which remains mapped for the entire lifetime of the process.
+    let header_ptr = unsafe { _dyld_get_image_header(0) };
+    if header_ptr.is_null() {
+        return None;
+    }
+
+    // SAFETY: On macOS, a non-null pointer from `_dyld_get_image_header(0)` points to a mapped
+    // Mach-O header in memory (at least 32 bytes for `mach_header_64`; we read only bytes `0..24`
+    // after verifying `MH_MAGIC_64`). `u8` has alignment 1, and image 0 is never unloaded, so the
+    // slice is valid for `'static` and is never mutated.
+    let header = unsafe { std::slice::from_raw_parts(header_ptr, HEADER_BYTES) };
+    let magic = u32::from_le_bytes(header[0..4].try_into().ok()?);
+    if magic != MH_MAGIC_64 {
+        return None;
+    }
+    let sizeofcmds = u32::from_le_bytes(header[20..24].try_into().ok()?);
+    if sizeofcmds > MAX_CMDS_BYTES {
+        return None;
+    }
+    let total_len = HEADER_BYTES.checked_add(sizeofcmds as usize)?;
+
+    // SAFETY: `magic == MH_MAGIC_64` confirms a 64-bit little-endian Mach-O header whose
+    // `sizeofcmds` load-command bytes immediately follow the 32-byte header in the same read-only
+    // `dyld` mapping. We bounded `sizeofcmds <= 1 << 20` and checked `total_len` for overflow.
+    // Because image 0 stays mapped and immutable for the lifetime of the process and `u8` has
+    // alignment 1, returning `&'static [u8]` is sound.
+    Some(unsafe { std::slice::from_raw_parts(header_ptr, total_len) })
+}

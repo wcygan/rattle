@@ -463,51 +463,46 @@ fn linker_build_id() -> Result<String, String> {
 }
 
 /// The running executable's linker UUID, in lowercase hex: the `LC_UUID` load command that `ld64`
-/// writes into every 64-bit little-endian Mach-O executable ([`macho_uuid_of`]). Located via
-/// `std::env::current_exe()` (backed by `_NSGetExecutablePath` on Darwin).
+/// writes into every 64-bit little-endian Mach-O executable ([`macho_uuid_from_bytes`]). Read
+/// directly from `dyld`'s in-memory `mach_header_64` via [`antt_process_sys::loaded_mach_header`]
+/// so rebuilding the binary on disk while this process is running cannot change or break the read.
 #[cfg(target_os = "macos")]
 fn linker_build_id() -> Result<String, String> {
-    let path = std::env::current_exe()
-        .map_err(|e| format!("it cannot find its own executable to read the build id: {e}"))?;
-    let mut exe = std::fs::File::open(&path).map_err(|e| {
-        format!(
-            "it cannot open its own executable to read the build id ({}: {e})",
-            path.display()
-        )
+    let header = antt_process_sys::loaded_mach_header().ok_or_else(|| {
+        "its executable header could not be read from dyld as a 64-bit little-endian Mach-O image"
+            .to_string()
     })?;
-    macho_uuid_of(&mut exe).ok_or_else(|| {
+    macho_uuid_from_bytes(header).ok_or_else(|| {
         "its executable has no LC_UUID that antt can read, which is the one ld64 writes into a 64-bit little-endian Mach-O file".to_string()
     })
 }
 
-/// The `LC_UUID` of a 64-bit little-endian Mach-O file, in 32 lowercase hex characters; `None` for
-/// any other file, for one linked without `LC_UUID`, and for one whose header or load commands do
-/// not hold together.
+/// The `LC_UUID` of a 64-bit little-endian Mach-O header and load-commands slice, in 32 lowercase
+/// hex characters; `None` for any other bytes, for one linked without `LC_UUID`, and for one whose
+/// header or load commands do not hold together.
 #[cfg(any(target_os = "macos", test))]
-fn macho_uuid_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
-    use std::io::SeekFrom;
+fn macho_uuid_from_bytes(bytes: &[u8]) -> Option<String> {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const HEADER_BYTES: usize = 32;
     const LC_UUID: u32 = 0x1b;
     const MAX_CMDS_BYTES: u32 = 1 << 20;
     let u32_at =
         |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
-    let mut head = [0u8; 32];
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_exact(&mut head).ok()?;
-    if u32_at(&head, 0)? != MH_MAGIC_64 {
+    let head = bytes.get(..HEADER_BYTES)?;
+    if u32_at(head, 0)? != MH_MAGIC_64 {
         return None;
     }
-    let ncmds = u32_at(&head, 16)?;
-    let sizeofcmds = u32_at(&head, 20)?;
+    let ncmds = u32_at(head, 16)?;
+    let sizeofcmds = u32_at(head, 20)?;
     if sizeofcmds > MAX_CMDS_BYTES {
         return None;
     }
-    let mut cmds = vec![0u8; sizeofcmds as usize];
-    file.read_exact(&mut cmds).ok()?;
+    let cmds_end = HEADER_BYTES.checked_add(sizeofcmds as usize)?;
+    let cmds = bytes.get(HEADER_BYTES..cmds_end)?;
     let mut offset = 0usize;
     for _ in 0..ncmds {
-        let cmd = u32_at(&cmds, offset)?;
-        let cmdsize = u32_at(&cmds, offset + 4)? as usize;
+        let cmd = u32_at(cmds, offset)?;
+        let cmdsize = u32_at(cmds, offset + 4)? as usize;
         if cmdsize < 8 {
             return None;
         }
@@ -522,6 +517,27 @@ fn macho_uuid_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<Stri
         offset = end;
     }
     None
+}
+
+/// The `LC_UUID` of a 64-bit little-endian Mach-O file, in 32 lowercase hex characters; `None` for
+/// any other file, for one linked without `LC_UUID`, and for one whose header or load commands do
+/// not hold together.
+#[cfg(test)]
+fn macho_uuid_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
+    use std::io::SeekFrom;
+    const MAX_CMDS_BYTES: u32 = 1 << 20;
+    let mut head = [0u8; 32];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let sizeofcmds = u32::from_le_bytes(head[20..24].try_into().ok()?);
+    if sizeofcmds > MAX_CMDS_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(32 + sizeofcmds as usize);
+    buf.extend_from_slice(&head);
+    buf.resize(32 + sizeofcmds as usize, 0);
+    file.read_exact(&mut buf[32..]).ok()?;
+    macho_uuid_from_bytes(&buf)
 }
 
 /// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
@@ -6637,7 +6653,9 @@ mod header_tests {
             None
         );
         let valid = build_macho(MH_MAGIC_64, 1, one.len() as u32, &one);
+        assert_eq!(macho_uuid_from_bytes(&valid).as_deref(), Some(expected));
         for cut in [0, 16, 31, 32, valid.len() - 1] {
+            assert_eq!(macho_uuid_from_bytes(&valid[..cut]), None, "slice {cut}");
             assert_eq!(read(valid[..cut].to_vec()), None, "{cut}");
         }
 
@@ -6648,6 +6666,21 @@ mod header_tests {
             read(build_macho(MH_MAGIC_64, 1, overrun.len() as u32, &overrun)),
             None
         );
+    }
+
+    /// On macOS, `build_is_identified()` succeeds directly from `dyld`'s in-memory
+    /// `mach_header_64` without opening the executable on disk.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_loaded_mach_header_identifies_the_build_on_macos() {
+        let header = antt_process_sys::loaded_mach_header()
+            .expect("dyld must expose a valid 64-bit Mach-O header for image 0");
+        assert!(header.len() >= 32);
+        let uuid = macho_uuid_from_bytes(header)
+            .expect("the running macOS test binary must carry an LC_UUID");
+        assert_eq!(uuid.len(), 32);
+        assert!(uuid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(build_is_identified());
     }
 
     /// The build's stamp joins a hash of the sources with the executable's build id, and
@@ -6672,7 +6705,7 @@ mod header_tests {
         assert!(kernel_id().ends_with(stamp.as_str()));
         assert_eq!(
             SOURCE_STAMP_CRATES,
-            "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
+            "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-process-sys,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
             "the crates build.rs hashed: this crate and its workspace dependencies, transitively, by the manifests"
         );
     }
