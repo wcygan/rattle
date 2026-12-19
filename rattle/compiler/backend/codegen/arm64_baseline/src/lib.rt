@@ -17,6 +17,7 @@
 
 pub mod atomics;
 pub mod floats;
+pub mod generic;
 pub mod layout;
 mod lower;
 pub mod macho_full;
