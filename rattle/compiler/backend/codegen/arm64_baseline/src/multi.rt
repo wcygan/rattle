@@ -1,0 +1,386 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Multi-crate compilation context and deterministic cross-crate symbol mangling.
+//!
+//! Every Rattle item is mapped deterministically to a Mach-O symbol using its 64-bit
+//! [`ItemId`]:
+//! - Functions: `_rt_<16-lowercase-hex>` (except the entry point: `_main` or `_rattle_main`)
+//! - Statics:   `_rt_static_<16-lowercase-hex>`
+//! - Vtables:   `_rt_vtable_<16-lowercase-hex>`
+//!
+//! When compiling multiple `.rtb` bundles together (`compile_multi_to_macho`), all functions,
+//! type layouts, and statics are merged and resolved in-object. When compiling a single library
+//! `.rtb` separately, calls to functions defined in another crate emit Mach-O external
+//! relocations to `_rt_<16-lowercase-hex>` so `/usr/bin/ld` links them cleanly.
+
+use base::ItemId;
+use mir::{Constant, Declaration, IntTy, Static, Term, Ty};
+use mir_library::{Bodies, Declared, Defined};
+use std::collections::HashMap;
+
+use crate::layout::{TypeRegistry, align_up_u64, ty_layout};
+use crate::macho_full::{FullReloc, FullRelocKind};
+
+/// Deterministic Mach-O symbol name for a Rattle function: `_rt_<16-lowercase-hex>`.
+pub fn mangle_fn_symbol(id: ItemId) -> String {
+    format!("_rt_{:016x}", id.to_bits())
+}
+
+/// Deterministic Mach-O symbol name for a Rattle static: `_rt_static_<16-lowercase-hex>`.
+pub fn mangle_static_symbol(id: ItemId) -> String {
+    format!("_rt_static_{:016x}", id.to_bits())
+}
+
+/// Deterministic Mach-O symbol name for a trait witness/vtable: `_rt_vtable_<16-lowercase-hex>`.
+pub fn mangle_vtable_symbol(id: ItemId) -> String {
+    format!("_rt_vtable_{:016x}", id.to_bits())
+}
+
+/// Target Mach-O section for a lowered `Declaration::Static`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticSection {
+    /// NUL-terminated `[u8; N]` byte literal in `__TEXT,__cstring`.
+    Cstring,
+    /// Read-only static data in `__TEXT,__const`.
+    Const,
+    /// Writable initialized static data in `__DATA,__data`.
+    Data,
+    /// Writable zero-initialized static data in `__DATA,__bss` (`S_ZEROFILL`).
+    Bss,
+}
+
+/// Unresolved 64-bit pointer relocation inside `__TEXT,__const` or `__DATA,__data`.
+#[derive(Drop)]
+pub struct StaticPtrReloc {
+    pub offset: u32,
+    pub target_sym: String,
+    pub in_data: bool,
+}
+
+/// Placed static metadata inside the emitted object.
+#[derive(Drop)]
+pub struct PlacedStatic {
+    pub id: ItemId,
+    pub sym_name: String,
+    pub section: StaticSection,
+    pub sect_offset: u64,
+    pub byte_len: u64,
+}
+
+/// Collected and laid-out static sections across one or more `.rtb` bundles.
+#[derive(Drop)]
+pub struct StaticPool {
+    pub by_id: HashMap<ItemId, usize>,
+    pub entries: Vec<PlacedStatic>,
+    pub cstring: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss_size: u64,
+    pub ptr_relocs: Vec<StaticPtrReloc>,
+}
+
+impl StaticPool {
+    pub fn new() -> Self {
+        StaticPool {
+            by_id: HashMap::new(),
+            entries: Vec::new(),
+            cstring: Vec::new(),
+            rodata: Vec::new(),
+            data: Vec::new(),
+            bss_size: 0,
+            ptr_relocs: Vec::new(),
+        }
+    }
+
+    pub fn lookup(&self, id: &ItemId) -> Option<&PlacedStatic> {
+        let idx = self.by_id.get(id).copied()?;
+        self.entries.get(idx)
+    }
+
+    /// Collects all `Declaration::Static` entries from a slice of declarations.
+    pub fn collect_declarations(
+        &mut self,
+        declarations: &[Declared],
+        registry: &TypeRegistry,
+    ) -> Result<(), String> {
+        for decl in declarations {
+            let Declaration::Static(st) = decl.declaration.get() else {
+                continue;
+            };
+            if self.by_id.contains_key(&st.id) {
+                continue;
+            }
+            self.add_static(&st, registry)?;
+        }
+        Ok(())
+    }
+
+    fn add_static(&mut self, st: &Static<'_>, registry: &TypeRegistry) -> Result<(), String> {
+        let terms: Vec<Term<'_>> = st.terms.clone().collect();
+        let sym_name = mangle_static_symbol(st.id);
+
+        // Fast path: read-only `[u8; N]` literals go into `__TEXT,__cstring` (NUL-terminated).
+        if !st.writable {
+            if let Ty::Term(term_idx) = st.ty {
+                if let Some(Term::FixedArray(Ty::Int(IntTy::U8), expected_len)) =
+                    terms.get(term_idx as usize)
+                {
+                    if let Ok(bytes) = extract_byte_array(&st.initial, *expected_len) {
+                        let offset = self.cstring.len() as u64;
+                        self.cstring.extend_from_slice(&bytes);
+                        self.cstring.push(0);
+                        let idx = self.entries.len();
+                        self.entries.push(PlacedStatic {
+                            id: st.id,
+                            sym_name,
+                            section: StaticSection::Cstring,
+                            sect_offset: offset,
+                            byte_len: *expected_len,
+                        });
+                        self.by_id.insert(st.id, idx);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // General path: serialize constant bytes + pointer fixups.
+        let layout = ty_layout(st.ty, &terms, registry);
+        let align = (layout.align as u64).max(1).min(16);
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut relocs: Vec<(u32, String)> = Vec::new();
+        encode_constant(&st.initial, st.ty, &terms, registry, &mut bytes, &mut relocs);
+
+        // Pad to at least the type's declared size if constant encoding produced fewer bytes.
+        let target_len = (layout.size as usize).max(bytes.len());
+        while bytes.len() < target_len {
+            bytes.push(0);
+        }
+
+        let all_zero = relocs.is_empty() && is_all_zero(&bytes);
+
+        let (section, sect_offset) = if st.writable && all_zero {
+            let off = align_up_u64(self.bss_size, align);
+            self.bss_size = off.wrapping_add(bytes.len() as u64);
+            (StaticSection::Bss, off)
+        } else if st.writable {
+            let aligned = align_up_u64(self.data.len() as u64, align) as usize;
+            while self.data.len() < aligned {
+                self.data.push(0);
+            }
+            let off = self.data.len() as u64;
+            self.data.extend_from_slice(&bytes);
+            for (rel_off, target_sym) in relocs {
+                self.ptr_relocs.push(StaticPtrReloc {
+                    offset: (off as u32).wrapping_add(rel_off),
+                    target_sym,
+                    in_data: true,
+                });
+            }
+            (StaticSection::Data, off)
+        } else {
+            let aligned = align_up_u64(self.rodata.len() as u64, align) as usize;
+            while self.rodata.len() < aligned {
+                self.rodata.push(0);
+            }
+            let off = self.rodata.len() as u64;
+            self.rodata.extend_from_slice(&bytes);
+            for (rel_off, target_sym) in relocs {
+                self.ptr_relocs.push(StaticPtrReloc {
+                    offset: (off as u32).wrapping_add(rel_off),
+                    target_sym,
+                    in_data: false,
+                });
+            }
+            (StaticSection::Const, off)
+        };
+
+        let idx = self.entries.len();
+        self.entries.push(PlacedStatic {
+            id: st.id,
+            sym_name,
+            section,
+            sect_offset,
+            byte_len: bytes.len() as u64,
+        });
+        self.by_id.insert(st.id, idx);
+        Ok(())
+    }
+}
+
+/// Converts deferred [`StaticPtrReloc`] entries into section-local [`FullReloc`]s after
+/// interning target symbols.
+pub fn resolve_static_relocs(
+    ptr_relocs: &[StaticPtrReloc],
+    intern_sym: &mut dyn FnMut(&str) -> u32,
+) -> (Vec<FullReloc>, Vec<FullReloc>) {
+    let mut rodata_relocs = Vec::new();
+    let mut data_relocs = Vec::new();
+    for pr in ptr_relocs {
+        let sym_index = intern_sym(pr.target_sym.as_str());
+        let reloc = FullReloc {
+            offset: pr.offset,
+            sym_index,
+            kind: FullRelocKind::Unsigned64,
+        };
+        if pr.in_data {
+            data_relocs.push(reloc);
+        } else {
+            rodata_relocs.push(reloc);
+        }
+    }
+    (rodata_relocs, data_relocs)
+}
+
+/// Collects all defined functions across multiple `.rtb` bundles, deduplicating by `ItemId`.
+pub fn merge_functions<'a>(bundles: &'a [&Bodies]) -> Vec<&'a Defined> {
+    let mut seen: HashMap<ItemId, usize> = HashMap::new();
+    let mut merged: Vec<&'a Defined> = Vec::new();
+    for b in bundles {
+        for def in b.functions() {
+            if let Some(&idx) = seen.get(&def.id) {
+                // Prefer a definition that carries a MIR body over a bodyless stub.
+                if merged[idx].source.is_none() && def.source.is_some() {
+                    merged[idx] = def;
+                }
+            } else {
+                let idx = merged.len();
+                seen.insert(def.id, idx);
+                merged.push(def);
+            }
+        }
+    }
+    merged
+}
+
+/// Builds a shared [`TypeRegistry`] and [`StaticPool`] across multiple `.rtb` bundles.
+pub fn merge_declarations(bundles: &[&Bodies]) -> Result<(TypeRegistry, StaticPool), String> {
+    let mut registry = TypeRegistry::new();
+    for b in bundles {
+        registry.register_declarations(b.declarations());
+    }
+    let mut statics = StaticPool::new();
+    for b in bundles {
+        statics.collect_declarations(b.declarations(), &registry)?;
+    }
+    Ok((registry, statics))
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn encode_constant(
+    constant: &Constant<'_>,
+    ty: Ty,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    out: &mut Vec<u8>,
+    relocs: &mut Vec<(u32, String)>,
+) {
+    match constant {
+        Constant::Scalar(scalar_ty, bits) => {
+            let sz = ty_layout(*scalar_ty, terms, registry).size;
+            match sz {
+                0 => {}
+                1 => out.push(*bits as u8),
+                2 => out.extend_from_slice(&(*bits as u16).to_le_bytes()),
+                4 => out.extend_from_slice(&(*bits as u32).to_le_bytes()),
+                8 => out.extend_from_slice(&(*bits as u64).to_le_bytes()),
+                16 => out.extend_from_slice(&bits.to_le_bytes()),
+                _ => out.extend_from_slice(&(*bits as u64).to_le_bytes()),
+            }
+        }
+        Constant::Function(id, _) => {
+            let off = out.len() as u32;
+            out.extend_from_slice(&0u64.to_le_bytes());
+            relocs.push((off, mangle_fn_symbol(*id)));
+        }
+        Constant::Static(id, addend) => {
+            let off = out.len() as u32;
+            out.extend_from_slice(&addend.to_le_bytes());
+            relocs.push((off, mangle_static_symbol(*id)));
+        }
+        Constant::Table(term_idx) => {
+            let off = out.len() as u32;
+            out.extend_from_slice(&0u64.to_le_bytes());
+            // Use deterministic synthetic name for witness table terms.
+            relocs.push((off, format!("_rt_table_{term_idx}")));
+        }
+        Constant::Aggregate(_, _variant, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                out.extend_from_slice(raw_bytes);
+            } else {
+                for item in fields.clone() {
+                    encode_constant(&item, ty, terms, registry, out, relocs);
+                }
+            }
+        }
+        Constant::Repeat(elem_ty, count, repeated) => {
+            let elem = repeated.get();
+            let mut i = 0u64;
+            while i < *count {
+                encode_constant(&elem, *elem_ty, terms, registry, out, relocs);
+                i += 1;
+            }
+        }
+    }
+}
+
+pub fn extract_byte_array(constant: &Constant<'_>, expected_len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    match constant {
+        Constant::Aggregate(_, _, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                bytes.extend_from_slice(raw_bytes);
+            } else {
+                for item in fields.clone() {
+                    match item {
+                        Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                            bytes.push(bits as u8);
+                        }
+                        _ => {
+                            return Err(
+                                "unsupported non-u8 element inside static byte-array literal"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Constant::Repeat(_, count, element) => match element.get() {
+            Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                let mut n = 0;
+                while n < *count {
+                    bytes.push(bits as u8);
+                    n += 1;
+                }
+            }
+            _ => {
+                return Err(
+                    "unsupported non-u8 repeat element in static byte-array literal".to_string(),
+                );
+            }
+        },
+        _ => {
+            return Err("unsupported static initializer for `[u8; N]` literal".to_string());
+        }
+    }
+
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "static byte-array length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}

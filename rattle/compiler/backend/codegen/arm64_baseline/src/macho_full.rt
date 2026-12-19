@@ -1,0 +1,591 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Full multi-section Mach-O 64-bit `MH_OBJECT` emitter for Apple Silicon (`CPU_TYPE_ARM64`).
+//!
+//! Supports:
+//! - `__TEXT,__text` (executable code, 4-byte aligned, `Branch26`/`Page21`/`PageOff12` relocs)
+//! - `__TEXT,__cstring` (optional NUL-terminated strings, 1-byte aligned, `S_CSTRING_LITERALS`)
+//! - `__TEXT,__const` (optional read-only statics/vtables/bytes, 8-byte aligned, `Unsigned64` relocs)
+//! - `__DATA,__data` (optional writable initialized statics, 8-byte aligned, `Unsigned64` relocs)
+//! - `__DATA,__bss` (optional zero-initialized writable statics, 8-byte aligned, `S_ZEROFILL`)
+//!
+//! Uses a logical [`SectionKind`] so section numbers (`n_sect`, 1-based) are assigned
+//! automatically regardless of which optional sections are non-empty.
+
+use object::Arm64Reloc;
+use object::macho::{CPU_SUBTYPE_ARM64_ALL, CPU_TYPE_ARM64, MH_MAGIC_64, MH_OBJECT, align_up};
+
+const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x0000_2000;
+
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB: u32 = 0x02;
+const LC_BUILD_VERSION: u32 = 0x32;
+
+const VM_PROT_ALL: u32 = 7;
+
+const S_REGULAR: u32 = 0x0;
+const S_ZEROFILL: u32 = 0x1;
+const S_CSTRING_LITERALS: u32 = 0x2;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+const PLATFORM_MACOS: u32 = 1;
+const MACOS_14_0: u32 = 0x000e_0000;
+
+const N_EXT: u8 = 0x01;
+const N_UNDF: u8 = 0x00;
+const N_SECT: u8 = 0x0e;
+
+const HEADER_SIZE: usize = 32;
+const SEGMENT_CMD_SIZE: usize = 72;
+const SECTION_SIZE: usize = 80;
+const BUILD_VERSION_CMD_SIZE: usize = 24;
+const SYMTAB_CMD_SIZE: usize = 24;
+const RELOC_SIZE: usize = 8;
+const NLIST64_SIZE: usize = 16;
+
+/// Logical section identifier mapped to a 1-based Mach-O `n_sect` at emit time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionKind {
+    Undef,
+    Text,
+    Cstring,
+    Const,
+    Data,
+    Bss,
+}
+
+/// Relocation kind including `ARM64_RELOC_UNSIGNED` (64-bit pointer fixup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullRelocKind {
+    Branch26,
+    Page21,
+    PageOff12,
+    /// `ARM64_RELOC_UNSIGNED` (`r_type = 0`, `r_pcrel = 0`, `r_length = 3` (8 bytes), `r_extern = 1`).
+    Unsigned64,
+}
+
+impl FullRelocKind {
+    pub fn from_arm64(k: Arm64Reloc) -> Self {
+        match k {
+            Arm64Reloc::Branch26 => FullRelocKind::Branch26,
+            Arm64Reloc::Page21 => FullRelocKind::Page21,
+            Arm64Reloc::PageOff12 => FullRelocKind::PageOff12,
+        }
+    }
+
+    fn encode_word(self, sym_index: u32) -> u32 {
+        let (r_type, pcrel, r_length): (u32, u32, u32) = match self {
+            FullRelocKind::Unsigned64 => (0, 0, 3),
+            FullRelocKind::Branch26 => (2, 1, 2),
+            FullRelocKind::Page21 => (3, 1, 2),
+            FullRelocKind::PageOff12 => (4, 0, 2),
+        };
+        (sym_index & 0x00ff_ffff)
+            | (pcrel << 24)
+            | (r_length << 25)
+            | (1u32 << 27) // r_extern = 1
+            | (r_type << 28)
+    }
+}
+
+/// Relocation entry targeting a symbol index within a specific section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FullReloc {
+    /// Byte offset relative to the start of the section containing the relocation.
+    pub offset: u32,
+    /// Index into the object's symbol table.
+    pub sym_index: u32,
+    pub kind: FullRelocKind,
+}
+
+/// Symbol entry using logical [`SectionKind`] and a section-relative offset.
+#[derive(Drop)]
+pub struct FullSymbol {
+    pub name: String,
+    pub section: SectionKind,
+    pub external: bool,
+    /// Byte offset within `section` (0 for `Undef`). Converted to `LC_SEGMENT_64` VM offset on emit.
+    pub sect_offset: u64,
+}
+
+impl FullSymbol {
+    pub fn ext_text(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Text,
+            external: true,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn ext_const(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Const,
+            external: true,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn ext_data(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Data,
+            external: true,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn ext_bss(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Bss,
+            external: true,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn local_cstring(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Cstring,
+            external: false,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn local_const(name: String, offset: u64) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Const,
+            external: false,
+            sect_offset: offset,
+        }
+    }
+
+    pub fn ext_undef(name: String) -> Self {
+        FullSymbol {
+            name,
+            section: SectionKind::Undef,
+            external: true,
+            sect_offset: 0,
+        }
+    }
+}
+
+/// Container for all sections and relocations emitted into a single `MH_OBJECT`.
+#[derive(Drop)]
+pub struct FullMachoObject {
+    pub text: Vec<u8>,
+    pub cstring: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss_size: u64,
+    pub text_relocs: Vec<FullReloc>,
+    pub rodata_relocs: Vec<FullReloc>,
+    pub data_relocs: Vec<FullReloc>,
+    pub symbols: Vec<FullSymbol>,
+}
+
+impl FullMachoObject {
+    pub fn build(&self) -> Result<Vec<u8>, String> {
+        let has_cstring = !self.cstring.is_empty();
+        let has_const = !self.rodata.is_empty();
+        let has_data = !self.data.is_empty();
+        let has_bss = self.bss_size > 0;
+
+        let mut next_sect: u8 = 1;
+        let text_sect = next_sect;
+        next_sect += 1;
+
+        let cstring_sect = if has_cstring {
+            let s = next_sect;
+            next_sect += 1;
+            s
+        } else {
+            0
+        };
+        let const_sect = if has_const {
+            let s = next_sect;
+            next_sect += 1;
+            s
+        } else {
+            0
+        };
+        let data_sect = if has_data {
+            let s = next_sect;
+            next_sect += 1;
+            s
+        } else {
+            0
+        };
+        let bss_sect = if has_bss {
+            let s = next_sect;
+            next_sect += 1;
+            s
+        } else {
+            0
+        };
+        let nsects = (next_sect - 1) as usize;
+
+        let seg_cmdsize = SEGMENT_CMD_SIZE.wrapping_add(SECTION_SIZE.wrapping_mul(nsects));
+        let sizeofcmds = seg_cmdsize
+            .wrapping_add(BUILD_VERSION_CMD_SIZE)
+            .wrapping_add(SYMTAB_CMD_SIZE);
+        let ncmds = 3u32;
+
+        let text_offset = HEADER_SIZE.wrapping_add(sizeofcmds);
+        let mut file_cursor = text_offset.wrapping_add(self.text.len());
+        let text_addr = 0u64;
+
+        let cstring_offset = file_cursor;
+        let cstring_addr = (cstring_offset.wrapping_sub(text_offset)) as u64;
+        if has_cstring {
+            file_cursor = cstring_offset.wrapping_add(self.cstring.len());
+        }
+
+        let const_offset = if has_const {
+            let aligned = align_up(file_cursor, 8);
+            file_cursor = aligned.wrapping_add(self.rodata.len());
+            aligned
+        } else {
+            file_cursor
+        };
+        let const_addr = (const_offset.wrapping_sub(text_offset)) as u64;
+
+        let data_offset = if has_data {
+            let aligned = align_up(file_cursor, 8);
+            file_cursor = aligned.wrapping_add(self.data.len());
+            aligned
+        } else {
+            file_cursor
+        };
+        let data_addr = (data_offset.wrapping_sub(text_offset)) as u64;
+
+        let file_seg_end = file_cursor;
+        let filesize = file_seg_end.wrapping_sub(text_offset) as u64;
+        let bss_addr = align_up(filesize as usize, 8) as u64;
+        let vmsize = if has_bss {
+            bss_addr.wrapping_add(self.bss_size)
+        } else {
+            filesize
+        };
+
+        // Per-section relocation tables
+        let mut reloc_cursor = align_up(file_seg_end, 4);
+
+        let text_reloff = if self.text_relocs.is_empty() {
+            0usize
+        } else {
+            let off = reloc_cursor;
+            reloc_cursor = reloc_cursor.wrapping_add(self.text_relocs.len().wrapping_mul(RELOC_SIZE));
+            off
+        };
+        let const_reloff = if has_const && !self.rodata_relocs.is_empty() {
+            let off = reloc_cursor;
+            reloc_cursor = reloc_cursor.wrapping_add(self.rodata_relocs.len().wrapping_mul(RELOC_SIZE));
+            off
+        } else {
+            0usize
+        };
+        let data_reloff = if has_data && !self.data_relocs.is_empty() {
+            let off = reloc_cursor;
+            reloc_cursor = reloc_cursor.wrapping_add(self.data_relocs.len().wrapping_mul(RELOC_SIZE));
+            off
+        } else {
+            0usize
+        };
+
+        let symoff = align_up(reloc_cursor, 8);
+        let stroff = symoff.wrapping_add(self.symbols.len().wrapping_mul(NLIST64_SIZE));
+
+        let mut strtab: Vec<u8> = Vec::new();
+        let mut name_offsets: Vec<u32> = Vec::with_capacity(self.symbols.len());
+        strtab.push(0);
+        for sym in &self.symbols {
+            name_offsets.push(try_u32(strtab.len())?);
+            strtab.extend_from_slice(sym.name.as_bytes());
+            strtab.push(0);
+        }
+        let strtab_pad = (8 - (strtab.len() % 8)) % 8;
+        for _ in 0..strtab_pad {
+            strtab.push(0);
+        }
+
+        let mut out = Vec::with_capacity(stroff.wrapping_add(strtab.len()));
+
+        // mach_header_64 (32 bytes)
+        push_u32(&mut out, MH_MAGIC_64);
+        push_u32(&mut out, CPU_TYPE_ARM64);
+        push_u32(&mut out, CPU_SUBTYPE_ARM64_ALL);
+        push_u32(&mut out, MH_OBJECT);
+        push_u32(&mut out, ncmds);
+        push_u32(&mut out, try_u32(sizeofcmds)?);
+        push_u32(&mut out, MH_SUBSECTIONS_VIA_SYMBOLS);
+        push_u32(&mut out, 0);
+
+        // LC_SEGMENT_64
+        push_u32(&mut out, LC_SEGMENT_64);
+        push_u32(&mut out, try_u32(seg_cmdsize)?);
+        push_fixed_str16(&mut out, b"");
+        push_u64(&mut out, 0);
+        push_u64(&mut out, vmsize);
+        push_u64(&mut out, text_offset as u64);
+        push_u64(&mut out, filesize);
+        push_u32(&mut out, VM_PROT_ALL);
+        push_u32(&mut out, VM_PROT_ALL);
+        push_u32(&mut out, try_u32(nsects)?);
+        push_u32(&mut out, 0);
+
+        // Section 1: __TEXT,__text
+        push_section_64(
+            &mut out,
+            b"__text",
+            b"__TEXT",
+            text_addr,
+            self.text.len() as u64,
+            try_u32(text_offset)?,
+            2, // align = 4 bytes
+            try_u32(text_reloff)?,
+            try_u32(self.text_relocs.len())?,
+            S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        );
+
+        // Optional: __TEXT,__cstring
+        if has_cstring {
+            push_section_64(
+                &mut out,
+                b"__cstring",
+                b"__TEXT",
+                cstring_addr,
+                self.cstring.len() as u64,
+                try_u32(cstring_offset)?,
+                0, // align = 1 byte
+                0,
+                0,
+                S_CSTRING_LITERALS,
+            );
+        }
+
+        // Optional: __TEXT,__const
+        if has_const {
+            push_section_64(
+                &mut out,
+                b"__const",
+                b"__TEXT",
+                const_addr,
+                self.rodata.len() as u64,
+                try_u32(const_offset)?,
+                3, // align = 8 bytes
+                try_u32(const_reloff)?,
+                try_u32(self.rodata_relocs.len())?,
+                S_REGULAR,
+            );
+        }
+
+        // Optional: __DATA,__data
+        if has_data {
+            push_section_64(
+                &mut out,
+                b"__data",
+                b"__DATA",
+                data_addr,
+                self.data.len() as u64,
+                try_u32(data_offset)?,
+                3, // align = 8 bytes
+                try_u32(data_reloff)?,
+                try_u32(self.data_relocs.len())?,
+                S_REGULAR,
+            );
+        }
+
+        // Optional: __DATA,__bss (S_ZEROFILL)
+        if has_bss {
+            push_section_64(
+                &mut out,
+                b"__bss",
+                b"__DATA",
+                bss_addr,
+                self.bss_size,
+                0, // fileoff = 0 for S_ZEROFILL
+                3, // align = 8 bytes
+                0,
+                0,
+                S_ZEROFILL,
+            );
+        }
+
+        // LC_BUILD_VERSION
+        push_u32(&mut out, LC_BUILD_VERSION);
+        push_u32(&mut out, BUILD_VERSION_CMD_SIZE as u32);
+        push_u32(&mut out, PLATFORM_MACOS);
+        push_u32(&mut out, MACOS_14_0);
+        push_u32(&mut out, MACOS_14_0);
+        push_u32(&mut out, 0);
+
+        // LC_SYMTAB
+        push_u32(&mut out, LC_SYMTAB);
+        push_u32(&mut out, SYMTAB_CMD_SIZE as u32);
+        push_u32(&mut out, try_u32(symoff)?);
+        push_u32(&mut out, try_u32(self.symbols.len())?);
+        push_u32(&mut out, try_u32(stroff)?);
+        push_u32(&mut out, try_u32(strtab.len())?);
+
+        // Section payloads
+        pad_to(&mut out, text_offset);
+        out.extend_from_slice(&self.text);
+        if has_cstring {
+            pad_to(&mut out, cstring_offset);
+            out.extend_from_slice(&self.cstring);
+        }
+        if has_const {
+            pad_to(&mut out, const_offset);
+            out.extend_from_slice(&self.rodata);
+        }
+        if has_data {
+            pad_to(&mut out, data_offset);
+            out.extend_from_slice(&self.data);
+        }
+
+        // Relocation tables (reverse order per Apple ld convention)
+        if !self.text_relocs.is_empty() {
+            pad_to(&mut out, text_reloff);
+            write_relocs(&mut out, &self.text_relocs);
+        }
+        if has_const && !self.rodata_relocs.is_empty() {
+            pad_to(&mut out, const_reloff);
+            write_relocs(&mut out, &self.rodata_relocs);
+        }
+        if has_data && !self.data_relocs.is_empty() {
+            pad_to(&mut out, data_reloff);
+            write_relocs(&mut out, &self.data_relocs);
+        }
+
+        // Symbol table (nlist_64)
+        pad_to(&mut out, symoff);
+        let mut s = 0usize;
+        while s < self.symbols.len() {
+            let sym = &self.symbols[s];
+            let (n_type, n_sect, n_value) = match sym.section {
+                SectionKind::Undef => (N_EXT | N_UNDF, 0u8, 0u64),
+                SectionKind::Text => (
+                    if sym.external { N_EXT | N_SECT } else { N_SECT },
+                    text_sect,
+                    text_addr.wrapping_add(sym.sect_offset),
+                ),
+                SectionKind::Cstring => (
+                    if sym.external { N_EXT | N_SECT } else { N_SECT },
+                    cstring_sect,
+                    cstring_addr.wrapping_add(sym.sect_offset),
+                ),
+                SectionKind::Const => (
+                    if sym.external { N_EXT | N_SECT } else { N_SECT },
+                    const_sect,
+                    const_addr.wrapping_add(sym.sect_offset),
+                ),
+                SectionKind::Data => (
+                    if sym.external { N_EXT | N_SECT } else { N_SECT },
+                    data_sect,
+                    data_addr.wrapping_add(sym.sect_offset),
+                ),
+                SectionKind::Bss => (
+                    if sym.external { N_EXT | N_SECT } else { N_SECT },
+                    bss_sect,
+                    bss_addr.wrapping_add(sym.sect_offset),
+                ),
+            };
+            push_u32(&mut out, name_offsets[s]);
+            out.push(n_type);
+            out.push(n_sect);
+            push_u16(&mut out, 0);
+            push_u64(&mut out, n_value);
+            s += 1;
+        }
+
+        out.extend_from_slice(&strtab);
+        Ok(out)
+    }
+}
+
+fn write_relocs(out: &mut Vec<u8>, relocs: &[FullReloc]) {
+    let rlen = relocs.len();
+    let mut step = 0usize;
+    while step < rlen {
+        let idx = rlen.wrapping_sub(1).wrapping_sub(step);
+        let r = relocs[idx];
+        push_u32(out, r.offset);
+        push_u32(out, r.kind.encode_word(r.sym_index));
+        step += 1;
+    }
+}
+
+fn push_section_64(
+    out: &mut Vec<u8>,
+    sectname: &[u8],
+    segname: &[u8],
+    addr: u64,
+    size: u64,
+    offset: u32,
+    align_pow2: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+) {
+    push_fixed_str16(out, sectname);
+    push_fixed_str16(out, segname);
+    push_u64(out, addr);
+    push_u64(out, size);
+    push_u32(out, offset);
+    push_u32(out, align_pow2);
+    push_u32(out, reloff);
+    push_u32(out, nreloc);
+    push_u32(out, flags);
+    push_u32(out, 0);
+    push_u32(out, 0);
+    push_u32(out, 0);
+}
+
+fn try_u32(v: usize) -> Result<u32, String> {
+    if v <= u32::MAX as usize {
+        Ok(v as u32)
+    } else {
+        Err("Mach-O object exceeds 32-bit header/table limits".to_string())
+    }
+}
+
+fn push_fixed_str16(out: &mut Vec<u8>, s: &[u8]) {
+    let mut i = 0usize;
+    while i < 16 {
+        if let Some(b) = s.get(i) {
+            out.push(*b);
+        } else {
+            out.push(0);
+        }
+        i += 1;
+    }
+}
+
+fn pad_to(out: &mut Vec<u8>, target_len: usize) {
+    if out.len() < target_len {
+        let missing = target_len.wrapping_sub(out.len());
+        let mut i = 0usize;
+        while i < missing {
+            out.push(0);
+            i += 1;
+        }
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
