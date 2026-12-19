@@ -18,6 +18,12 @@ use std::collections::{HashMap, HashSet};
 const CORE_SLICE_LEN_BITS: u64 = 0x3ac7_e3ad_f1e4_2764;
 // - core::slice::index_range_to(RangeTo<usize>, &[T]) -> &[T]
 const CORE_SLICE_INDEX_RANGE_TO_BITS: u64 = 0x3517_160d_84b3_2f51;
+// - core::slice::iter(&[T]) -> Iter<'_, T>
+const CORE_SLICE_ITER_BITS: u64 = 0x2cfa_4f63_c2bb_8c0c;
+// - core::slice::iter::Iter::next(&mut self) -> Option<&T>
+const CORE_SLICE_ITER_NEXT_BITS: u64 = 0x796d_60a3_7715_283f;
+// - core::ops::Drop::drop(&mut Iter<'_, T>)
+const CORE_SLICE_ITER_DROP_BITS: u64 = 0x67f4_eac1_6d58_58fb;
 
 #[derive(Drop)]
 struct CstringChunk {
@@ -62,6 +68,8 @@ struct FrameState {
     storage_offsets: HashMap<u32, u32>,
     /// Tracks locals initialized by `Intrinsic::Repeat(arr_ty)` -> `(byte_value, total_bytes)`.
     repeat_locals: HashMap<u32, (Operand, u32)>,
+    /// Locals holding a synthesized `Option<&T>` from `SliceIter::next` (`word0 = tag`, `word1 = ptr`).
+    option_locals: HashSet<u32>,
     /// Maps non-escaping hot scalar locals to dedicated callee-saved GPRs (`x19`..`x27`).
     promoted: HashMap<u32, Reg>,
     /// Number of callee-saved GPR pairs pushed above the local frame (`save_bytes = saved_pairs * 16`).
@@ -177,14 +185,26 @@ fn scan_body_regalloc(
                     Rvalue::Load(place) => {
                         scan_place_regalloc(&place, weight, scores, disqualified, false);
                     }
-                    Rvalue::Extract(op, _, _) => {
+                    Rvalue::Extract(op, variant, field_idx) => {
+                        if let Operand::Copy(l) = op {
+                            if variant > 0 || field_idx > 0 {
+                                disqualified.insert(l);
+                            } else {
+                                add_score(scores, l, weight);
+                            }
+                        }
+                    }
+                    Rvalue::VariantOf(op) => {
                         if let Operand::Copy(l) = op {
                             disqualified.insert(l);
                         }
                     }
                     Rvalue::Construct(_, _, fields) => {
-                        disqualified.insert(local);
-                        for fop in fields {
+                        let f_list: Vec<Operand> = fields.collect();
+                        if f_list.len() > 1 {
+                            disqualified.insert(local);
+                        }
+                        for fop in f_list {
                             score_operand(fop, weight, scores);
                         }
                     }
@@ -199,7 +219,13 @@ fn scan_body_regalloc(
             }
             Statement::Store(place, src_op) => {
                 scan_place_regalloc(&place, weight, scores, disqualified, false);
-                score_operand(src_op, weight, scores);
+                if matches!(place.ty, Ty::Term(_)) && place.projections.len() == 0 {
+                    if let Operand::Copy(l) = src_op {
+                        disqualified.insert(l);
+                    }
+                } else {
+                    score_operand(src_op, weight, scores);
+                }
             }
             Statement::Call(local, func_ref, args) => {
                 add_score(scores, local, weight);
@@ -224,7 +250,13 @@ fn scan_body_regalloc(
                     } else if callee == unlink_id
                         || bits == CORE_SLICE_LEN_BITS
                         || bits == CORE_SLICE_INDEX_RANGE_TO_BITS
+                        || bits == CORE_SLICE_ITER_BITS
+                        || bits == CORE_SLICE_ITER_NEXT_BITS
+                        || bits == CORE_SLICE_ITER_DROP_BITS
                     {
+                        if bits == CORE_SLICE_ITER_BITS || bits == CORE_SLICE_ITER_NEXT_BITS {
+                            disqualified.insert(local);
+                        }
                         for aop in &arg_list {
                             if let Operand::Copy(l) = *aop {
                                 disqualified.insert(l);
@@ -1028,6 +1060,7 @@ fn lower_function(
     let mut frame_state = FrameState {
         storage_offsets,
         repeat_locals: HashMap::new(),
+        option_locals: HashSet::new(),
         promoted,
         saved_pairs,
     };
@@ -1221,6 +1254,102 @@ fn lower_body<'a>(
                     asm.define_label(else_label)?;
                 }
             }
+            Statement::Switch(disc, arms, default_body) => {
+                let end_label = asm.create_label();
+                emit_load_operand(asm, disc, Reg::X9, &frame_state.promoted)?;
+                let mut arm_labels: Vec<Label> = Vec::new();
+                for arm in arms.clone() {
+                    let arm_lbl = asm.create_label();
+                    arm_labels.push(arm_lbl);
+                    for key in arm.keys {
+                        asm.mov_imm64(Reg::X10, key as u64)?;
+                        asm.cmp_reg(Reg::X9, Reg::X10);
+                        asm.b_cond(Cond::EQ, arm_lbl);
+                    }
+                }
+                lower_body(
+                    default_body,
+                    func,
+                    terms,
+                    frame_size,
+                    is_main,
+                    cstring_index,
+                    fn_labels,
+                    frame_state,
+                    exit_targets,
+                    pending_relocs,
+                    asm,
+                )?;
+                asm.b(end_label);
+                let mut arm_idx = 0usize;
+                for arm in arms {
+                    asm.define_label(arm_labels[arm_idx])?;
+                    lower_body(
+                        arm.body,
+                        func,
+                        terms,
+                        frame_size,
+                        is_main,
+                        cstring_index,
+                        fn_labels,
+                        frame_state,
+                        exit_targets,
+                        pending_relocs,
+                        asm,
+                    )?;
+                    asm.b(end_label);
+                    arm_idx += 1;
+                }
+                asm.define_label(end_label)?;
+            }
+            Statement::Switch(disc, arms, default_body) => {
+                let end_label = asm.create_label();
+                emit_load_operand(asm, disc, Reg::X9, &frame_state.promoted)?;
+                let mut arm_labels: Vec<Label> = Vec::new();
+                for arm in arms.clone() {
+                    let arm_lbl = asm.create_label();
+                    arm_labels.push(arm_lbl);
+                    for key in arm.keys {
+                        asm.mov_imm64(Reg::X10, key as u64)?;
+                        asm.cmp_reg(Reg::X9, Reg::X10);
+                        asm.b_cond(Cond::EQ, arm_lbl);
+                    }
+                }
+                lower_body(
+                    default_body,
+                    func,
+                    terms,
+                    frame_size,
+                    is_main,
+                    cstring_index,
+                    fn_labels,
+                    frame_state,
+                    exit_targets,
+                    pending_relocs,
+                    asm,
+                )?;
+                asm.b(end_label);
+                let mut arm_idx = 0usize;
+                for arm in arms {
+                    asm.define_label(arm_labels[arm_idx])?;
+                    lower_body(
+                        arm.body,
+                        func,
+                        terms,
+                        frame_size,
+                        is_main,
+                        cstring_index,
+                        fn_labels,
+                        frame_state,
+                        exit_targets,
+                        pending_relocs,
+                        asm,
+                    )?;
+                    asm.b(end_label);
+                    arm_idx += 1;
+                }
+                asm.define_label(end_label)?;
+            }
             Statement::Assign(local, rvalue) => {
                 lower_assign(
                     local,
@@ -1250,6 +1379,15 @@ fn lower_body<'a>(
                         asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
                         asm.b(loop_lbl);
                         asm.define_label(done_lbl)?;
+                        continue;
+                    }
+                }
+                if let Operand::Copy(src_local) = src_op {
+                    if ty_size_bytes(place.ty, terms)? == 16 {
+                        emit_load_slot_word(asm, Reg::X10, src_local, 0, &frame_state.promoted)?;
+                        asm.str64(Reg::X10, Reg::X9, 0)?;
+                        emit_load_slot_word(asm, Reg::X10, src_local, 8, &frame_state.promoted)?;
+                        asm.str64(Reg::X10, Reg::X9, 8)?;
                         continue;
                     }
                 }
@@ -1394,6 +1532,49 @@ fn lower_body<'a>(
                     emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)?;
                     emit_load_slot_word(asm, Reg::X10, range_local, 0, &frame_state.promoted)?;
                     emit_store_slot_word(asm, Reg::X10, local, 8, &frame_state.promoted)?;
+                } else if callee_bits == CORE_SLICE_ITER_BITS {
+                    if arg_list.len() != 1 {
+                        return Err("expected 1 argument to `core::slice::iter`".to_string());
+                    }
+                    let Operand::Copy(slice_local) = arg_list[0] else {
+                        return Err("`slice::iter` argument must be a local fat pointer".to_string());
+                    };
+                    // Iter state = { ptr, remaining_len }
+                    emit_load_slot_word(asm, Reg::X9, slice_local, 0, &frame_state.promoted)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)?;
+                    emit_load_slot_word(asm, Reg::X10, slice_local, 8, &frame_state.promoted)?;
+                    emit_store_slot_word(asm, Reg::X10, local, 8, &frame_state.promoted)?;
+                } else if callee_bits == CORE_SLICE_ITER_NEXT_BITS {
+                    if arg_list.len() != 1 {
+                        return Err(
+                            "expected 1 argument to `core::slice::iter::Iter::next`".to_string()
+                        );
+                    }
+                    frame_state.option_locals.insert(local);
+                    emit_load_operand(asm, arg_list[0], Reg::X11, &frame_state.promoted)?;
+                    asm.ldr64(Reg::X9, Reg::X11, 0)?;  // ptr
+                    asm.ldr64(Reg::X10, Reg::X11, 8)?; // remaining len
+                    let none_lbl = asm.create_label();
+                    let done_lbl = asm.create_label();
+                    asm.cmp_imm(Reg::X10, 0, false)?;
+                    asm.b_cond(Cond::EQ, none_lbl);
+                    // Some(ptr): advance iter by 1 byte, decrement remaining len
+                    asm.add_imm(Reg::X12, Reg::X9, 1, false)?;
+                    asm.str64(Reg::X12, Reg::X11, 0)?;
+                    asm.sub_imm(Reg::X10, Reg::X10, 1, false)?;
+                    asm.str64(Reg::X10, Reg::X11, 8)?;
+                    asm.movz(Reg::X12, 1, 0)?;
+                    emit_store_slot_word(asm, Reg::X12, local, 0, &frame_state.promoted)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 8, &frame_state.promoted)?;
+                    asm.b(done_lbl);
+                    asm.define_label(none_lbl)?;
+                    asm.movz(Reg::X12, 0, 0)?;
+                    emit_store_slot_word(asm, Reg::X12, local, 0, &frame_state.promoted)?;
+                    emit_store_slot_word(asm, Reg::X12, local, 8, &frame_state.promoted)?;
+                    asm.define_label(done_lbl)?;
+                } else if callee_bits == CORE_SLICE_ITER_DROP_BITS {
+                    asm.movz(Reg::X9, 0, 0)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)?;
                 } else if let Some(target_label) = fn_labels.get(&callee).copied() {
                     if arg_list.len() > 4 {
                         return Err(format!(
@@ -1509,11 +1690,22 @@ fn lower_assign<'a>(
             emit_load_typed(asm, Reg::X10, Reg::X9, place.ty, terms)?;
             emit_store_slot_word(asm, Reg::X10, local, 0, &frame_state.promoted)
         }
-        Rvalue::Extract(op, _variant, field_idx) => {
+        Rvalue::VariantOf(op) => {
+            emit_load_operand(asm, *op, Reg::X9, &frame_state.promoted)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)
+        }
+        Rvalue::Extract(op, variant, field_idx) => {
             let Operand::Copy(src_local) = op else {
                 return Err("`Extract` source must be a local".to_string());
             };
-            let word_off = (*field_idx) * 8;
+            let word_off = if frame_state.option_locals.contains(src_local)
+                && *variant == 1
+                && *field_idx == 0
+            {
+                8
+            } else {
+                (*field_idx) * 8
+            };
             if word_off > 8 {
                 return Err(format!(
                     "unsupported `Extract` field index {field_idx} (max 1)"
