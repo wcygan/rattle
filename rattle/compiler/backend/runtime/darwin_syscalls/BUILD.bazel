@@ -1,0 +1,33 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "darwin_syscalls",
+    srcs = ["darwin_syscalls.c"],
+    hdrs = ["darwin_syscalls.h"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    target_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+cc_test(
+    name = "test_darwin_syscalls",
+    size = "small",
+    srcs = ["test_darwin_syscalls.c"],
+    target_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:arm64",
+    ],
+    deps = [":darwin_syscalls"],
+)

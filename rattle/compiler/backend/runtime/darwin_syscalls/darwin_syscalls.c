@@ -1,0 +1,1303 @@
+/*
+ * Copyright 2026 Anthropic PBC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Darwin/arm64 syscall compatibility shim backing Rattle's `#[system_call]`
+ * ABI over stable libSystem.B.dylib APIs (zero raw `svc #0x80`).
+ */
+
+#define _DARWIN_C_SOURCE
+
+#include "darwin_syscalls.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Verify exact x86-64 Linux `struct stat` size and field offsets. */
+_Static_assert(sizeof(struct rattle_linux_stat) == 144, "Linux stat must be 144 bytes");
+_Static_assert(offsetof(struct rattle_linux_stat, st_dev) == 0, "st_dev offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_ino) == 8, "st_ino offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_nlink) == 16, "st_nlink offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_mode) == 24, "st_mode offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_uid) == 28, "st_uid offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_gid) == 32, "st_gid offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_rdev) == 40, "st_rdev offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_size) == 48, "st_size offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_blksize) == 56, "st_blksize offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_blocks) == 64, "st_blocks offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_atime_sec) == 72, "st_atime offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_mtime_sec) == 88, "st_mtime offset");
+_Static_assert(offsetof(struct rattle_linux_stat, st_ctime_sec) == 104, "st_ctime offset");
+
+/* --- Internal helpers: errno, flags, dirfd, stat, sockaddr, signals --- */
+
+static int darwin_to_linux_errno_pos(int err) {
+    switch (err) {
+    case 0:
+        return 0;
+    case EPERM:
+        return 1;
+    case ENOENT:
+        return 2;
+    case ESRCH:
+        return 3;
+    case EINTR:
+        return 4;
+    case EIO:
+        return 5;
+    case ENXIO:
+        return 6;
+    case E2BIG:
+        return 7;
+    case ENOEXEC:
+        return 8;
+    case EBADF:
+        return 9;
+    case ECHILD:
+        return 10;
+    case EAGAIN:
+        return 11;
+    case ENOMEM:
+        return 12;
+    case EACCES:
+        return 13;
+    case EFAULT:
+        return 14;
+    case EBUSY:
+        return 16;
+    case EEXIST:
+        return 17;
+    case EXDEV:
+        return 18;
+    case ENODEV:
+        return 19;
+    case ENOTDIR:
+        return 20;
+    case EISDIR:
+        return 21;
+    case EINVAL:
+        return 22;
+    case ENFILE:
+        return 23;
+    case EMFILE:
+        return 24;
+    case ENOTTY:
+        return 25;
+    case ETXTBSY:
+        return 26;
+    case EFBIG:
+        return 27;
+    case ENOSPC:
+        return 28;
+    case ESPIPE:
+        return 29;
+    case EROFS:
+        return 30;
+    case EMLINK:
+        return 31;
+    case EPIPE:
+        return 32;
+    case EDOM:
+        return 33;
+    case ERANGE:
+        return 34;
+    case EDEADLK:
+        return 35;
+    case ENAMETOOLONG:
+        return 36;
+    case ENOLCK:
+        return 37;
+    case ENOSYS:
+        return 38;
+    case ENOTEMPTY:
+        return 39;
+    case ELOOP:
+        return 40;
+    case EPROTO:
+        return 71;
+    case EOVERFLOW:
+        return 75;
+    case ENOTSOCK:
+        return 88;
+    case EDESTADDRREQ:
+        return 89;
+    case EMSGSIZE:
+        return 90;
+    case EPROTOTYPE:
+        return 91;
+    case ENOPROTOOPT:
+        return 92;
+    case EPROTONOSUPPORT:
+        return 93;
+    case EOPNOTSUPP:
+        return 95;
+    case EAFNOSUPPORT:
+        return 97;
+    case EADDRINUSE:
+        return 98;
+    case EADDRNOTAVAIL:
+        return 99;
+    case ENETDOWN:
+        return 100;
+    case ENETUNREACH:
+        return 101;
+    case ENETRESET:
+        return 102;
+    case ECONNABORTED:
+        return 103;
+    case ECONNRESET:
+        return 104;
+    case ENOBUFS:
+        return 105;
+    case EISCONN:
+        return 106;
+    case ENOTCONN:
+        return 107;
+    case ESHUTDOWN:
+        return 108;
+    case ETIMEDOUT:
+        return 110;
+    case ECONNREFUSED:
+        return 111;
+    case EHOSTDOWN:
+        return 112;
+    case EHOSTUNREACH:
+        return 113;
+    case EALREADY:
+        return 114;
+    case EINPROGRESS:
+        return 115;
+    case ESTALE:
+        return 116;
+    case ECANCELED:
+        return 125;
+    default:
+        return err;
+    }
+}
+
+int64_t rattle_darwin_errno_to_linux(int darwin_err) {
+    return -(int64_t)darwin_to_linux_errno_pos(darwin_err);
+}
+
+static inline int64_t ret_errno(void) {
+    return rattle_darwin_errno_to_linux(*__error());
+}
+
+static inline int translate_dirfd(int32_t dirfd) {
+    return (dirfd == RATTLE_LINUX_AT_FDCWD) ? AT_FDCWD : (int)dirfd;
+}
+
+static int translate_open_flags_to_darwin(int32_t lflags) {
+    int dflags = 0;
+    switch (lflags & RATTLE_LINUX_O_ACCMODE) {
+    case RATTLE_LINUX_O_RDONLY:
+        dflags |= O_RDONLY;
+        break;
+    case RATTLE_LINUX_O_WRONLY:
+        dflags |= O_WRONLY;
+        break;
+    case RATTLE_LINUX_O_RDWR:
+        dflags |= O_RDWR;
+        break;
+    default:
+        break;
+    }
+    if (lflags & RATTLE_LINUX_O_CREAT) {
+        dflags |= O_CREAT;
+    }
+    if (lflags & RATTLE_LINUX_O_EXCL) {
+        dflags |= O_EXCL;
+    }
+    if (lflags & RATTLE_LINUX_O_NOCTTY) {
+        dflags |= O_NOCTTY;
+    }
+    if (lflags & RATTLE_LINUX_O_TRUNC) {
+        dflags |= O_TRUNC;
+    }
+    if (lflags & RATTLE_LINUX_O_APPEND) {
+        dflags |= O_APPEND;
+    }
+    if (lflags & RATTLE_LINUX_O_NONBLOCK) {
+        dflags |= O_NONBLOCK;
+    }
+    if (lflags & RATTLE_LINUX_O_DSYNC) {
+        dflags |= O_DSYNC;
+    }
+    if (lflags & RATTLE_LINUX_O_DIRECTORY) {
+        dflags |= O_DIRECTORY;
+    }
+    if (lflags & RATTLE_LINUX_O_NOFOLLOW) {
+        dflags |= O_NOFOLLOW;
+    }
+    if (lflags & RATTLE_LINUX_O_CLOEXEC) {
+        dflags |= O_CLOEXEC;
+    }
+    return dflags;
+}
+
+static int32_t translate_open_flags_to_linux(int dflags) {
+    int32_t lflags = 0;
+    switch (dflags & O_ACCMODE) {
+    case O_RDONLY:
+        lflags |= RATTLE_LINUX_O_RDONLY;
+        break;
+    case O_WRONLY:
+        lflags |= RATTLE_LINUX_O_WRONLY;
+        break;
+    case O_RDWR:
+        lflags |= RATTLE_LINUX_O_RDWR;
+        break;
+    default:
+        break;
+    }
+    if (dflags & O_CREAT) {
+        lflags |= RATTLE_LINUX_O_CREAT;
+    }
+    if (dflags & O_EXCL) {
+        lflags |= RATTLE_LINUX_O_EXCL;
+    }
+    if (dflags & O_NOCTTY) {
+        lflags |= RATTLE_LINUX_O_NOCTTY;
+    }
+    if (dflags & O_TRUNC) {
+        lflags |= RATTLE_LINUX_O_TRUNC;
+    }
+    if (dflags & O_APPEND) {
+        lflags |= RATTLE_LINUX_O_APPEND;
+    }
+    if (dflags & O_NONBLOCK) {
+        lflags |= RATTLE_LINUX_O_NONBLOCK;
+    }
+    if (dflags & O_DSYNC) {
+        lflags |= RATTLE_LINUX_O_DSYNC;
+    }
+    if (dflags & O_DIRECTORY) {
+        lflags |= RATTLE_LINUX_O_DIRECTORY;
+    }
+    if (dflags & O_NOFOLLOW) {
+        lflags |= RATTLE_LINUX_O_NOFOLLOW;
+    }
+    if (dflags & O_CLOEXEC) {
+        lflags |= RATTLE_LINUX_O_CLOEXEC;
+    }
+    return lflags;
+}
+
+static int translate_at_flags(int32_t lflags) {
+    int dflags = 0;
+    if (lflags & RATTLE_LINUX_AT_SYMLINK_NOFOLLOW) {
+        dflags |= AT_SYMLINK_NOFOLLOW;
+    }
+    if (lflags & RATTLE_LINUX_AT_REMOVEDIR) {
+        dflags |= AT_REMOVEDIR;
+    }
+    if (lflags & RATTLE_LINUX_AT_SYMLINK_FOLLOW) {
+        dflags |= AT_SYMLINK_FOLLOW;
+    }
+    return dflags;
+}
+
+static int apply_fd_flags(int fd, int32_t lflags) {
+    if (lflags & RATTLE_LINUX_O_NONBLOCK) {
+        int cur = fcntl(fd, F_GETFL, 0);
+        if (cur < 0) {
+            return -1;
+        }
+        if (fcntl(fd, F_SETFL, cur | O_NONBLOCK) < 0) {
+            return -1;
+        }
+    }
+    if (lflags & RATTLE_LINUX_O_CLOEXEC) {
+        int cur = fcntl(fd, F_GETFD, 0);
+        if (cur < 0) {
+            return -1;
+        }
+        if (fcntl(fd, F_SETFD, cur | FD_CLOEXEC) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void convert_stat_to_linux(const struct stat *src, void *dst_raw) {
+    struct rattle_linux_stat *dst = (struct rattle_linux_stat *)dst_raw;
+    memset(dst, 0, sizeof(*dst));
+    dst->st_dev = (uint64_t)src->st_dev;
+    dst->st_ino = (uint64_t)src->st_ino;
+    dst->st_nlink = (uint64_t)src->st_nlink;
+    dst->st_mode = (uint32_t)src->st_mode;
+    dst->st_uid = (uint32_t)src->st_uid;
+    dst->st_gid = (uint32_t)src->st_gid;
+    dst->st_rdev = (uint64_t)src->st_rdev;
+    dst->st_size = (int64_t)src->st_size;
+    dst->st_blksize = (int64_t)src->st_blksize;
+    dst->st_blocks = (int64_t)src->st_blocks;
+    dst->st_atime_sec = (int64_t)src->st_atimespec.tv_sec;
+    dst->st_atime_nsec = (int64_t)src->st_atimespec.tv_nsec;
+    dst->st_mtime_sec = (int64_t)src->st_mtimespec.tv_sec;
+    dst->st_mtime_nsec = (int64_t)src->st_mtimespec.tv_nsec;
+    dst->st_ctime_sec = (int64_t)src->st_ctimespec.tv_sec;
+    dst->st_ctime_nsec = (int64_t)src->st_ctimespec.tv_nsec;
+}
+
+static int translate_domain_to_darwin(int32_t domain) {
+    switch (domain) {
+    case 0:
+        return AF_UNSPEC;
+    case 1:
+        return AF_UNIX;
+    case 2:
+        return AF_INET;
+    case 10:
+        return AF_INET6;
+    default:
+        return domain;
+    }
+}
+
+static uint16_t translate_domain_to_linux(uint8_t domain) {
+    switch (domain) {
+    case AF_UNSPEC:
+        return 0;
+    case AF_UNIX:
+        return 1;
+    case AF_INET:
+        return 2;
+    case AF_INET6:
+        return 10;
+    default:
+        return (uint16_t)domain;
+    }
+}
+
+static int sockaddr_linux_to_darwin(const void *src, uint32_t srclen,
+                                    struct sockaddr_storage *dst, socklen_t *dstlen) {
+    if (src == NULL || srclen < 2 || srclen > sizeof(*dst)) {
+        *__error() = EINVAL;
+        return -1;
+    }
+    uint16_t lfamily = 0;
+    memcpy(&lfamily, src, sizeof(lfamily));
+    memset(dst, 0, sizeof(*dst));
+
+    int dfamily = translate_domain_to_darwin((int32_t)lfamily);
+    const uint8_t *src_bytes = (const uint8_t *)src;
+    uint8_t *dst_bytes = (uint8_t *)dst;
+    dst_bytes[0] = (uint8_t)srclen;
+    dst_bytes[1] = (uint8_t)dfamily;
+    memcpy(dst_bytes + 2, src_bytes + 2, srclen - 2);
+    *dstlen = (socklen_t)srclen;
+    return 0;
+}
+
+static void sockaddr_darwin_to_linux(const struct sockaddr_storage *src, socklen_t srclen,
+                                     void *dst, uint32_t *dstlen) {
+    if (dst == NULL || dstlen == NULL) {
+        return;
+    }
+    uint32_t cap = *dstlen;
+    uint32_t copy_len = (uint32_t)srclen;
+    if (copy_len < 2) {
+        *dstlen = 0;
+        return;
+    }
+    const uint8_t *src_bytes = (const uint8_t *)src;
+    uint8_t tmp[sizeof(struct sockaddr_storage)];
+    memset(tmp, 0, copy_len);
+    uint16_t lfamily = translate_domain_to_linux(src_bytes[1]);
+    memcpy(tmp, &lfamily, sizeof(lfamily));
+    memcpy(tmp + 2, src_bytes + 2, copy_len - 2);
+    uint32_t n = copy_len < cap ? copy_len : cap;
+    memcpy(dst, tmp, n);
+    *dstlen = copy_len;
+}
+
+static int translate_signal_to_darwin(int32_t lsig) {
+    switch (lsig) {
+    case 10:
+        return SIGUSR1; /* 30 */
+    case 12:
+        return SIGUSR2; /* 31 */
+    case 17:
+        return SIGCHLD; /* 20 */
+    case 18:
+        return SIGCONT; /* 19 */
+    case 19:
+        return SIGSTOP; /* 17 */
+    case 20:
+        return SIGTSTP; /* 18 */
+    default:
+        return (int)lsig;
+    }
+}
+
+static int translate_sockopt_to_darwin(int32_t llevel, int32_t lopt, int *dlevel, int *dopt) {
+    if (llevel == 1) { /* Linux SOL_SOCKET */
+        *dlevel = SOL_SOCKET;
+        switch (lopt) {
+        case 2:
+            *dopt = SO_REUSEADDR;
+            return 0;
+        case 3:
+            *dopt = SO_TYPE;
+            return 0;
+        case 4:
+            *dopt = SO_ERROR;
+            return 0;
+        case 6:
+            *dopt = SO_BROADCAST;
+            return 0;
+        case 7:
+            *dopt = SO_SNDBUF;
+            return 0;
+        case 8:
+            *dopt = SO_RCVBUF;
+            return 0;
+        case 9:
+            *dopt = SO_KEEPALIVE;
+            return 0;
+        case 13:
+            *dopt = SO_LINGER;
+            return 0;
+        case 15:
+            *dopt = SO_REUSEPORT;
+            return 0;
+        case 20:
+            *dopt = SO_RCVTIMEO;
+            return 0;
+        case 21:
+            *dopt = SO_SNDTIMEO;
+            return 0;
+        default:
+            *dopt = lopt;
+            return 0;
+        }
+    }
+    *dlevel = (int)llevel;
+    *dopt = (int)lopt;
+    return 0;
+}
+
+/* =========================================================================
+ * File / FS I/O
+ * ========================================================================= */
+
+int64_t rattle_darwin_sys_read(int32_t fd, void *buf, size_t count) {
+    ssize_t r = read((int)fd, buf, count);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_write(int32_t fd, const void *buf, size_t count) {
+    ssize_t r = write((int)fd, buf, count);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_readv(int32_t fd, const void *iov, int32_t iovcnt) {
+    ssize_t r = readv((int)fd, (const struct iovec *)iov, (int)iovcnt);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_writev(int32_t fd, const void *iov, int32_t iovcnt) {
+    ssize_t r = writev((int)fd, (const struct iovec *)iov, (int)iovcnt);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_pread64(int32_t fd, void *buf, size_t count, int64_t offset) {
+    ssize_t r = pread((int)fd, buf, count, (off_t)offset);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_pwrite64(int32_t fd, const void *buf, size_t count, int64_t offset) {
+    ssize_t r = pwrite((int)fd, buf, count, (off_t)offset);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_preadv(int32_t fd, const void *iov, int32_t iovcnt, int64_t offset) {
+    if (iovcnt < 0) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    const struct iovec *vecs = (const struct iovec *)iov;
+    int64_t total = 0;
+    int64_t cur = offset;
+    for (int32_t i = 0; i < iovcnt; i++) {
+        ssize_t r = pread((int)fd, vecs[i].iov_base, vecs[i].iov_len, (off_t)cur);
+        if (r < 0) {
+            return (total > 0) ? total : ret_errno();
+        }
+        total += (int64_t)r;
+        cur += (int64_t)r;
+        if ((size_t)r < vecs[i].iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+int64_t rattle_darwin_sys_pwritev(int32_t fd, const void *iov, int32_t iovcnt, int64_t offset) {
+    if (iovcnt < 0) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    const struct iovec *vecs = (const struct iovec *)iov;
+    int64_t total = 0;
+    int64_t cur = offset;
+    for (int32_t i = 0; i < iovcnt; i++) {
+        ssize_t r = pwrite((int)fd, vecs[i].iov_base, vecs[i].iov_len, (off_t)cur);
+        if (r < 0) {
+            return (total > 0) ? total : ret_errno();
+        }
+        total += (int64_t)r;
+        cur += (int64_t)r;
+        if ((size_t)r < vecs[i].iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+int64_t rattle_darwin_sys_preadv2(int32_t fd, const void *iov, int32_t iovcnt, int64_t offset,
+                                  int32_t flags) {
+    (void)flags;
+    if (offset == -1) {
+        return rattle_darwin_sys_readv(fd, iov, iovcnt);
+    }
+    return rattle_darwin_sys_preadv(fd, iov, iovcnt, offset);
+}
+
+int64_t rattle_darwin_sys_pwritev2(int32_t fd, const void *iov, int32_t iovcnt, int64_t offset,
+                                   int32_t flags) {
+    (void)flags;
+    if (offset == -1) {
+        return rattle_darwin_sys_writev(fd, iov, iovcnt);
+    }
+    return rattle_darwin_sys_pwritev(fd, iov, iovcnt, offset);
+}
+
+int64_t rattle_darwin_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode) {
+    int ddirfd = translate_dirfd(dirfd);
+    int dflags = translate_open_flags_to_darwin(flags);
+    int r;
+    /* Call variadic openat() via C declaration so Clang places mode on stack per Apple AAPCS64. */
+    if (dflags & O_CREAT) {
+        r = openat(ddirfd, path, dflags, (mode_t)mode);
+    } else {
+        r = openat(ddirfd, path, dflags);
+    }
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_close(int32_t fd) {
+    int r = close((int)fd);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_fstat(int32_t fd, void *statbuf) {
+    if (statbuf == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct stat st;
+    if (fstat((int)fd, &st) < 0) {
+        return ret_errno();
+    }
+    convert_stat_to_linux(&st, statbuf);
+    return 0;
+}
+
+int64_t rattle_darwin_sys_newfstatat(int32_t dirfd, const char *path, void *statbuf,
+                                     int32_t flags) {
+    if (statbuf == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct stat st;
+    if ((flags & RATTLE_LINUX_AT_EMPTY_PATH) && (path == NULL || path[0] == '\0')) {
+        if (fstat((int)dirfd, &st) < 0) {
+            return ret_errno();
+        }
+    } else {
+        int ddirfd = translate_dirfd(dirfd);
+        int dflags = translate_at_flags(flags);
+        if (fstatat(ddirfd, path, &st, dflags) < 0) {
+            return ret_errno();
+        }
+    }
+    convert_stat_to_linux(&st, statbuf);
+    return 0;
+}
+
+int64_t rattle_darwin_sys_fsync(int32_t fd) {
+    int r = fsync((int)fd);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_fdatasync(int32_t fd) {
+    int r = fsync((int)fd);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_ftruncate(int32_t fd, int64_t length) {
+    int r = ftruncate((int)fd, (off_t)length);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_lseek(int32_t fd, int64_t offset, int32_t whence) {
+    off_t r = lseek((int)fd, (off_t)offset, (int)whence);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_renameat2(int32_t olddirfd, const char *oldpath, int32_t newdirfd,
+                                    const char *newpath, uint32_t flags) {
+    int od = translate_dirfd(olddirfd);
+    int nd = translate_dirfd(newdirfd);
+    int r;
+    if (flags == 0) {
+        r = renameat(od, oldpath, nd, newpath);
+    } else if (flags == RATTLE_LINUX_RENAME_NOREPLACE) {
+        r = renameatx_np(od, oldpath, nd, newpath, RENAME_EXCL);
+    } else if (flags == RATTLE_LINUX_RENAME_EXCHANGE) {
+        r = renameatx_np(od, oldpath, nd, newpath, RENAME_SWAP);
+    } else {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags) {
+    int r = unlinkat(translate_dirfd(dirfd), path, translate_at_flags(flags));
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode) {
+    int r = mkdirat(translate_dirfd(dirfd), path, (mode_t)mode);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_getdents64(int32_t fd, void *dirp, uint32_t count) {
+    if (dirp == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    int dupfd = dup((int)fd);
+    if (dupfd < 0) {
+        return ret_errno();
+    }
+    DIR *dir = fdopendir(dupfd);
+    if (dir == NULL) {
+        int saved = *__error();
+        close(dupfd);
+        return rattle_darwin_errno_to_linux(saved);
+    }
+
+    off_t cur_pos = lseek((int)fd, 0, SEEK_CUR);
+    if (cur_pos > 0) {
+        seekdir(dir, (long)cur_pos);
+    }
+
+    uint8_t *out = (uint8_t *)dirp;
+    uint32_t written = 0;
+    long next_pos = (long)(cur_pos >= 0 ? cur_pos : 0);
+
+    for (;;) {
+        long before = telldir(dir);
+        *__error() = 0;
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL) {
+            int err = *__error();
+            if (err != 0 && written == 0) {
+                closedir(dir);
+                return rattle_darwin_errno_to_linux(err);
+            }
+            next_pos = telldir(dir);
+            break;
+        }
+        size_t namelen = strlen(ent->d_name);
+        size_t reclen = (offsetof(struct rattle_linux_dirent64, d_name) + namelen + 1 + 7) & ~7u;
+        if (written + reclen > count) {
+            if (written == 0) {
+                closedir(dir);
+                return rattle_darwin_errno_to_linux(EINVAL);
+            }
+            next_pos = before;
+            break;
+        }
+        next_pos = telldir(dir);
+        struct rattle_linux_dirent64 *rec = (struct rattle_linux_dirent64 *)(out + written);
+        memset(rec, 0, reclen);
+        rec->d_ino = (uint64_t)ent->d_ino;
+        rec->d_off = (int64_t)next_pos;
+        rec->d_reclen = (uint16_t)reclen;
+        rec->d_type = (uint8_t)ent->d_type;
+        memcpy(rec->d_name, ent->d_name, namelen + 1);
+        written += (uint32_t)reclen;
+    }
+
+    (void)lseek((int)fd, (off_t)next_pos, SEEK_SET);
+    closedir(dir);
+    return (int64_t)written;
+}
+
+int64_t rattle_darwin_sys_getcwd(char *buf, size_t size) {
+    if (buf == NULL || size == 0) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    if (getcwd(buf, size) == NULL) {
+        return ret_errno();
+    }
+    return (int64_t)(strlen(buf) + 1);
+}
+
+int64_t rattle_darwin_sys_chdir(const char *path) {
+    int r = chdir(path);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_readlinkat(int32_t dirfd, const char *path, char *buf, size_t bufsiz) {
+    ssize_t r = readlinkat(translate_dirfd(dirfd), path, buf, bufsiz);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_statx(int32_t dirfd, const char *path, int32_t flags, uint32_t mask,
+                                void *statxbuf) {
+    (void)mask;
+    if (statxbuf == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct stat st;
+    if ((flags & RATTLE_LINUX_AT_EMPTY_PATH) && (path == NULL || path[0] == '\0')) {
+        if (fstat((int)dirfd, &st) < 0) {
+            return ret_errno();
+        }
+    } else if (fstatat(translate_dirfd(dirfd), path, &st, translate_at_flags(flags)) < 0) {
+        return ret_errno();
+    }
+    /* Linux `struct statx` is 256 bytes; populate the standard fields. */
+    uint8_t *out = (uint8_t *)statxbuf;
+    memset(out, 0, 256);
+    uint32_t stx_mask = 0x07ffu; /* STATX_BASIC_STATS */
+    uint32_t blksize = (uint32_t)st.st_blksize;
+    uint32_t nlink = (uint32_t)st.st_nlink;
+    uint32_t uid = (uint32_t)st.st_uid;
+    uint32_t gid = (uint32_t)st.st_gid;
+    uint16_t mode = (uint16_t)st.st_mode;
+    uint64_t ino = (uint64_t)st.st_ino;
+    uint64_t size = (uint64_t)st.st_size;
+    uint64_t blocks = (uint64_t)st.st_blocks;
+    int64_t atime_sec = (int64_t)st.st_atimespec.tv_sec;
+    uint32_t atime_nsec = (uint32_t)st.st_atimespec.tv_nsec;
+    int64_t ctime_sec = (int64_t)st.st_ctimespec.tv_sec;
+    uint32_t ctime_nsec = (uint32_t)st.st_ctimespec.tv_nsec;
+    int64_t mtime_sec = (int64_t)st.st_mtimespec.tv_sec;
+    uint32_t mtime_nsec = (uint32_t)st.st_mtimespec.tv_nsec;
+
+    memcpy(out + 0, &stx_mask, 4);
+    memcpy(out + 4, &blksize, 4);
+    memcpy(out + 16, &nlink, 4);
+    memcpy(out + 20, &uid, 4);
+    memcpy(out + 24, &gid, 4);
+    memcpy(out + 28, &mode, 2);
+    memcpy(out + 32, &ino, 8);
+    memcpy(out + 40, &size, 8);
+    memcpy(out + 48, &blocks, 8);
+    memcpy(out + 64, &atime_sec, 8);
+    memcpy(out + 72, &atime_nsec, 4);
+    memcpy(out + 96, &ctime_sec, 8);
+    memcpy(out + 104, &ctime_nsec, 4);
+    memcpy(out + 112, &mtime_sec, 8);
+    memcpy(out + 120, &mtime_nsec, 4);
+    return 0;
+}
+
+/* =========================================================================
+ * Process / Pipes / Env
+ * ========================================================================= */
+
+int64_t rattle_darwin_sys_pipe2(int32_t pipefd[2], int32_t flags) {
+    if (pipefd == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    int fds[2];
+    if (pipe(fds) < 0) {
+        return ret_errno();
+    }
+    if (apply_fd_flags(fds[0], flags) < 0 || apply_fd_flags(fds[1], flags) < 0) {
+        int saved = *__error();
+        close(fds[0]);
+        close(fds[1]);
+        return rattle_darwin_errno_to_linux(saved);
+    }
+    pipefd[0] = (int32_t)fds[0];
+    pipefd[1] = (int32_t)fds[1];
+    return 0;
+}
+
+int64_t rattle_darwin_sys_dup(int32_t oldfd) {
+    int r = dup((int)oldfd);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_dup2(int32_t oldfd, int32_t newfd) {
+    int r = dup2((int)oldfd, (int)newfd);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_dup3(int32_t oldfd, int32_t newfd, int32_t flags) {
+    if (oldfd == newfd) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    if (flags & ~RATTLE_LINUX_O_CLOEXEC) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    int r = dup2((int)oldfd, (int)newfd);
+    if (r < 0) {
+        return ret_errno();
+    }
+    if (flags & RATTLE_LINUX_O_CLOEXEC) {
+        if (fcntl(r, F_SETFD, FD_CLOEXEC) < 0) {
+            int saved = *__error();
+            return rattle_darwin_errno_to_linux(saved);
+        }
+    }
+    return (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_fcntl(int32_t fd, int32_t cmd, uint64_t arg) {
+    int r;
+    switch (cmd) {
+    case 0: /* F_DUPFD */
+        r = fcntl((int)fd, F_DUPFD, (int)arg);
+        break;
+    case 1: /* F_GETFD */
+        r = fcntl((int)fd, F_GETFD);
+        break;
+    case 2: /* F_SETFD */
+        r = fcntl((int)fd, F_SETFD, (int)arg);
+        break;
+    case 3: /* F_GETFL */
+        r = fcntl((int)fd, F_GETFL);
+        if (r < 0) {
+            return ret_errno();
+        }
+        return (int64_t)translate_open_flags_to_linux(r);
+    case 4: /* F_SETFL */
+        r = fcntl((int)fd, F_SETFL, translate_open_flags_to_darwin((int32_t)arg));
+        break;
+    case 1030: /* Linux F_DUPFD_CLOEXEC */
+        r = fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg);
+        break;
+    default:
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_ioctl(int32_t fd, uint64_t request, uint64_t arg) {
+    unsigned long dreq;
+    switch (request) {
+    case 0x541Bu: /* Linux FIONREAD */
+        dreq = FIONREAD;
+        break;
+    case 0x5421u: /* Linux FIONBIO */
+        dreq = FIONBIO;
+        break;
+    case 0x5413u: /* Linux TIOCGWINSZ */
+        dreq = TIOCGWINSZ;
+        break;
+    default:
+        dreq = (unsigned long)request;
+        break;
+    }
+    int r = ioctl((int)fd, dreq, (void *)arg);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_fork(void) {
+    pid_t r = fork();
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_execve(const char *path, char *const argv[], char *const envp[]) {
+    int r = execve(path, argv, envp);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_wait4(int32_t pid, int32_t *wstatus, int32_t options, void *rusage) {
+    int st = 0;
+    pid_t r = wait4((pid_t)pid, wstatus ? &st : NULL, (int)options, (struct rusage *)rusage);
+    if (r < 0) {
+        return ret_errno();
+    }
+    if (wstatus != NULL) {
+        *wstatus = (int32_t)st;
+    }
+    return (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_kill(int32_t pid, int32_t sig) {
+    int r = kill((pid_t)pid, translate_signal_to_darwin(sig));
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_getpid(void) {
+    return (int64_t)getpid();
+}
+
+void rattle_darwin_sys_exit_group(int32_t status) {
+    _exit((int)status);
+}
+
+int64_t rattle_darwin_sys_sched_getaffinity(int32_t pid, size_t cpusetsize, void *mask) {
+    (void)pid;
+    if (mask == NULL || cpusetsize == 0) {
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    int ncpu = 1;
+    size_t len = sizeof(ncpu);
+    if (sysctlbyname("hw.logicalcpu", &ncpu, &len, NULL, 0) < 0 || ncpu < 1) {
+        ncpu = 1;
+    }
+    memset(mask, 0, cpusetsize);
+    uint8_t *bytes = (uint8_t *)mask;
+    size_t max_bits = cpusetsize * 8;
+    size_t limit = (size_t)ncpu < max_bits ? (size_t)ncpu : max_bits;
+    for (size_t i = 0; i < limit; i++) {
+        bytes[i / 8] |= (uint8_t)(1u << (i % 8));
+    }
+    return (int64_t)cpusetsize;
+}
+
+/* =========================================================================
+ * Clocks / Random / Signals / Net
+ * ========================================================================= */
+
+int64_t rattle_darwin_sys_clock_gettime(uint32_t clk_id, void *tp) {
+    if (tp == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    clockid_t dclk;
+    switch (clk_id) {
+    case RATTLE_LINUX_CLOCK_REALTIME:
+        dclk = CLOCK_REALTIME;
+        break;
+    case RATTLE_LINUX_CLOCK_MONOTONIC:
+        dclk = CLOCK_MONOTONIC;
+        break;
+    case RATTLE_LINUX_CLOCK_PROCESS_CPUTIME_ID:
+        dclk = CLOCK_PROCESS_CPUTIME_ID;
+        break;
+    case RATTLE_LINUX_CLOCK_THREAD_CPUTIME_ID:
+        dclk = CLOCK_THREAD_CPUTIME_ID;
+        break;
+    case RATTLE_LINUX_CLOCK_MONOTONIC_RAW:
+        dclk = CLOCK_MONOTONIC_RAW;
+        break;
+    default:
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    struct timespec ts;
+    if (clock_gettime(dclk, &ts) < 0) {
+        return ret_errno();
+    }
+    int64_t sec = (int64_t)ts.tv_sec;
+    int64_t nsec = (int64_t)ts.tv_nsec;
+    memcpy((uint8_t *)tp + 0, &sec, 8);
+    memcpy((uint8_t *)tp + 8, &nsec, 8);
+    return 0;
+}
+
+int64_t rattle_darwin_sys_nanosleep(const void *req, void *rem) {
+    if (req == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct timespec dreq;
+    struct timespec drem;
+    int64_t sec = 0;
+    int64_t nsec = 0;
+    memcpy(&sec, (const uint8_t *)req + 0, 8);
+    memcpy(&nsec, (const uint8_t *)req + 8, 8);
+    dreq.tv_sec = (time_t)sec;
+    dreq.tv_nsec = (long)nsec;
+    int r = nanosleep(&dreq, rem ? &drem : NULL);
+    if (r < 0) {
+        int err = *__error();
+        if (rem != NULL && err == EINTR) {
+            int64_t rsec = (int64_t)drem.tv_sec;
+            int64_t rnsec = (int64_t)drem.tv_nsec;
+            memcpy((uint8_t *)rem + 0, &rsec, 8);
+            memcpy((uint8_t *)rem + 8, &rnsec, 8);
+        }
+        return rattle_darwin_errno_to_linux(err);
+    }
+    return 0;
+}
+
+int64_t rattle_darwin_sys_getrandom(void *buf, size_t buflen, uint32_t flags) {
+    (void)flags;
+    if (buf == NULL && buflen > 0) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    if (buflen > 0) {
+        arc4random_buf(buf, buflen);
+    }
+    return (int64_t)buflen;
+}
+
+int64_t rattle_darwin_sys_rt_sigaction(int32_t signum, const void *act, void *oldact,
+                                       size_t sigsetsize) {
+    (void)sigsetsize;
+    int dsig = translate_signal_to_darwin(signum);
+    struct sigaction dact;
+    struct sigaction dold;
+    memset(&dact, 0, sizeof(dact));
+    memset(&dold, 0, sizeof(dold));
+    if (act != NULL) {
+        /* First word of Linux `struct sigaction` is sa_handler / sa_sigaction. */
+        void (*handler)(int) = NULL;
+        memcpy(&handler, act, sizeof(handler));
+        dact.sa_handler = handler;
+        sigemptyset(&dact.sa_mask);
+        dact.sa_flags = 0;
+    }
+    int r = sigaction(dsig, act ? &dact : NULL, oldact ? &dold : NULL);
+    if (r < 0) {
+        return ret_errno();
+    }
+    if (oldact != NULL) {
+        memset(oldact, 0, 32);
+        void (*oh)(int) = dold.sa_handler;
+        memcpy(oldact, &oh, sizeof(oh));
+    }
+    return 0;
+}
+
+int64_t rattle_darwin_sys_rt_sigprocmask(int32_t how, const void *set, void *oldset,
+                                         size_t sigsetsize) {
+    (void)sigsetsize;
+    int dhow;
+    switch (how) {
+    case 0:
+        dhow = SIG_BLOCK;
+        break;
+    case 1:
+        dhow = SIG_UNBLOCK;
+        break;
+    case 2:
+        dhow = SIG_SETMASK;
+        break;
+    default:
+        return rattle_darwin_errno_to_linux(EINVAL);
+    }
+    sigset_t dset;
+    sigset_t dold;
+    sigemptyset(&dset);
+    sigemptyset(&dold);
+    if (set != NULL) {
+        uint64_t mask = 0;
+        memcpy(&mask, set, sizeof(mask));
+        for (int32_t sig = 1; sig <= 31; sig++) {
+            if (mask & (1ull << (sig - 1))) {
+                sigaddset(&dset, translate_signal_to_darwin(sig));
+            }
+        }
+    }
+    int r = sigprocmask(dhow, set ? &dset : NULL, oldset ? &dold : NULL);
+    if (r < 0) {
+        return ret_errno();
+    }
+    if (oldset != NULL) {
+        uint64_t omask = 0;
+        for (int32_t sig = 1; sig <= 31; sig++) {
+            if (sigismember(&dold, translate_signal_to_darwin(sig)) == 1) {
+                omask |= (1ull << (sig - 1));
+            }
+        }
+        memcpy(oldset, &omask, sizeof(omask));
+    }
+    return 0;
+}
+
+int64_t rattle_darwin_sys_socket(int32_t domain, int32_t type, int32_t protocol) {
+    int32_t extra = type & (RATTLE_LINUX_O_NONBLOCK | RATTLE_LINUX_O_CLOEXEC);
+    int32_t base_type = type & ~(RATTLE_LINUX_O_NONBLOCK | RATTLE_LINUX_O_CLOEXEC);
+    int fd = socket(translate_domain_to_darwin(domain), (int)base_type, (int)protocol);
+    if (fd < 0) {
+        return ret_errno();
+    }
+    if (apply_fd_flags(fd, extra) < 0) {
+        int saved = *__error();
+        close(fd);
+        return rattle_darwin_errno_to_linux(saved);
+    }
+    return (int64_t)fd;
+}
+
+int64_t rattle_darwin_sys_bind(int32_t sockfd, const void *addr, uint32_t addrlen) {
+    struct sockaddr_storage ss;
+    socklen_t dlen = 0;
+    if (sockaddr_linux_to_darwin(addr, addrlen, &ss, &dlen) < 0) {
+        return ret_errno();
+    }
+    int r = bind((int)sockfd, (const struct sockaddr *)&ss, dlen);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_listen(int32_t sockfd, int32_t backlog) {
+    int r = listen((int)sockfd, (int)backlog);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_accept4(int32_t sockfd, void *addr, uint32_t *addrlen, int32_t flags) {
+    struct sockaddr_storage ss;
+    socklen_t dlen = sizeof(ss);
+    int fd = accept((int)sockfd, addr ? (struct sockaddr *)&ss : NULL, addr ? &dlen : NULL);
+    if (fd < 0) {
+        return ret_errno();
+    }
+    if (apply_fd_flags(fd, flags) < 0) {
+        int saved = *__error();
+        close(fd);
+        return rattle_darwin_errno_to_linux(saved);
+    }
+    if (addr != NULL && addrlen != NULL) {
+        sockaddr_darwin_to_linux(&ss, dlen, addr, addrlen);
+    }
+    return (int64_t)fd;
+}
+
+int64_t rattle_darwin_sys_connect(int32_t sockfd, const void *addr, uint32_t addrlen) {
+    struct sockaddr_storage ss;
+    socklen_t dlen = 0;
+    if (sockaddr_linux_to_darwin(addr, addrlen, &ss, &dlen) < 0) {
+        return ret_errno();
+    }
+    int r = connect((int)sockfd, (const struct sockaddr *)&ss, dlen);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_setsockopt(int32_t sockfd, int32_t level, int32_t optname,
+                                     const void *optval, uint32_t optlen) {
+    int dlevel = 0;
+    int dopt = 0;
+    translate_sockopt_to_darwin(level, optname, &dlevel, &dopt);
+    int r = setsockopt((int)sockfd, dlevel, dopt, optval, (socklen_t)optlen);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_getsockopt(int32_t sockfd, int32_t level, int32_t optname,
+                                     void *optval, uint32_t *optlen) {
+    int dlevel = 0;
+    int dopt = 0;
+    translate_sockopt_to_darwin(level, optname, &dlevel, &dopt);
+    socklen_t dlen = optlen ? (socklen_t)(*optlen) : 0;
+    int r = getsockopt((int)sockfd, dlevel, dopt, optval, optlen ? &dlen : NULL);
+    if (r < 0) {
+        return ret_errno();
+    }
+    if (optlen != NULL) {
+        *optlen = (uint32_t)dlen;
+    }
+    if (dlevel == SOL_SOCKET && dopt == SO_ERROR && optval != NULL && dlen >= 4) {
+        int32_t err = 0;
+        memcpy(&err, optval, 4);
+        err = (int32_t)darwin_to_linux_errno_pos(err);
+        memcpy(optval, &err, 4);
+    }
+    return 0;
+}
+
+int64_t rattle_darwin_sys_getsockname(int32_t sockfd, void *addr, uint32_t *addrlen) {
+    struct sockaddr_storage ss;
+    socklen_t dlen = sizeof(ss);
+    if (getsockname((int)sockfd, (struct sockaddr *)&ss, &dlen) < 0) {
+        return ret_errno();
+    }
+    sockaddr_darwin_to_linux(&ss, dlen, addr, addrlen);
+    return 0;
+}
+
+int64_t rattle_darwin_sys_getpeername(int32_t sockfd, void *addr, uint32_t *addrlen) {
+    struct sockaddr_storage ss;
+    socklen_t dlen = sizeof(ss);
+    if (getpeername((int)sockfd, (struct sockaddr *)&ss, &dlen) < 0) {
+        return ret_errno();
+    }
+    sockaddr_darwin_to_linux(&ss, dlen, addr, addrlen);
+    return 0;
+}
+
+int64_t rattle_darwin_sys_shutdown(int32_t sockfd, int32_t how) {
+    int r = shutdown((int)sockfd, (int)how);
+    return (r < 0) ? ret_errno() : 0;
+}
+
+int64_t rattle_darwin_sys_recvmsg(int32_t sockfd, void *msg, int32_t flags) {
+    if (msg == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct msghdr *m = (struct msghdr *)msg;
+    struct sockaddr_storage ss;
+    void *orig_name = m->msg_name;
+    socklen_t orig_namelen = m->msg_namelen;
+    if (orig_name != NULL && orig_namelen > 0) {
+        m->msg_name = &ss;
+        m->msg_namelen = sizeof(ss);
+    }
+    ssize_t r = recvmsg((int)sockfd, m, (int)flags);
+    if (orig_name != NULL && orig_namelen > 0) {
+        if (r >= 0) {
+            uint32_t out_len = (uint32_t)orig_namelen;
+            sockaddr_darwin_to_linux(&ss, m->msg_namelen, orig_name, &out_len);
+            m->msg_namelen = (socklen_t)out_len;
+        } else {
+            m->msg_namelen = orig_namelen;
+        }
+        m->msg_name = orig_name;
+    }
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_sendmsg(int32_t sockfd, const void *msg, int32_t flags) {
+    if (msg == NULL) {
+        return rattle_darwin_errno_to_linux(EFAULT);
+    }
+    struct msghdr local = *(const struct msghdr *)msg;
+    struct sockaddr_storage ss;
+    if (local.msg_name != NULL && local.msg_namelen > 0) {
+        socklen_t dlen = 0;
+        if (sockaddr_linux_to_darwin(local.msg_name, (uint32_t)local.msg_namelen, &ss, &dlen) < 0) {
+            return ret_errno();
+        }
+        local.msg_name = &ss;
+        local.msg_namelen = dlen;
+    }
+    ssize_t r = sendmsg((int)sockfd, &local, (int)flags);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_poll(void *fds, uint64_t nfds, int32_t timeout) {
+    int r = poll((struct pollfd *)fds, (nfds_t)nfds, (int)timeout);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_report(const void *buf, size_t count) {
+    ssize_t r = write(STDERR_FILENO, buf, count);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
