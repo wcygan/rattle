@@ -4,6 +4,7 @@
 //! The library that every crate gets: what the language needs, and what needs no heap.
 
 #![total]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 
 pub mod algebra;
 pub mod alloc;

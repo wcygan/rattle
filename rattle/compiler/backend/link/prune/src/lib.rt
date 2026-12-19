@@ -9,7 +9,7 @@
 //!
 //! No theorem covers this, so no verdict uses it.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 #![total(derives)]
 #![never_panics]
 

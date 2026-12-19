@@ -3,7 +3,7 @@
 
 //! Why the compiler gives no code.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 #![total]
 
 #[derive(Clone, Copy)]

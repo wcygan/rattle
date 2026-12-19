@@ -3,7 +3,7 @@
 
 //! The encoding of everything that the compiler writes to disk for itself.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
 #![total]
 
 ghost { from Rattle.encoding.specs.Format use Format, Reads, Writes };
