@@ -5,13 +5,14 @@
 //! caches, and relocation emission using [`object::Arm64Reloc`].
 
 use crate::encode::{
-    self, Cond, Reg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
-    enc_adrp_placeholder, enc_and_reg, enc_asr_reg, enc_b, enc_b_cond, enc_bl, enc_brk,
-    enc_cmp_imm, enc_cmp_reg, enc_eor_reg, enc_ldp_off, enc_ldp_post, enc_ldr32, enc_ldr64,
-    enc_ldrb8, enc_ldrh16, enc_lsl_reg, enc_lsr_reg, enc_movk, enc_movz, enc_msub, enc_mul,
-    enc_orr_reg, enc_ret, enc_sdiv, enc_stp_off, enc_stp_pre, enc_str32, enc_str64, enc_strb8,
-    enc_strh16, enc_sub_imm, enc_sub_reg, enc_svc, enc_sxtb, enc_sxth, enc_udiv, enc_uxtb,
-    enc_uxth,
+    self, Cond, Reg, VReg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
+    enc_addp_v16b, enc_addv_b16, enc_adrp_placeholder, enc_and_reg, enc_and_v16b, enc_asr_reg,
+    enc_b, enc_b_cond, enc_bl, enc_brk, enc_bsl_v16b, enc_cmeq_v16b, enc_cmp_imm, enc_cmp_reg,
+    enc_dup_v16b, enc_dup_v2d, enc_eor_reg, enc_fmov_d_x, enc_fmov_x_d, enc_ldp_off, enc_ldp_post,
+    enc_ldr32, enc_ldr64, enc_ldr_q, enc_ldrb8, enc_ldrh16, enc_lsl_reg, enc_lsr_reg, enc_movk,
+    enc_movz, enc_msub, enc_mul, enc_orr_reg, enc_ret, enc_sdiv, enc_shrn_v8b, enc_stp_off,
+    enc_stp_pre, enc_str32, enc_str64, enc_str_q, enc_strb8, enc_strh16, enc_sub_imm, enc_sub_reg,
+    enc_svc, enc_sxtb, enc_sxth, enc_udiv, enc_uxtb, enc_uxth,
 };
 use object::Arm64Reloc;
 
@@ -573,6 +574,82 @@ impl Assembler {
     pub fn brk(&mut self, imm16: u16) {
         self.clear_caches();
         self.emit_u32(enc_brk(imm16));
+    }
+
+    // --- NEON / Advanced SIMD (128-bit Q/V registers) ---
+
+    pub fn ldr_q(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.emit_u32(enc_ldr_q(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn str_q(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_str_q(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn dup_v16b(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_dup_v16b(vd, rn));
+    }
+
+    pub fn dup_v2d(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_dup_v2d(vd, rn));
+    }
+
+    pub fn cmeq_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_cmeq_v16b(vd, vn, vm));
+    }
+
+    pub fn and_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_and_v16b(vd, vn, vm));
+    }
+
+    pub fn bsl_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_bsl_v16b(vd, vn, vm));
+    }
+
+    pub fn shrn_v8b(&mut self, vd: VReg, vn: VReg, shift: u32) -> Result<(), String> {
+        self.emit_u32(enc_shrn_v8b(vd, vn, shift)?);
+        Ok(())
+    }
+
+    pub fn addp_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_addp_v16b(vd, vn, vm));
+    }
+
+    pub fn addv_b16(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_addv_b16(vd, vn));
+    }
+
+    pub fn fmov_x_d(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fmov_x_d(rd, vn));
+    }
+
+    pub fn fmov_d_x(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_fmov_d_x(vd, rn));
+    }
+
+    /// Reduces a 16-byte lane mask (`0xff` / `0x00` per byte) in `v_mask` into a
+    /// 16-bit integer bitmask in `rd` (bit `i` = lane `i` matched).
+    /// Clobbers `v_mask`, `v_tmp`, and `x_tmp`.
+    pub fn neon_bitmask16(
+        &mut self,
+        rd: Reg,
+        v_mask: VReg,
+        v_tmp: VReg,
+        x_tmp: Reg,
+    ) -> Result<(), String> {
+        self.mov_imm64(x_tmp, 0x8040_2010_0804_0201)?;
+        self.dup_v2d(v_tmp, x_tmp);
+        self.and_v16b(v_mask, v_mask, v_tmp);
+        self.addp_v16b(v_mask, v_mask, v_mask);
+        self.addp_v16b(v_mask, v_mask, v_mask);
+        self.addp_v16b(v_mask, v_mask, v_mask);
+        self.fmov_x_d(rd, v_mask);
+        self.uxth(rd, rd);
+        Ok(())
     }
 
     // --- Relocation Placeholders (using object::Arm64Reloc) ---

@@ -16,4 +16,6 @@
 
 mod lower;
 
-pub use lower::{compile_demo_hello, compile_lib_to_macho, compile_to_macho};
+pub use lower::{
+    compile_demo_hello, compile_lib_to_macho, compile_to_macho, compile_to_macho_with_runtime,
+};

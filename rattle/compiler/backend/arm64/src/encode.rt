@@ -485,3 +485,161 @@ pub fn enc_adrp_placeholder(rd: Reg) -> u32 {
 pub fn enc_add_pageoff12_placeholder(rd: Reg, rn: Reg) -> u32 {
     0x9100_0000 | (rn.code() << 5) | rd.code()
 }
+
+// --- AArch64 NEON / Advanced SIMD (128-bit Q/V registers) ---
+
+/// AArch64 128-bit SIMD/FP vector register (`V0..=V31` / `Q0..=Q31`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VReg {
+    V0,
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
+    V11,
+    V12,
+    V13,
+    V14,
+    V15,
+    V16,
+    V17,
+    V18,
+    V19,
+    V20,
+    V21,
+    V22,
+    V23,
+    V24,
+    V25,
+    V26,
+    V27,
+    V28,
+    V29,
+    V30,
+    V31,
+}
+
+impl VReg {
+    /// Returns the 5-bit hardware encoding (`0..=31`).
+    #[inline]
+    pub fn code(self) -> u32 {
+        match self {
+            VReg::V0 => 0,
+            VReg::V1 => 1,
+            VReg::V2 => 2,
+            VReg::V3 => 3,
+            VReg::V4 => 4,
+            VReg::V5 => 5,
+            VReg::V6 => 6,
+            VReg::V7 => 7,
+            VReg::V8 => 8,
+            VReg::V9 => 9,
+            VReg::V10 => 10,
+            VReg::V11 => 11,
+            VReg::V12 => 12,
+            VReg::V13 => 13,
+            VReg::V14 => 14,
+            VReg::V15 => 15,
+            VReg::V16 => 16,
+            VReg::V17 => 17,
+            VReg::V18 => 18,
+            VReg::V19 => 19,
+            VReg::V20 => 20,
+            VReg::V21 => 21,
+            VReg::V22 => 22,
+            VReg::V23 => 23,
+            VReg::V24 => 24,
+            VReg::V25 => 25,
+            VReg::V26 => 26,
+            VReg::V27 => 27,
+            VReg::V28 => 28,
+            VReg::V29 => 29,
+            VReg::V30 => 30,
+            VReg::V31 => 31,
+        }
+    }
+}
+
+/// `LDR Qt, [Xn, #offset]` (16-byte scaled unsigned offset).
+#[inline]
+pub fn enc_ldr_q(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 16)?;
+    Ok(0x3dc0_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `STR Qt, [Xn, #offset]` (16-byte scaled unsigned offset).
+#[inline]
+pub fn enc_str_q(vt: VReg, rn: Reg, offset: u32) -> Result<u32, String> {
+    let imm12 = scaled_uoff(offset, 16)?;
+    Ok(0x3d80_0000 | (imm12 << 10) | (rn.code() << 5) | vt.code())
+}
+
+/// `DUP Vd.16B, Wn` — broadcast low byte of `Wn` into all 16 byte lanes.
+#[inline]
+pub fn enc_dup_v16b(vd: VReg, rn: Reg) -> u32 {
+    0x4e01_0c00 | (rn.code() << 5) | vd.code()
+}
+
+/// `DUP Vd.2D, Xn` — broadcast 64-bit GPR `Xn` into both 64-bit lanes.
+#[inline]
+pub fn enc_dup_v2d(vd: VReg, rn: Reg) -> u32 {
+    0x4e08_0c00 | (rn.code() << 5) | vd.code()
+}
+
+/// `CMEQ Vd.16B, Vn.16B, Vm.16B` — per-byte compare equal (`0xff` or `0x00`).
+#[inline]
+pub fn enc_cmeq_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x6e20_8c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `AND Vd.16B, Vn.16B, Vm.16B` — bitwise AND across 128 bits.
+#[inline]
+pub fn enc_and_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x4e20_1c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `BSL Vd.16B, Vn.16B, Vm.16B` — bitwise select (`Vd = (Vn & Vd) | (Vm & !Vd)`).
+#[inline]
+pub fn enc_bsl_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x6e60_1c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `SHRN Vd.8B, Vn.8H, #shift` — narrowing logical right shift (`1 <= shift <= 8`).
+#[inline]
+pub fn enc_shrn_v8b(vd: VReg, vn: VReg, shift: u32) -> Result<u32, String> {
+    if shift < 1 || shift > 8 {
+        return Err(format!("SHRN Vd.8B shift {shift} out of range (1..=8)"));
+    }
+    let immh_immb = 16 - shift;
+    Ok(0x0f00_8400 | (immh_immb << 16) | (vn.code() << 5) | vd.code())
+}
+
+/// `ADDP Vd.16B, Vn.16B, Vm.16B` — pairwise byte add across 128 bits.
+#[inline]
+pub fn enc_addp_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x4e20_bc00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `ADDV Bd, Vn.16B` — horizontal byte sum into scalar byte `Bd`.
+#[inline]
+pub fn enc_addv_b16(vd: VReg, vn: VReg) -> u32 {
+    0x4e31_b800 | (vn.code() << 5) | vd.code()
+}
+
+/// `FMOV Xd, Dn` — move low 64-bit lane of `Vn` to GPR `Xd`.
+#[inline]
+pub fn enc_fmov_x_d(rd: Reg, vn: VReg) -> u32 {
+    0x9e66_0000 | (vn.code() << 5) | rd.code()
+}
+
+/// `FMOV Dd, Xn` — move 64-bit GPR `Xn` to low 64-bit lane of `Vd`.
+#[inline]
+pub fn enc_fmov_d_x(vd: VReg, rn: Reg) -> u32 {
+    0x9e67_0000 | (rn.code() << 5) | vd.code()
+}

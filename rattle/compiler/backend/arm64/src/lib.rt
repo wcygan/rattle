@@ -15,5 +15,5 @@ pub mod asm;
 pub mod encode;
 
 pub use asm::{Assembler, Label, PendingReloc};
-pub use encode::{Cond, Reg, TLS_REG};
+pub use encode::{Cond, Reg, TLS_REG, VReg};
 pub use object::Arm64Reloc;

@@ -3,7 +3,7 @@
 
 //! Single-pass MIR (`.rtb` / `mir_library::Bodies`) -> AArch64 Mach-O `MH_OBJECT` lowering.
 
-use arm64::{Assembler, Cond, Label, Reg};
+use arm64::{Assembler, Cond, Label, Reg, VReg};
 use base::ItemId;
 use mir::{
     BinaryOp, Body, Constant, Declaration, Function, FunctionRef, IntTy, Intrinsic, Operand,
@@ -38,6 +38,18 @@ enum PendingSym {
     Malloc,
     Free,
     Exit,
+    RtPanic,
+    RtOverflow,
+    RtMapPages,
+    RtUnmapPages,
+    RtRemapPages,
+    RtCopy,
+    RtFill,
+    RtCompare,
+    RtRemainder,
+    RtWait,
+    RtWake,
+    RtSpawn,
     Cstring(usize),
 }
 
@@ -67,6 +79,7 @@ struct FrameState {
     option_locals: HashSet<u32>,
     promoted: HashMap<u32, Reg>,
     saved_pairs: usize,
+    with_runtime: bool,
 }
 
 fn callee_saved_pool() -> [Reg; 9] {
@@ -409,16 +422,31 @@ pub fn compile_demo_hello() -> Result<Vec<u8>, String> {
 
 /// Lowers a loaded `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`.
 pub fn compile_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_to_macho_inner(bodies, false)
+    compile_to_macho_inner(bodies, false, false)
+}
+
+/// Lowers a loaded `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`
+/// designed to be linked with `runtime_darwin::build_darwin_runtime_object("_rattle_main")`.
+///
+/// Emits the user entry point as `_rattle_main` and lowers runtime operations to
+/// `runtime/darwin` symbols (`_panic`, `_overflow`, `_map_pages`, `_unmap_pages`,
+/// `_remap_pages`, `_rt_copy`, `_rt_fill`, `_rt_compare`, `_rt_remainder`, `_wait`,
+/// `_wake`, `_spawn`).
+pub fn compile_to_macho_with_runtime(bodies: &Bodies) -> Result<Vec<u8>, String> {
+    compile_to_macho_inner(bodies, false, true)
 }
 
 /// Lowers all defined functions in a library `.rtb` (no `main` required) into an
 /// ARM64 Darwin Mach-O `MH_OBJECT`.
 pub fn compile_lib_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_to_macho_inner(bodies, true)
+    compile_to_macho_inner(bodies, true, false)
 }
 
-fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, String> {
+fn compile_to_macho_inner(
+    bodies: &Bodies,
+    lib_mode: bool,
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
     let (cstring_chunks, cstring_bytes) = collect_cstrings(bodies.declarations())?;
     let mut cstring_index: HashMap<ItemId, usize> = HashMap::new();
     for (idx, chunk) in cstring_chunks.iter().enumerate() {
@@ -467,7 +495,11 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
         let is_main = main_id_opt == Some(*id);
         let offset = asm.pos();
         let sym_name = if is_main {
-            "_main".to_string()
+            if with_runtime {
+                "_rattle_main".to_string()
+            } else {
+                "_main".to_string()
+            }
         } else {
             let name = sanitize_symbol(def.name.as_str(), helper_idx);
             helper_idx += 1;
@@ -483,6 +515,7 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
             def,
             label,
             is_main,
+            with_runtime,
             &cstring_index,
             &fn_labels,
             &mut pending_relocs,
@@ -509,6 +542,18 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
     let mut malloc_sym: Option<u32> = None;
     let mut free_sym: Option<u32> = None;
     let mut exit_sym: Option<u32> = None;
+    let mut rt_panic_sym: Option<u32> = None;
+    let mut rt_overflow_sym: Option<u32> = None;
+    let mut rt_map_pages_sym: Option<u32> = None;
+    let mut rt_unmap_pages_sym: Option<u32> = None;
+    let mut rt_remap_pages_sym: Option<u32> = None;
+    let mut rt_copy_sym: Option<u32> = None;
+    let mut rt_fill_sym: Option<u32> = None;
+    let mut rt_compare_sym: Option<u32> = None;
+    let mut rt_remainder_sym: Option<u32> = None;
+    let mut rt_wait_sym: Option<u32> = None;
+    let mut rt_wake_sym: Option<u32> = None;
+    let mut rt_spawn_sym: Option<u32> = None;
     let mut cstring_syms: HashMap<usize, u32> = HashMap::new();
     let mut relocs: Vec<MachoReloc> = Vec::with_capacity(pending_relocs.len());
 
@@ -522,6 +567,26 @@ fn compile_to_macho_inner(bodies: &Bodies, lib_mode: bool) -> Result<Vec<u8>, St
             PendingSym::Malloc => intern_undef(&mut symbols, &mut malloc_sym, "_malloc"),
             PendingSym::Free => intern_undef(&mut symbols, &mut free_sym, "_free"),
             PendingSym::Exit => intern_undef(&mut symbols, &mut exit_sym, "_exit"),
+            PendingSym::RtPanic => intern_undef(&mut symbols, &mut rt_panic_sym, "_panic"),
+            PendingSym::RtOverflow => intern_undef(&mut symbols, &mut rt_overflow_sym, "_overflow"),
+            PendingSym::RtMapPages => {
+                intern_undef(&mut symbols, &mut rt_map_pages_sym, "_map_pages")
+            }
+            PendingSym::RtUnmapPages => {
+                intern_undef(&mut symbols, &mut rt_unmap_pages_sym, "_unmap_pages")
+            }
+            PendingSym::RtRemapPages => {
+                intern_undef(&mut symbols, &mut rt_remap_pages_sym, "_remap_pages")
+            }
+            PendingSym::RtCopy => intern_undef(&mut symbols, &mut rt_copy_sym, "_rt_copy"),
+            PendingSym::RtFill => intern_undef(&mut symbols, &mut rt_fill_sym, "_rt_fill"),
+            PendingSym::RtCompare => intern_undef(&mut symbols, &mut rt_compare_sym, "_rt_compare"),
+            PendingSym::RtRemainder => {
+                intern_undef(&mut symbols, &mut rt_remainder_sym, "_rt_remainder")
+            }
+            PendingSym::RtWait => intern_undef(&mut symbols, &mut rt_wait_sym, "_wait"),
+            PendingSym::RtWake => intern_undef(&mut symbols, &mut rt_wake_sym, "_wake"),
+            PendingSym::RtSpawn => intern_undef(&mut symbols, &mut rt_spawn_sym, "_spawn"),
             PendingSym::Cstring(chunk_idx) => {
                 if let Some(idx) = cstring_syms.get(&chunk_idx).copied() {
                     idx
@@ -699,6 +764,21 @@ fn is_builtin_callee(callee: ItemId) -> bool {
         .child("os")
         .child("linux")
         .child("exit_group");
+    let intr_root = ItemId::root("std").child("intrinsics");
+    let intr_abort_id = intr_root.child("abort");
+    let intr_overflow_id = intr_root.child("heap_overflow");
+    let intr_fill_bytes_id = intr_root.child("fill_bytes");
+    let intr_spawn_id = intr_root.child("spawn");
+    let intr_wait_id = intr_root.child("wait");
+    let intr_timed_wait_id = intr_root.child("timed_wait");
+    let intr_wake_id = intr_root.child("wake");
+    let intr_wake_all_id = intr_root.child("wake_all");
+    let intr_simd_from_array_id = intr_root.child("simd_from_array");
+    let intr_simd_to_array_id = intr_root.child("simd_to_array");
+    let intr_simd_splat_id = intr_root.child("simd_splat");
+    let intr_simd_eq_id = intr_root.child("simd_eq");
+    let intr_simd_select_id = intr_root.child("simd_select");
+    let intr_simd_to_bitmask_id = intr_root.child("simd_to_bitmask");
     let bits = callee.to_bits();
     callee == enter_main_id
         || callee == leave_main_id
@@ -708,6 +788,20 @@ fn is_builtin_callee(callee: ItemId) -> bool {
         || callee == read_id
         || callee == write_id
         || callee == exit_group_id
+        || callee == intr_abort_id
+        || callee == intr_overflow_id
+        || callee == intr_fill_bytes_id
+        || callee == intr_spawn_id
+        || callee == intr_wait_id
+        || callee == intr_timed_wait_id
+        || callee == intr_wake_id
+        || callee == intr_wake_all_id
+        || callee == intr_simd_from_array_id
+        || callee == intr_simd_to_array_id
+        || callee == intr_simd_splat_id
+        || callee == intr_simd_eq_id
+        || callee == intr_simd_select_id
+        || callee == intr_simd_to_bitmask_id
         || bits == CORE_SLICE_LEN_BITS
         || bits == CORE_SLICE_INDEX_RANGE_TO_BITS
         || bits == CORE_SLICE_ITER_BITS
@@ -893,6 +987,7 @@ fn lower_function(
     def: &Defined,
     label: Label,
     is_main: bool,
+    with_runtime: bool,
     cstring_index: &HashMap<ItemId, usize>,
     fn_labels: &HashMap<ItemId, Label>,
     pending_relocs: &mut Vec<PendingCallReloc>,
@@ -973,6 +1068,141 @@ fn lower_function(
         asm.ret(Reg::X30);
         return Ok(());
     }
+    if is_name_suffix(fn_name, "darwin_map_pages") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtMapPages);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_unmap_pages") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtUnmapPages);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_remap_pages") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtRemapPages);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_copy") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtCopy);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_fill") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.uxtb(Reg::X1, Reg::X2);
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtFill);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_compare") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtCompare);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_wait") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtWait);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_wake") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtWake);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_spawn") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        asm.mov_reg(Reg::X1, Reg::X2)?;
+        asm.mov_reg(Reg::X2, Reg::X4)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtSpawn);
+        asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_panic") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtPanic);
+        asm.brk(1);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_overflow") {
+        asm.define_label(label)?;
+        asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+        asm.mov_reg(Reg::X29, Reg::SP)?;
+        emit_rt_call(asm, pending_relocs, PendingSym::RtOverflow);
+        asm.brk(1);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_simd_eq_bitmask") {
+        // (a: *const u8, b: *const u8) -> u64
+        // Uses NEON: ldr q0, [x0]; ldr q1, [x2]; cmeq v0.16b, v0.16b, v1.16b;
+        // neon_bitmask16(x0, v0, v1, x10).
+        asm.define_label(label)?;
+        asm.ldr_q(VReg::V0, Reg::X0, 0)?;
+        asm.ldr_q(VReg::V1, Reg::X2, 0)?;
+        asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+        asm.neon_bitmask16(Reg::X0, VReg::V0, VReg::V1, Reg::X10)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
+    if is_name_suffix(fn_name, "darwin_simd_splat_eq_bitmask") {
+        // (ptr: *const u8, byte: u8) -> u64
+        // Uses NEON: ldr q0, [x0]; dup v1.16b, w2; cmeq v0.16b, v0.16b, v1.16b;
+        // neon_bitmask16(x0, v0, v1, x10).
+        asm.define_label(label)?;
+        asm.ldr_q(VReg::V0, Reg::X0, 0)?;
+        asm.dup_v16b(VReg::V1, Reg::X2);
+        asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+        asm.neon_bitmask16(Reg::X0, VReg::V0, VReg::V1, Reg::X10)?;
+        asm.ret(Reg::X30);
+        return Ok(());
+    }
 
     let Some(source) = &def.source else {
         return Err(format!("function `{}` has no MIR body", def.name.as_str()));
@@ -1002,6 +1232,7 @@ fn lower_function(
         option_locals: HashSet::new(),
         promoted,
         saved_pairs,
+        with_runtime,
     };
 
     asm.define_label(label)?;
@@ -1070,6 +1301,21 @@ fn lower_body<'a>(
         .child("os")
         .child("linux")
         .child("exit_group");
+    let intr_root = ItemId::root("std").child("intrinsics");
+    let intr_abort_id = intr_root.child("abort");
+    let intr_overflow_id = intr_root.child("heap_overflow");
+    let intr_fill_bytes_id = intr_root.child("fill_bytes");
+    let intr_spawn_id = intr_root.child("spawn");
+    let intr_wait_id = intr_root.child("wait");
+    let intr_timed_wait_id = intr_root.child("timed_wait");
+    let intr_wake_id = intr_root.child("wake");
+    let intr_wake_all_id = intr_root.child("wake_all");
+    let intr_simd_from_array_id = intr_root.child("simd_from_array");
+    let intr_simd_to_array_id = intr_root.child("simd_to_array");
+    let intr_simd_splat_id = intr_root.child("simd_splat");
+    let intr_simd_eq_id = intr_root.child("simd_eq");
+    let intr_simd_select_id = intr_root.child("simd_select");
+    let intr_simd_to_bitmask_id = intr_root.child("simd_to_bitmask");
 
     for stmt in body {
         match stmt {
@@ -1460,6 +1706,80 @@ fn lower_body<'a>(
                 } else if callee_bits == CORE_SLICE_ITER_DROP_BITS {
                     asm.movz(Reg::X9, 0, 0)?;
                     emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)?;
+                } else if callee == intr_abort_id {
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtPanic);
+                    asm.brk(1);
+                } else if callee == intr_overflow_id {
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtOverflow);
+                    asm.brk(1);
+                } else if callee == intr_fill_bytes_id && arg_list.len() == 3 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+                    asm.uxtb(Reg::X1, Reg::X1);
+                    emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtFill);
+                } else if callee == intr_spawn_id && arg_list.len() == 3 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtSpawn);
+                    emit_store_slot_word(asm, Reg::X0, local, 0, &frame_state.promoted)?;
+                } else if callee == intr_wait_id && arg_list.len() == 2 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+                    asm.movz(Reg::X2, 0, 0)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtWait);
+                } else if callee == intr_timed_wait_id && arg_list.len() == 3 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtWait);
+                } else if callee == intr_wake_id && arg_list.len() == 2 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtWake);
+                } else if callee == intr_wake_all_id && arg_list.len() == 1 {
+                    emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+                    asm.mov_imm64(Reg::X1, 0xffff_ffff)?;
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtWake);
+                } else if (callee == intr_simd_from_array_id || callee == intr_simd_to_array_id)
+                    && arg_list.len() == 1
+                {
+                    let Operand::Copy(src_local) = arg_list[0] else {
+                        return Err("SIMD array conversion requires local operand".to_string());
+                    };
+                    emit_load_slot_q(asm, VReg::V0, src_local)?;
+                    emit_store_slot_q(asm, VReg::V0, local)?;
+                } else if callee == intr_simd_splat_id && arg_list.len() == 1 {
+                    emit_load_operand(asm, arg_list[0], Reg::X9, &frame_state.promoted)?;
+                    asm.dup_v16b(VReg::V0, Reg::X9);
+                    emit_store_slot_q(asm, VReg::V0, local)?;
+                } else if callee == intr_simd_eq_id && arg_list.len() == 2 {
+                    let (Operand::Copy(a), Operand::Copy(b)) = (arg_list[0], arg_list[1]) else {
+                        return Err("`simd_eq` requires local operands".to_string());
+                    };
+                    emit_load_slot_q(asm, VReg::V0, a)?;
+                    emit_load_slot_q(asm, VReg::V1, b)?;
+                    asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                    emit_store_slot_q(asm, VReg::V0, local)?;
+                } else if callee == intr_simd_select_id && arg_list.len() == 3 {
+                    let (Operand::Copy(m), Operand::Copy(a), Operand::Copy(b)) =
+                        (arg_list[0], arg_list[1], arg_list[2])
+                    else {
+                        return Err("`simd_select` requires local operands".to_string());
+                    };
+                    emit_load_slot_q(asm, VReg::V0, m)?;
+                    emit_load_slot_q(asm, VReg::V1, a)?;
+                    emit_load_slot_q(asm, VReg::V2, b)?;
+                    asm.bsl_v16b(VReg::V0, VReg::V1, VReg::V2);
+                    emit_store_slot_q(asm, VReg::V0, local)?;
+                } else if callee == intr_simd_to_bitmask_id && arg_list.len() == 1 {
+                    let Operand::Copy(m) = arg_list[0] else {
+                        return Err("`simd_to_bitmask` requires local operand".to_string());
+                    };
+                    emit_load_slot_q(asm, VReg::V0, m)?;
+                    asm.neon_bitmask16(Reg::X9, VReg::V0, VReg::V1, Reg::X10)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0, &frame_state.promoted)?;
                 } else if let Some(target_label) = fn_labels.get(&callee).copied() {
                     if arg_list.len() > 4 {
                         return Err(format!(
@@ -1514,13 +1834,18 @@ fn lower_body<'a>(
                 asm.ret(Reg::X30);
             }
             Statement::Unreachable | Statement::Abort(_) => {
-                asm.movz(Reg::X0, 1, 0)?;
-                let bl_off = asm.bl_reloc();
-                pending_relocs.push(PendingCallReloc {
-                    offset: bl_off,
-                    sym: PendingSym::Exit,
-                    kind: Arm64Reloc::Branch26,
-                });
+                if frame_state.with_runtime {
+                    emit_rt_call(asm, pending_relocs, PendingSym::RtPanic);
+                    asm.brk(1);
+                } else {
+                    asm.movz(Reg::X0, 1, 0)?;
+                    let bl_off = asm.bl_reloc();
+                    pending_relocs.push(PendingCallReloc {
+                        offset: bl_off,
+                        sym: PendingSym::Exit,
+                        kind: Arm64Reloc::Branch26,
+                    });
+                }
             }
             other => {
                 return Err(format!("unsupported MIR statement `{other:?}`"));
@@ -1632,6 +1957,72 @@ fn lower_assign<'a>(
                 .repeat_locals
                 .insert(local, (arg_list[0], byte_len));
             Ok(())
+        }
+        Rvalue::Intrinsic(Intrinsic::MapPages, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() != 1 {
+                return Err("expected 1 argument to `Intrinsic::MapPages`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_rt_call(asm, pending_relocs, PendingSym::RtMapPages);
+            emit_store_slot_word(asm, Reg::X0, local, 0, &frame_state.promoted)
+        }
+        Rvalue::Intrinsic(Intrinsic::UnmapPages, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() != 2 {
+                return Err("expected 2 arguments to `Intrinsic::UnmapPages`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+            emit_rt_call(asm, pending_relocs, PendingSym::RtUnmapPages);
+            Ok(())
+        }
+        Rvalue::Intrinsic(Intrinsic::RemapPages, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() != 3 {
+                return Err("expected 3 arguments to `Intrinsic::RemapPages`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+            emit_rt_call(asm, pending_relocs, PendingSym::RtRemapPages);
+            emit_store_slot_word(asm, Reg::X0, local, 0, &frame_state.promoted)
+        }
+        Rvalue::Intrinsic(Intrinsic::Wait, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() < 2 || arg_list.len() > 3 {
+                return Err("expected 2 or 3 arguments to `Intrinsic::Wait`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+            if arg_list.len() == 3 {
+                emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+            } else {
+                asm.movz(Reg::X2, 0, 0)?;
+            }
+            emit_rt_call(asm, pending_relocs, PendingSym::RtWait);
+            Ok(())
+        }
+        Rvalue::Intrinsic(Intrinsic::Wake, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() != 2 {
+                return Err("expected 2 arguments to `Intrinsic::Wake`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+            emit_rt_call(asm, pending_relocs, PendingSym::RtWake);
+            Ok(())
+        }
+        Rvalue::Intrinsic(Intrinsic::Spawn, args) => {
+            let arg_list: Vec<Operand> = args.clone().collect();
+            if arg_list.len() != 3 {
+                return Err("expected 3 arguments to `Intrinsic::Spawn`".to_string());
+            }
+            emit_load_operand(asm, arg_list[0], Reg::X0, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[1], Reg::X1, &frame_state.promoted)?;
+            emit_load_operand(asm, arg_list[2], Reg::X2, &frame_state.promoted)?;
+            emit_rt_call(asm, pending_relocs, PendingSym::RtSpawn);
+            emit_store_slot_word(asm, Reg::X0, local, 0, &frame_state.promoted)
         }
         Rvalue::Cast(_, to_ty, op)
         | Rvalue::TruncatingCast(_, to_ty, op)
@@ -1898,6 +2289,39 @@ fn emit_store_slot_word(
     asm.mov_imm64(Reg::X11, off as u64)?;
     asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
     asm.str64(src, Reg::X11, 0)
+}
+
+fn emit_rt_call(
+    asm: &mut Assembler,
+    pending_relocs: &mut Vec<PendingCallReloc>,
+    sym: PendingSym,
+) {
+    let bl_off = asm.bl_reloc();
+    pending_relocs.push(PendingCallReloc {
+        offset: bl_off,
+        sym,
+        kind: Arm64Reloc::Branch26,
+    });
+}
+
+fn emit_load_slot_q(asm: &mut Assembler, vt: VReg, local: u32) -> Result<(), String> {
+    let off = local * 16;
+    if off <= 65520 {
+        return asm.ldr_q(vt, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.ldr_q(vt, Reg::X11, 0)
+}
+
+fn emit_store_slot_q(asm: &mut Assembler, vt: VReg, local: u32) -> Result<(), String> {
+    let off = local * 16;
+    if off <= 65520 {
+        return asm.str_q(vt, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.str_q(vt, Reg::X11, 0)
 }
 
 fn emit_adjust_sp(asm: &mut Assembler, frame_size: u32, add: bool) -> Result<(), String> {
