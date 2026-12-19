@@ -1,0 +1,207 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 scalar floating-point (`f32` / `f64`) code generation helpers.
+
+use arm64::{Assembler, Cond, Reg, VReg};
+
+/// Scalar floating-point precision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatWidth {
+    F32,
+    F64,
+}
+
+/// Binary floating-point arithmetic operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Unary floating-point operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatUnOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Trunc,
+}
+
+/// IEEE-754 floating-point comparison predicate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+pub fn emit_load_float(
+    asm: &mut Assembler,
+    width: FloatWidth,
+    vt: VReg,
+    base: Reg,
+    offset: u32,
+) -> Result<(), String> {
+    match width {
+        FloatWidth::F32 => asm.ldr_s(vt, base, offset),
+        FloatWidth::F64 => asm.ldr_d(vt, base, offset),
+    }
+}
+
+pub fn emit_store_float(
+    asm: &mut Assembler,
+    width: FloatWidth,
+    vt: VReg,
+    base: Reg,
+    offset: u32,
+) -> Result<(), String> {
+    match width {
+        FloatWidth::F32 => asm.str_s(vt, base, offset),
+        FloatWidth::F64 => asm.str_d(vt, base, offset),
+    }
+}
+
+/// Moves raw IEEE-754 bits from GPR `src` into scalar FP register `vd`.
+pub fn emit_float_from_bits(asm: &mut Assembler, width: FloatWidth, vd: VReg, src: Reg) {
+    match width {
+        FloatWidth::F32 => asm.fmov_s_w(vd, src),
+        FloatWidth::F64 => asm.fmov_d_x(vd, src),
+    }
+}
+
+/// Moves raw IEEE-754 bits from scalar FP register `src` into GPR `dst`.
+pub fn emit_float_to_bits(asm: &mut Assembler, width: FloatWidth, dst: Reg, src: VReg) {
+    match width {
+        FloatWidth::F32 => asm.fmov_w_s(dst, src),
+        FloatWidth::F64 => asm.fmov_x_d(dst, src),
+    }
+}
+
+pub fn emit_float_binop(
+    asm: &mut Assembler,
+    op: FloatBinOp,
+    width: FloatWidth,
+    vd: VReg,
+    vn: VReg,
+    vm: VReg,
+) {
+    match (op, width) {
+        (FloatBinOp::Add, FloatWidth::F32) => asm.fadd_s(vd, vn, vm),
+        (FloatBinOp::Add, FloatWidth::F64) => asm.fadd_d(vd, vn, vm),
+        (FloatBinOp::Sub, FloatWidth::F32) => asm.fsub_s(vd, vn, vm),
+        (FloatBinOp::Sub, FloatWidth::F64) => asm.fsub_d(vd, vn, vm),
+        (FloatBinOp::Mul, FloatWidth::F32) => asm.fmul_s(vd, vn, vm),
+        (FloatBinOp::Mul, FloatWidth::F64) => asm.fmul_d(vd, vn, vm),
+        (FloatBinOp::Div, FloatWidth::F32) => asm.fdiv_s(vd, vn, vm),
+        (FloatBinOp::Div, FloatWidth::F64) => asm.fdiv_d(vd, vn, vm),
+    }
+}
+
+pub fn emit_float_unop(
+    asm: &mut Assembler,
+    op: FloatUnOp,
+    width: FloatWidth,
+    vd: VReg,
+    vn: VReg,
+) {
+    match (op, width) {
+        (FloatUnOp::Neg, FloatWidth::F32) => asm.fneg_s(vd, vn),
+        (FloatUnOp::Neg, FloatWidth::F64) => asm.fneg_d(vd, vn),
+        (FloatUnOp::Abs, FloatWidth::F32) => asm.fabs_s(vd, vn),
+        (FloatUnOp::Abs, FloatWidth::F64) => asm.fabs_d(vd, vn),
+        (FloatUnOp::Sqrt, FloatWidth::F32) => asm.fsqrt_s(vd, vn),
+        (FloatUnOp::Sqrt, FloatWidth::F64) => asm.fsqrt_d(vd, vn),
+        (FloatUnOp::Trunc, FloatWidth::F32) => asm.frintz_s(vd, vn),
+        (FloatUnOp::Trunc, FloatWidth::F64) => asm.frintz_d(vd, vn),
+    }
+}
+
+/// Emits `FCMP` followed by `CSET` using NaN-safe AArch64 condition codes:
+/// - `Eq` -> `EQ` (false on NaN)
+/// - `Ne` -> `NE` (true on NaN)
+/// - `Lt` -> `MI` (false on NaN; `LT` would be true when unordered!)
+/// - `Le` -> `LS` (false on NaN)
+/// - `Gt` -> `GT` (false on NaN)
+/// - `Ge` -> `GE` (false on NaN)
+pub fn emit_float_cmp(
+    asm: &mut Assembler,
+    width: FloatWidth,
+    dst: Reg,
+    vn: VReg,
+    vm: VReg,
+    cmp: FloatCmp,
+) {
+    match width {
+        FloatWidth::F32 => asm.fcmp_s(vn, vm),
+        FloatWidth::F64 => asm.fcmp_d(vn, vm),
+    }
+    let cond = match cmp {
+        FloatCmp::Eq => Cond::EQ,
+        FloatCmp::Ne => Cond::NE,
+        FloatCmp::Lt => Cond::MI,
+        FloatCmp::Le => Cond::LS,
+        FloatCmp::Gt => Cond::GT,
+        FloatCmp::Ge => Cond::GE,
+    };
+    asm.cset(dst, cond);
+}
+
+pub fn emit_int_to_float(
+    asm: &mut Assembler,
+    width: FloatWidth,
+    signed: bool,
+    src_is_64: bool,
+    vd: VReg,
+    rn: Reg,
+) {
+    match (signed, width, src_is_64) {
+        (true, FloatWidth::F32, false) => asm.scvtf_s_w(vd, rn),
+        (true, FloatWidth::F32, true) => asm.scvtf_s_x(vd, rn),
+        (true, FloatWidth::F64, false) => asm.scvtf_d_w(vd, rn),
+        (true, FloatWidth::F64, true) => asm.scvtf_d_x(vd, rn),
+        (false, FloatWidth::F32, false) => asm.ucvtf_s_w(vd, rn),
+        (false, FloatWidth::F32, true) => asm.ucvtf_s_x(vd, rn),
+        (false, FloatWidth::F64, false) => asm.ucvtf_d_w(vd, rn),
+        (false, FloatWidth::F64, true) => asm.ucvtf_d_x(vd, rn),
+    }
+}
+
+pub fn emit_float_to_int(
+    asm: &mut Assembler,
+    width: FloatWidth,
+    signed: bool,
+    dst_is_64: bool,
+    rd: Reg,
+    vn: VReg,
+) {
+    match (signed, width, dst_is_64) {
+        (true, FloatWidth::F32, false) => asm.fcvtzs_w_s(rd, vn),
+        (true, FloatWidth::F32, true) => asm.fcvtzs_x_s(rd, vn),
+        (true, FloatWidth::F64, false) => asm.fcvtzs_w_d(rd, vn),
+        (true, FloatWidth::F64, true) => asm.fcvtzs_x_d(rd, vn),
+        (false, FloatWidth::F32, false) => asm.fcvtzu_w_s(rd, vn),
+        (false, FloatWidth::F32, true) => asm.fcvtzu_x_s(rd, vn),
+        (false, FloatWidth::F64, false) => asm.fcvtzu_w_d(rd, vn),
+        (false, FloatWidth::F64, true) => asm.fcvtzu_x_d(rd, vn),
+    }
+}
+
+pub fn emit_float_cast(
+    asm: &mut Assembler,
+    src_width: FloatWidth,
+    dst_width: FloatWidth,
+    vd: VReg,
+    vn: VReg,
+) {
+    match (src_width, dst_width) {
+        (FloatWidth::F32, FloatWidth::F64) => asm.fcvt_d_s(vd, vn),
+        (FloatWidth::F64, FloatWidth::F32) => asm.fcvt_s_d(vd, vn),
+        _ => {}
+    }
+}

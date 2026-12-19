@@ -5,14 +5,25 @@
 //! caches, and relocation emission using [`object::Arm64Reloc`].
 
 use crate::encode::{
-    self, Cond, Reg, VReg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
-    enc_addp_v16b, enc_addv_b16, enc_adrp_placeholder, enc_and_reg, enc_and_v16b, enc_asr_reg,
-    enc_b, enc_b_cond, enc_bl, enc_brk, enc_bsl_v16b, enc_cmeq_v16b, enc_cmp_imm, enc_cmp_reg,
-    enc_dup_v16b, enc_dup_v2d, enc_eor_reg, enc_fmov_d_x, enc_fmov_x_d, enc_ldp_off, enc_ldp_post,
-    enc_ldr32, enc_ldr64, enc_ldr_q, enc_ldrb8, enc_ldrh16, enc_lsl_reg, enc_lsr_reg, enc_movk,
-    enc_movz, enc_msub, enc_mul, enc_orr_reg, enc_ret, enc_sdiv, enc_shrn_v8b, enc_stp_off,
-    enc_stp_pre, enc_str32, enc_str64, enc_str_q, enc_strb8, enc_strh16, enc_sub_imm, enc_sub_reg,
-    enc_svc, enc_sxtb, enc_sxth, enc_udiv, enc_uxtb, enc_uxth,
+    self, Cond, Reg, VReg, enc_adcs_reg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
+    enc_addp_v16b, enc_adds_reg, enc_addv_b8, enc_addv_b16, enc_adrp_placeholder, enc_and_reg,
+    enc_and_v16b, enc_asr_reg, enc_b, enc_b_cond, enc_bl, enc_blr, enc_br, enc_brk, enc_bsl_v16b,
+    enc_clz, enc_clz_w, enc_cmeq_v16b, enc_cmp_imm, enc_cmp_reg, enc_cnt_v8b, enc_csel, enc_cset,
+    enc_dmb_ish, enc_dup_v16b, enc_dup_v2d, enc_eor_reg, enc_fabs_d, enc_fabs_s, enc_fadd_d,
+    enc_fadd_s, enc_fcmp_d, enc_fcmp_s, enc_fcvt_d_s, enc_fcvt_s_d, enc_fcvtzs_w_d, enc_fcvtzs_w_s,
+    enc_fcvtzs_x_d, enc_fcvtzs_x_s, enc_fcvtzu_w_d, enc_fcvtzu_w_s, enc_fcvtzu_x_d, enc_fcvtzu_x_s,
+    enc_fdiv_d, enc_fdiv_s, enc_fmov_d_x, enc_fmov_s_w, enc_fmov_w_s, enc_fmov_x_d, enc_fmul_d,
+    enc_fmul_s, enc_fneg_d, enc_fneg_s, enc_frintz_d, enc_frintz_s, enc_fsqrt_d, enc_fsqrt_s,
+    enc_fsub_d, enc_fsub_s, enc_ldar, enc_ldar_w, enc_ldarb, enc_ldarh, enc_ldaxr, enc_ldaxr_w,
+    enc_ldaxrb, enc_ldaxrh, enc_ldp_off, enc_ldp_post, enc_ldr32, enc_ldr64, enc_ldr_d, enc_ldr_q,
+    enc_ldr_s, enc_ldrb8, enc_ldrh16, enc_ldrsb64, enc_ldrsh64, enc_ldrsw, enc_lsl_reg,
+    enc_lsr_reg, enc_movk, enc_movz, enc_msub, enc_mul, enc_orr_reg, enc_rbit, enc_rbit_w, enc_ret,
+    enc_rev, enc_rev16, enc_rev16_w, enc_rev_w, enc_sbcs_reg, enc_scvtf_d_w, enc_scvtf_d_x,
+    enc_scvtf_s_w, enc_scvtf_s_x, enc_sdiv, enc_shrn_v8b, enc_smulh, enc_stlr, enc_stlr_w,
+    enc_stlrb, enc_stlrh, enc_stlxr, enc_stlxr_w, enc_stlxrb, enc_stlxrh, enc_stp_off, enc_stp_pre,
+    enc_str32, enc_str64, enc_str_d, enc_str_q, enc_str_s, enc_strb8, enc_strh16, enc_sub_imm,
+    enc_sub_reg, enc_subs_reg, enc_svc, enc_sxtb, enc_sxth, enc_ucvtf_d_w, enc_ucvtf_d_x,
+    enc_ucvtf_s_w, enc_ucvtf_s_x, enc_udiv, enc_umulh, enc_uxtb, enc_uxth, enc_yield,
 };
 use object::Arm64Reloc;
 
@@ -629,6 +640,421 @@ impl Assembler {
 
     pub fn fmov_d_x(&mut self, vd: VReg, rn: Reg) {
         self.emit_u32(enc_fmov_d_x(vd, rn));
+    }
+
+    // --- Atomics (Load-Acquire / Store-Release / Exclusive / Barriers) ---
+
+    pub fn ldar(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldar(rt, rn));
+    }
+
+    pub fn ldar_w(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldar_w(rt, rn));
+    }
+
+    pub fn ldarh(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldarh(rt, rn));
+    }
+
+    pub fn ldarb(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldarb(rt, rn));
+    }
+
+    pub fn stlr(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlr(rt, rn));
+    }
+
+    pub fn stlr_w(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlr_w(rt, rn));
+    }
+
+    pub fn stlrh(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlrh(rt, rn));
+    }
+
+    pub fn stlrb(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlrb(rt, rn));
+    }
+
+    pub fn ldaxr(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldaxr(rt, rn));
+    }
+
+    pub fn ldaxr_w(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldaxr_w(rt, rn));
+    }
+
+    pub fn ldaxrh(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldaxrh(rt, rn));
+    }
+
+    pub fn ldaxrb(&mut self, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_ldaxrb(rt, rn));
+    }
+
+    pub fn stlxr(&mut self, rs: Reg, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlxr(rs, rt, rn));
+    }
+
+    pub fn stlxr_w(&mut self, rs: Reg, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlxr_w(rs, rt, rn));
+    }
+
+    pub fn stlxrh(&mut self, rs: Reg, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlxrh(rs, rt, rn));
+    }
+
+    pub fn stlxrb(&mut self, rs: Reg, rt: Reg, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_stlxrb(rs, rt, rn));
+    }
+
+    pub fn dmb_ish(&mut self) {
+        self.clear_caches();
+        self.emit_u32(enc_dmb_ish());
+    }
+
+    pub fn yield_hint(&mut self) {
+        self.emit_u32(enc_yield());
+    }
+
+    // --- Scalar Floating Point (Single `S` / Double `D`) ---
+
+    pub fn fmov_s_w(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_fmov_s_w(vd, rn));
+    }
+
+    pub fn fmov_w_s(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fmov_w_s(rd, vn));
+    }
+
+    pub fn ldr_s(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.emit_u32(enc_ldr_s(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn str_s(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_str_s(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldr_d(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.emit_u32(enc_ldr_d(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn str_d(&mut self, vt: VReg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        self.emit_u32(enc_str_d(vt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn fadd_s(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fadd_s(vd, vn, vm));
+    }
+
+    pub fn fadd_d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fadd_d(vd, vn, vm));
+    }
+
+    pub fn fsub_s(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fsub_s(vd, vn, vm));
+    }
+
+    pub fn fsub_d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fsub_d(vd, vn, vm));
+    }
+
+    pub fn fmul_s(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fmul_s(vd, vn, vm));
+    }
+
+    pub fn fmul_d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fmul_d(vd, vn, vm));
+    }
+
+    pub fn fdiv_s(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fdiv_s(vd, vn, vm));
+    }
+
+    pub fn fdiv_d(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fdiv_d(vd, vn, vm));
+    }
+
+    pub fn fneg_s(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fneg_s(vd, vn));
+    }
+
+    pub fn fneg_d(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fneg_d(vd, vn));
+    }
+
+    pub fn fabs_s(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fabs_s(vd, vn));
+    }
+
+    pub fn fabs_d(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fabs_d(vd, vn));
+    }
+
+    pub fn fsqrt_s(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fsqrt_s(vd, vn));
+    }
+
+    pub fn fsqrt_d(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fsqrt_d(vd, vn));
+    }
+
+    pub fn fcmp_s(&mut self, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fcmp_s(vn, vm));
+    }
+
+    pub fn fcmp_d(&mut self, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_fcmp_d(vn, vm));
+    }
+
+    pub fn scvtf_s_w(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_scvtf_s_w(vd, rn));
+    }
+
+    pub fn scvtf_s_x(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_scvtf_s_x(vd, rn));
+    }
+
+    pub fn scvtf_d_w(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_scvtf_d_w(vd, rn));
+    }
+
+    pub fn scvtf_d_x(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_scvtf_d_x(vd, rn));
+    }
+
+    pub fn ucvtf_s_w(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_ucvtf_s_w(vd, rn));
+    }
+
+    pub fn ucvtf_s_x(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_ucvtf_s_x(vd, rn));
+    }
+
+    pub fn ucvtf_d_w(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_ucvtf_d_w(vd, rn));
+    }
+
+    pub fn ucvtf_d_x(&mut self, vd: VReg, rn: Reg) {
+        self.emit_u32(enc_ucvtf_d_x(vd, rn));
+    }
+
+    pub fn fcvtzs_w_s(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzs_w_s(rd, vn));
+    }
+
+    pub fn fcvtzs_x_s(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzs_x_s(rd, vn));
+    }
+
+    pub fn fcvtzs_w_d(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzs_w_d(rd, vn));
+    }
+
+    pub fn fcvtzs_x_d(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzs_x_d(rd, vn));
+    }
+
+    pub fn fcvtzu_w_s(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzu_w_s(rd, vn));
+    }
+
+    pub fn fcvtzu_x_s(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzu_x_s(rd, vn));
+    }
+
+    pub fn fcvtzu_w_d(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzu_w_d(rd, vn));
+    }
+
+    pub fn fcvtzu_x_d(&mut self, rd: Reg, vn: VReg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_fcvtzu_x_d(rd, vn));
+    }
+
+    pub fn fcvt_d_s(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fcvt_d_s(vd, vn));
+    }
+
+    pub fn fcvt_s_d(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_fcvt_s_d(vd, vn));
+    }
+
+    pub fn frintz_s(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_frintz_s(vd, vn));
+    }
+
+    pub fn frintz_d(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_frintz_d(vd, vn));
+    }
+
+    // --- 128-bit Wide Arithmetic, Bit Ops, & Conditional Select ---
+
+    pub fn adds_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_adds_reg(rd, rn, rm));
+    }
+
+    pub fn adcs_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_adcs_reg(rd, rn, rm));
+    }
+
+    pub fn subs_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_subs_reg(rd, rn, rm));
+    }
+
+    pub fn sbcs_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_sbcs_reg(rd, rn, rm));
+    }
+
+    pub fn umulh(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_umulh(rd, rn, rm));
+    }
+
+    pub fn smulh(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_smulh(rd, rn, rm));
+    }
+
+    pub fn clz(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_clz(rd, rn));
+    }
+
+    pub fn clz_w(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_clz_w(rd, rn));
+    }
+
+    pub fn rbit(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rbit(rd, rn));
+    }
+
+    pub fn rbit_w(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rbit_w(rd, rn));
+    }
+
+    pub fn rev(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rev(rd, rn));
+    }
+
+    pub fn rev_w(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rev_w(rd, rn));
+    }
+
+    pub fn rev16(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rev16(rd, rn));
+    }
+
+    pub fn rev16_w(&mut self, rd: Reg, rn: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_rev16_w(rd, rn));
+    }
+
+    pub fn cnt_v8b(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_cnt_v8b(vd, vn));
+    }
+
+    pub fn addv_b8(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_addv_b8(vd, vn));
+    }
+
+    pub fn csel(&mut self, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_csel(rd, rn, rm, cond));
+    }
+
+    pub fn cset(&mut self, rd: Reg, cond: Cond) {
+        self.invalidate_reg(rd);
+        self.emit_u32(enc_cset(rd, cond));
+    }
+
+    // --- Indirect Call/Jump & Narrow Signed Loads / Store Aliases ---
+
+    pub fn blr(&mut self, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_blr(rn));
+    }
+
+    pub fn br(&mut self, rn: Reg) {
+        self.clear_caches();
+        self.emit_u32(enc_br(rn));
+    }
+
+    pub fn ldrsb(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldrsb64(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldrsh(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldrsh64(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn ldrsw(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        self.emit_u32(enc_ldrsw(rt, rn, offset)?);
+        Ok(())
+    }
+
+    pub fn strb(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.strb8(rt, rn, offset)
+    }
+
+    pub fn strh(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.strh16(rt, rn, offset)
+    }
+
+    pub fn str_w(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.str32(rt, rn, offset)
+    }
+
+    /// Emits `CBZ`/`CBNZ`-style compare-and-branch-if-nonzero helper using `CMP` + `B.NE`.
+    pub fn cbnz_via_cmp(&mut self, rt: Reg, target: Label) -> Result<(), String> {
+        self.cmp_imm(rt, 0, false)?;
+        self.b_cond(Cond::NE, target);
+        Ok(())
     }
 
     /// Reduces a 16-byte lane mask (`0xff` / `0x00` per byte) in `v_mask` into a

@@ -1,0 +1,92 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Maps `#[system_call = "<name>"]` entries to Darwin C shim symbols
+//! (`_rattle_darwin_sys_<name>`) and emits `BL` relocation calls.
+//!
+//! All Darwin syscalls go through stable `libSystem.B.dylib` wrappers (never raw `svc #0x80`).
+
+use arm64::Assembler;
+
+/// Leading underscore Mach-O symbol prefix for the Darwin syscall shim.
+pub const DARWIN_SYSCALL_PREFIX: &str = "_rattle_darwin_sys_";
+
+/// Formats the Mach-O symbol name for a `#[system_call = "<name>"]` entry.
+pub fn darwin_syscall_symbol(name: &str) -> String {
+    format!("{DARWIN_SYSCALL_PREFIX}{name}")
+}
+
+/// Resolves a `#[system_call = "<name>"]` attribute name to its canonical shim
+/// suffix when it is backed by `compiler/backend/runtime/darwin_syscalls`.
+pub fn resolve_darwin_syscall(name: &str) -> Option<&'static str> {
+    match name {
+        // File / FS I/O
+        "read" => Some("read"),
+        "write" => Some("write"),
+        "readv" => Some("readv"),
+        "writev" => Some("writev"),
+        "pread64" => Some("pread64"),
+        "pwrite64" => Some("pwrite64"),
+        "preadv" => Some("preadv"),
+        "pwritev" => Some("pwritev"),
+        "preadv2" => Some("preadv2"),
+        "pwritev2" => Some("pwritev2"),
+        "openat" | "open" => Some("openat"),
+        "close" => Some("close"),
+        "fstat" => Some("fstat"),
+        "newfstatat" | "stat" | "lstat" => Some("newfstatat"),
+        "fsync" => Some("fsync"),
+        "fdatasync" => Some("fdatasync"),
+        "ftruncate" => Some("ftruncate"),
+        "lseek" => Some("lseek"),
+        "renameat2" | "renameat" | "rename" => Some("renameat2"),
+        "unlinkat" | "unlink" | "rmdir" => Some("unlinkat"),
+        "mkdirat" | "mkdir" => Some("mkdirat"),
+        "getdents64" | "getdents" => Some("getdents64"),
+        "getcwd" => Some("getcwd"),
+        "chdir" => Some("chdir"),
+        "readlinkat" | "readlink" => Some("readlinkat"),
+        "statx" => Some("statx"),
+        // Process / Pipes / Env
+        "pipe2" | "pipe" => Some("pipe2"),
+        "dup" => Some("dup"),
+        "dup2" => Some("dup2"),
+        "dup3" => Some("dup3"),
+        "fcntl" => Some("fcntl"),
+        "ioctl" => Some("ioctl"),
+        "fork" => Some("fork"),
+        "execve" => Some("execve"),
+        "wait4" => Some("wait4"),
+        "kill" => Some("kill"),
+        "getpid" => Some("getpid"),
+        "exit_group" => Some("exit_group"),
+        "sched_getaffinity" => Some("sched_getaffinity"),
+        // Clocks / Random / Signals / Net / Reporting
+        "clock_gettime" => Some("clock_gettime"),
+        "nanosleep" => Some("nanosleep"),
+        "getrandom" => Some("getrandom"),
+        "rt_sigaction" => Some("rt_sigaction"),
+        "rt_sigprocmask" => Some("rt_sigprocmask"),
+        "socket" => Some("socket"),
+        "bind" => Some("bind"),
+        "listen" => Some("listen"),
+        "accept4" | "accept" | "accept4_no_address" => Some("accept4"),
+        "connect" => Some("connect"),
+        "setsockopt" => Some("setsockopt"),
+        "getsockopt" => Some("getsockopt"),
+        "getsockname" => Some("getsockname"),
+        "getpeername" => Some("getpeername"),
+        "shutdown" => Some("shutdown"),
+        "recvmsg" => Some("recvmsg"),
+        "sendmsg" => Some("sendmsg"),
+        "poll" => Some("poll"),
+        "report" => Some("report"),
+        _ => None,
+    }
+}
+
+/// Emits `BL _rattle_darwin_sys_<name>` via `Arm64Reloc::Branch26` for the given
+/// pre-registered symbol table index.
+pub fn emit_darwin_syscall_call(asm: &mut Assembler, sym_index: u32) -> usize {
+    asm.bl_reloc_sym(sym_index)
+}
