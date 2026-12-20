@@ -77,7 +77,19 @@ fn skip_hint(tokens: &mut Lexer<'_>, is_closure: bool) -> bool
     tokens.advance(tokens.token_len());
 
     move_past(tokens, OpenPath);
-    at_hint_name(tokens, is_closure) && skip_bracket(tokens)
+    if !at_hint_name(tokens, is_closure) {
+        return false;
+    }
+    if at_tool(tokens) {
+        let mut item = tokens.checkpoint();
+        item.advance(item.token_len());
+        item.advance(item.token_len());
+        if at_real_name(&item) || at_mark(&item) {
+            item.advance(item.token_len());
+            *tokens = item;
+        }
+    }
+    skip_bracket(tokens)
 }
 
 fn skip_bracket(tokens: &mut Lexer<'_>) -> bool
@@ -174,9 +186,12 @@ fn at_mark(tokens: &Lexer<'_>) -> bool
 fn at_call(tokens: &Lexer<'_>) -> bool
     ensures { result ≡ at_call tokens.now.rest }
 {
-    is_at(tokens, Identifier)
+    (is_at(tokens, Identifier)
         && (is_second(tokens, Bang) || is_second(tokens, ColonColon))
-        && !is_word(tokens, "macro_rules")
+        && !is_word(tokens, "macro_rules"))
+        || ((is_at(tokens, SelfValue) || is_at(tokens, Super) || is_at(tokens, Crate))
+            && is_second(tokens, ColonColon))
+        || is_at(tokens, ColonColon)
 }
 
 #[inline(always)]

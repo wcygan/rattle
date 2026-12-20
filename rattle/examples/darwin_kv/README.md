@@ -8,6 +8,12 @@ A compact, contract-annotated Rattle CLI demo (`#[total] fn replay_log ... ensur
 
 ## Build & Run
 
+Populate `rattle/build/darwin-lib/` once with `rattle/scripts/populate-darwin-lib.sh` (optionally passing `--from <dir>` for prebuilt `.rti`/`.rtc`/`.rtg`/`.o` artifacts) so `rattle/scripts/darwin-dev.sh` auto-discovers `darwin_syscalls_all.o` and prebuilt libraries with zero manual env vars.
+
+```bash
+./rattle/scripts/populate-darwin-lib.sh
+```
+
 Cross-compile `darwin_kv.rtb` + `core..std` `.rtb`s with `arm64_compile`, then link and run natively on Apple Silicon with `global_alloc_darwin.o` and `darwin_syscalls_all.o`:
 
 ```bash

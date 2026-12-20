@@ -18,7 +18,11 @@
 #   RATTLE_REMOTE_WORKDIR       Remote scratch dir (default: /tmp/rattle-darwin-dev)
 #   RATTLE_REMOTE_IFACES        Space-separated remote `.rti` interface paths (optional)
 #   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtg` codegen interface paths (optional)
-#   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls.o` to link
+#   RATTLE_DARWIN_IFACES        Space-separated local `.rti` interface paths (overrides darwin-lib/)
+#   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtc`/`.rtg` codegen interface paths (overrides darwin-lib/)
+#   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls_all.o` to link (overrides darwin-lib/)
+#   (Auto-discovery: if `rattle/build/darwin-lib/` exists relative to this script,
+#    `*.rti`, `*.rtc`/`*.rtg`, `*.o`, and `darwin_syscalls_all.o` are picked up automatically.)
 #   ANTT_BIN                    Local `antt` executable for `prove` (default: antt)
 #   SDKROOT                     macOS SDK path (default: $(xcrun --show-sdk-path))
 #   RATTLE_DARWIN_CACHE         Local cache dir (default: ${TMPDIR:-/tmp}/rattle-darwin-cache)
@@ -150,14 +154,22 @@ remote_emit_objects() {
   cp -f "$cached_rt" "$rt_out"
 }
 
+darwin_lib_dir() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  printf '%s' "${script_dir}/../build/darwin-lib"
+}
+
 resolve_syscalls_obj() {
   if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
     printf '%s' "${DARWIN_SYSCALLS_O}"
     return 0
   fi
-  local script_dir candidate
+  local script_dir lib_dir candidate
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  lib_dir="$(darwin_lib_dir)"
   for candidate in \
+    "${lib_dir}/darwin_syscalls_all.o" \
     "${script_dir}/../build/darwin_syscalls_all.o" \
     "${script_dir}/../compiler/backend/runtime/darwin_syscalls/darwin_syscalls_all.o" \
     "/tmp/darwin_syscalls_all.o"; do
@@ -171,16 +183,44 @@ resolve_syscalls_obj() {
 
 resolve_native_iface_args() {
   local -a args=()
-  local p
-  for p in ${RATTLE_DARWIN_IFACES:-}; do
-    [[ -f "$p" ]] && args+=(--interface "$p")
-  done
-  for p in ${RATTLE_DARWIN_CG_IFACES:-}; do
-    [[ -f "$p" ]] && args+=(--codegen-interface "$p")
-  done
+  local p lib_dir
+  lib_dir="$(darwin_lib_dir)"
+
+  if [[ -n "${RATTLE_DARWIN_IFACES:-}" ]]; then
+    for p in ${RATTLE_DARWIN_IFACES}; do
+      [[ -f "$p" ]] && args+=(--interface "$p")
+    done
+  elif [[ -d "$lib_dir" ]]; then
+    for p in "$lib_dir"/*.rti; do
+      [[ -f "$p" ]] && args+=(--interface "$p")
+    done
+  fi
+
+  if [[ -n "${RATTLE_DARWIN_CG_IFACES:-}" ]]; then
+    for p in ${RATTLE_DARWIN_CG_IFACES}; do
+      [[ -f "$p" ]] && args+=(--codegen-interface "$p")
+    done
+  elif [[ -d "$lib_dir" ]]; then
+    for p in "$lib_dir"/*.rtc "$lib_dir"/*.rtg; do
+      [[ -f "$p" ]] && args+=(--codegen-interface "$p")
+    done
+  fi
+
   if [[ ${#args[@]} -gt 0 ]]; then
     printf '%s\n' "${args[@]}"
   fi
+}
+
+resolve_darwin_lib_objects() {
+  local lib_dir p base
+  lib_dir="$(darwin_lib_dir)"
+  [[ -d "$lib_dir" ]] || return 0
+  for p in "$lib_dir"/*.o; do
+    [[ -f "$p" ]] || continue
+    base="$(basename "$p")"
+    [[ "$base" == "darwin_syscalls_all.o" ]] && continue
+    printf '%s\n' "$p"
+  done
 }
 
 link_local_darwin() {
@@ -203,6 +243,10 @@ link_local_darwin() {
   if sysobj="$(resolve_syscalls_obj)"; then
     ld_args+=("$sysobj")
   fi
+  local lib_obj=""
+  while IFS= read -r lib_obj; do
+    [[ -n "$lib_obj" ]] && ld_args+=("$lib_obj")
+  done < <(resolve_darwin_lib_objects)
   /usr/bin/ld "${ld_args[@]}"
 }
 
@@ -223,12 +267,22 @@ main() {
   if native_cli="$(find_native_cli)"; then
     case "$cmd" in
       check)
-        "$native_cli" check "$src" "$@" || rc=$?
+        local extra_check_args=()
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && extra_check_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
+        "$native_cli" check "$src" ${extra_check_args[@]+"${extra_check_args[@]}"} "$@" || rc=$?
         ;;
       prove)
         local antt_extra=("$@")
+        local extra_prove_args=()
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && extra_prove_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
         local plan
-        if plan="$("$native_cli" prove "$src" --emit-plan)"; then
+        if plan="$("$native_cli" prove "$src" --emit-plan ${extra_prove_args[@]+"${extra_prove_args[@]}"})"; then
           local line tag tool
           while IFS= read -r line; do
             if [[ "$line" == PLAN_ANTT$'\t'* ]]; then
@@ -260,13 +314,18 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && extra_build_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local lib_objs=()
+        local lib_obj=""
+        while IFS= read -r lib_obj; do
+          [[ -n "$lib_obj" ]] && lib_objs+=("$lib_obj")
+        done < <(resolve_darwin_lib_objects)
         local plan
         if plan="$("$native_cli" build "$src" --emit-plan ${extra_build_args[@]+"${extra_build_args[@]}"} "$@")"; then
           local line
           while IFS= read -r line; do
             if [[ "$line" == PLAN_LD$'\t'* ]]; then
               IFS=$'\t' read -r -a parts <<< "$line"
-              "${parts[1]}" "${parts[@]:2}" || rc=$?
+              "${parts[1]}" "${parts[@]:2}" ${lib_objs[@]+"${lib_objs[@]}"} || rc=$?
             else
               printf '%s\n' "$line"
             fi
@@ -297,13 +356,18 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && cli_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local lib_objs=()
+        local lib_obj=""
+        while IFS= read -r lib_obj; do
+          [[ -n "$lib_obj" ]] && lib_objs+=("$lib_obj")
+        done < <(resolve_darwin_lib_objects)
         local plan
         if plan="$("$native_cli" run "$src" --emit-plan ${cli_args[@]+"${cli_args[@]}"})"; then
           local line
           while IFS= read -r line; do
             if [[ "$line" == PLAN_LD$'\t'* ]]; then
               IFS=$'\t' read -r -a parts <<< "$line"
-              "${parts[1]}" "${parts[@]:2}" || { rc=$?; break; }
+              "${parts[1]}" "${parts[@]:2}" ${lib_objs[@]+"${lib_objs[@]}"} || { rc=$?; break; }
             elif [[ "$line" == PLAN_EXEC$'\t'* ]]; then
               IFS=$'\t' read -r -a parts <<< "$line"
               if [[ ${#prog_args[@]} -gt 0 ]]; then

@@ -10,7 +10,8 @@ ghost {
     array_type_rest, as_trait, binder, borrow_access, bound, bound_list, bounds_up_to, capture,
     captures, closing_angle, const_or_mut, dyn_type, fn_input, fn_type, further_segments_up_to,
     generic_argument, generic_argument_list, generic_arguments_up_to, impl_type, input_list,
-    inputs_up_to, lifetimes, name, path, path_rest, plus, pointer_type, qualifier, reference_type,
+    inputs_up_to, lifetimes, more_bounds_up_to, name, path, path_rest, plus, pointer_type,
+    qualifier, reference_type,
     result_type, segment, segment_arguments, trait_path, tuple_type, tuple_type_rest, ty, type_list,
     types_up_to, use_bound
 };
@@ -590,9 +591,19 @@ pub(super) fn bound_list(parser: &mut Parser<'_>, clauses: bool)
 pub(super) fn bounds(parser: &mut Parser<'_>, clauses: bool, limit: u32)
     ensures { Begins (bounds_up_to clauses limit) (rounds limit 5 parser.old) parser.old parser.new }
 {
-    if parser.allows(limit) && at_bound(parser, clauses) {
+    if parser.allows(limit) && at_bound(parser, false) {
         parser.later(&[Task::MoreBounds(clauses, limit - 1)]);
         bound(parser);
+    }
+}
+
+pub(super) fn more_bounds(parser: &mut Parser<'_>, clauses: bool, limit: u32)
+    ensures { Begins (more_bounds_up_to clauses limit) (rounds limit 5 parser.old) parser.old parser.new }
+{
+    if parser.eat(Plus) {
+        bounds(parser, clauses, limit);
+    } else if at_bound(parser, clauses) {
+        parser.fail(Error::Expected(Plus));
     }
 }
 

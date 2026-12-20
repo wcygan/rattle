@@ -10,7 +10,7 @@ use Rattle.syntax.crate.needs {𝓁} as goal
 from Rattle.syntax.specs.Internal.Nesting use nested_rule, unlimited
 from Rattle.syntax.specs.Internal.Productions use
     access, angle_comma, annotation, any_type, array_length, array_type, binder, borrow_access,
-    bound, bound_list, capture, closing_angle, const_or_mut, dyn_type, fn_input, fn_type,
+    bound, bound_list, bounds_up_to, capture, closing_angle, const_or_mut, dyn_type, fn_input, fn_type,
     generic_argument, generic_argument_list, impl_type, inputs_up_to, name, path, plus,
     pointer_type, qualifier, reference_type, result_type, segment, segment_arguments, tuple_type,
     ty, type_list, unqualified_path
@@ -90,11 +90,11 @@ unfolding bound_list
 parser-types-bound_list-returns known = (grind_qf, grind)
 
 pub parser-types-bounds-returns : goal.parser-types-bounds-returns-goal
-parser-types-bounds-returns known =
-    (grind_qf (
-        repeat_down known.args.limit (non (at_bound known.args.clauses))
-          (bound >> plus known.args.clauses) (state_of known.args.parser.old)),
-      grind)
+unfolding bounds_up_to
+parser-types-bounds-returns known = (grind_qf, grind)
+
+pub parser-types-more_bounds-returns : goal.parser-types-more_bounds-returns-goal
+parser-types-more_bounds-returns known = (grind_qf, grind)
 
 pub parser-types-captures-returns-then-at_angle_end :
     goal.parser-types-captures-returns-then-at_angle_end-goal

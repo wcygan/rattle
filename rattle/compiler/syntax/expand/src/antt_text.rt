@@ -96,6 +96,8 @@ enum After {
     Fn,
     /// A clause's keyword, and its `*` if it has one.
     Keyword,
+    /// `$` right after a clause keyword, introducing a metavariable label.
+    KeywordDollar,
     /// `for`, in a function's header.
     For,
     Ghost,
@@ -151,7 +153,9 @@ impl Finder {
         }
 
         self.after = match spelling {
+            "$" if after == After::Keyword => After::KeywordDollar,
             "$" => After::Dollar,
+            _ if after == After::KeywordDollar && is_name => After::Opening,
             _ if after == After::Dollar && is_name => After::Other,
             "prove" if !matches!(after, After::Keyword | After::Ghost) => After::Prove,
             "!" if after == After::Prove => After::Opening,

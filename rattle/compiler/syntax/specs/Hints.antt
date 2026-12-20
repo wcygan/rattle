@@ -12,7 +12,7 @@ from Rattle.syntax.types use
     Bang, End, Identifier, OpenExpression, OpenPath, Quoted, SlashStar, Unknown
 from RattleLemmas.Tests use if◌then◌else◌
 from RattleLemmas.Text use codes
-from std.Bool use Bool, false, ◌&&◌
+from std.Bool use Bool, false, ◌&&◌, ◌||◌
 from std.Option use Option, none as None, some as Some
 
 -- As in `#[rattlefmt::skip]`.
@@ -70,7 +70,9 @@ unfoldable pub after_hint : (is_closure : Bool) → Input → Option Input
 after_hint is_closure input =
     let bracket = after_optional Bang (after_token input) in
     let name = after_optional OpenPath (after_token bracket) in
-    let rest = after_bracket MAX_FILE_BYTES name in
+    let item = after_token (after_token name) in
+    let body = if at_tool name && (at_real_name item || at_mark item) then after_token item else name in
+    let rest = after_bracket MAX_FILE_BYTES body in
     if next "#" input && next "[" bracket && at_hint_name is_closure name then rest else None
 
 unfoldable pub after_hints : (limit : ℕ) (is_closure : Bool) → Input → Input
@@ -84,7 +86,10 @@ unfoldable pub hints_len : (is_closure : Bool) → Input → ℕ
 hints_len is_closure input = size input - size (after_hints MAX_FILE_BYTES is_closure input)
 
 abbrev pub at_call : Test
-at_call = at Identifier and (second "!" or second "::") and non (at_word (codes "macro_rules"))
+at_call =
+    at Identifier and (second "!" or second "::") and non (at_word (codes "macro_rules"))
+    or (next "self" or next "super" or next "crate") and second "::"
+    or next "::"
 
 unfoldable pub at_hinted_call : Test
 at_hinted_call input = at_call (after_hints MAX_FILE_BYTES false input)

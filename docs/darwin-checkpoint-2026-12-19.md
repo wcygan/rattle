@@ -113,3 +113,37 @@ From the read-only sweeps (`compiler/syntax/specs/` and `compiler/syntax/expand/
 ### 5. Longer-Term Phases (v1 Scope Deferred)
 - **Phase 2 performance:** Register allocation, inlining, and peephole passes in `arm64_baseline` (much faster than porting the 257k-LOC x86-64 `optimizing/` backend).
 - **Verified compilation (`IsCompiledFromDarwin`):** Formalize `arm64_baseline` + `runtime/darwin` + Mach-O `MH_OBJECT` invariants on top of `arm64-model/` (see [`macos-aarch64-blueprint.md`](macos-aarch64-blueprint.md#5-verified-macos-roadmap-bridging-arm64-model-to-refinement)).
+
+---
+
+## Overnight Hardening Checkpoint (2026-12-20, `darwin/self-host-and-syntax-fixes`)
+
+Incremental update on branch `darwin/self-host-and-syntax-fixes` at **`0ec617e7a`** (preserving all earlier history above).
+
+### 1. Verified Status
+- **`rattle/scripts/arm64-selfhost-smoke.sh`:** **36/36 PASS** (34 probes + `codesign -v --strict` + `x18`/`w18 == 0`, ~5s).
+- **`rattle/scripts/arm64-diff-test.sh`:** **29/29 ALL PASSED** against `x86_64-linux`.
+- **Syntax proofs & tests:** `//compiler/syntax:syntax.dev` **0 errors** (`syntax passes its trial.`) and `//compiler/syntax/tests:syntax_tests_run` **PASSED**.
+- **`darwin_syscalls` (`kqueue`/`kevent`):** added `_rattle_darwin_sys_kqueue` and `_rattle_darwin_sys_kevent` C shims (`sizeof(struct kevent) == 32`, `-mmacosx-version-min=14.0`, zero `x18`/`svc`); end-to-end TCP loopback echo + `kqueue`/`kevent` smoke test **PASS** with zero `ld: warning:`.
+- **Darwin library auto-discovery:** added `rattle/scripts/populate-darwin-lib.sh` and `darwin-dev.sh` auto-discovery of `rattle/build/darwin-lib/`.
+
+### 2. Root-Caused & Fixed `arm64_baseline` Correctness Bugs
+- **Nested generic struct projection `cur_owned_args`** (`3f67ce517`, `6ce502cf0`) — fixed `Postorder::results` → `Schedule<T>`.
+- **Nested `OwnedTerm::Named` enums** (`79bd6c3c6`) — fixed `BodyList::new` → `Option<Later<'a, T>>` (`const Z = X + Y` / `const fn` `SIGSEGV`).
+- **Dynamic `site_off` composite impl witness table args** (`c519f5f0e`) — fixed `Answers<T>::get` → `Vec<(u32, T)>` (`const X[0]` infinite loop).
+- **`variant_discriminant` 0-based index** (`0ec617e7a`) — fixed `Ordering::Less=-1/Equal=0/Greater=1` mismatch vs `Statement::Switch` (`&mut` reborrow hang, `Wrapper<T>::into_inner` panic, `match_line` panic).
+- **`elem_stride_bytes` `Ty::Term(*elem_term_idx)`** (`0ec617e7a`) — fixed `[Option<ItemId>; 16]` stride-256 stack smash in `any_is_private` (non-exhaustive `match` `SIGSEGV`).
+- **`vec_elem_and_size` + dynamic `VectorOp::{Swizzle, GetLane, SetLane}`** (`541806279`).
+- **`layout.rt` / `generic.rt` SIMD power-of-two align, `arg_consts`, structural `type_id`** (`54a035c9f`).
+
+### 3. Parser / Macro Bugs #1–#8 Status
+- **#1, #2, #3, #5:** fixed & formally proved.
+- **#6, #7:** fixed (PR `#42`).
+- **#8:** fixed (code landed, Bazel verify pending).
+- **#4 (`m! {} + 1`):** remains spec-level.
+
+### 4. Remaining Follow-Ups
+- `#254 #4` (`emit_dynamic_impl_part_named`), `#257 #3` (`FunctionRef::Function` `is_sret`), and `#257 #4` (`Intrinsic::Transmute`, caused `hash_with` regression when batched).
+- `emit_measure_from` dynamic composite (`Shards::extend` `Filling`).
+- `const_tuple_field` (`Undeclared(generated_*)`).
+- `expand/` Bazel verify on Linux.

@@ -163,6 +163,17 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
     }
 }
 
+/// Power-of-two SIMD alignment clamped to `[1, 16]` bytes (AAPCS64).
+fn simd_align_u32(total: u32) -> u32 {
+    if total >= 16 {
+        16
+    } else if total <= 1 {
+        1
+    } else {
+        total.checked_next_power_of_two().unwrap_or(16)
+    }
+}
+
 /// Rounds `value` up to a multiple of `align` (power of two or arbitrary non-zero).
 pub fn align_up_u32(value: u32, align: u32) -> u32 {
     if align <= 1 {
@@ -271,7 +282,7 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
         Term::FixedSimd(lane_ty, count) => {
             let lane = ty_layout_depth(*lane_ty, terms, registry, depth + 1);
             let total = lane.size.wrapping_mul(*count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         Term::Simd(lane_idx, len_idx) => {
             let lane = match terms.get(*lane_idx as usize) {
@@ -283,7 +294,7 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
                 _ => 16,
             };
             let total = lane.size.wrapping_mul(count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         Term::Named(id, args) => {
             if let Some(def) = registry.get(id) {
@@ -429,7 +440,7 @@ pub fn owned_term_layout_depth_with_args(
                 depth + 1,
             );
             let total = lane.size.wrapping_mul(*count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         OwnedTerm::Simd(lane_idx, len_idx) => {
             let lane = if (*lane_idx as usize) < arg_layouts.len() {
@@ -456,7 +467,7 @@ pub fn owned_term_layout_depth_with_args(
                 }
             };
             let total = lane.size.wrapping_mul(count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         OwnedTerm::Named(id, args) => {
             if let Some(def) = registry.get(id) {
@@ -792,22 +803,14 @@ pub fn field_offset(
 }
 
 /// Returns the discriminant value encoded for `variant` in a named enum `ty`.
-/// Uses `repr.discriminants[variant]` if present, otherwise `variant as u64`.
+/// Always returns the 0-based variant index to match x86 `baseline` and MIR
+/// `Statement::Switch` keys (e.g. `Ordering::Less = 0, Equal = 1, Greater = 2`).
 pub fn variant_discriminant(
-    ty: Ty,
+    _ty: Ty,
     variant: u32,
-    terms: &[Term<'_>],
-    registry: &TypeRegistry,
+    _terms: &[Term<'_>],
+    _registry: &TypeRegistry,
 ) -> u64 {
-    if let Ty::Term(term_idx) = ty {
-        if let Some(Term::Named(id, _)) = terms.get(term_idx as usize) {
-            if let Some(def) = registry.get(id) {
-                if let Some(d) = def.discriminants.get(variant as usize) {
-                    return *d as u64;
-                }
-            }
-        }
-    }
     variant as u64
 }
 

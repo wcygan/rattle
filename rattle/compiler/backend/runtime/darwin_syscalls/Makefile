@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 CC := cc
-CFLAGS := -arch arm64 -O2 -Wall -Wextra -Werror
+CFLAGS := -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror
 
 .PHONY: all check-x18 check-svc test clean
 

@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The part of `Productions` that reads paths and types.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
 from Rattle.syntax.specs.Internal.Roles use is_type
 from Rattle.syntax.specs.Internal.Steps use
@@ -91,8 +91,16 @@ bound =
 unfoldable pub plus : (clauses : Bool) → Rule
 plus clauses = after Plus nothing ∣ at_bound clauses ⇒ fail ∣ nothing
 
-abbrev pub bounds_up_to : (clauses : Bool) (limit : ℕ) → Rule
-bounds_up_to clauses limit = repeat limit (non (at_bound clauses)) (bound >> plus clauses)
+unfoldable pub bounds_up_to : (clauses : Bool) (limit : ℕ) → Rule
+bounds_up_to clauses zero = fail
+bounds_up_to clauses (suc limit) =
+    at_bound false
+      ⇒ (bound >> (after Plus (bounds_up_to clauses limit) ∣ at_bound clauses ⇒ fail ∣ nothing))
+    ∣ nothing
+
+abbrev pub more_bounds_up_to : (clauses : Bool) (limit : ℕ) → Rule
+more_bounds_up_to clauses limit =
+    after Plus (bounds_up_to clauses limit) ∣ at_bound clauses ⇒ fail ∣ nothing
 
 abbrev pub bounds : (clauses : Bool) → Rule
 bounds clauses = bounds_up_to clauses MAX_FILE_BYTES

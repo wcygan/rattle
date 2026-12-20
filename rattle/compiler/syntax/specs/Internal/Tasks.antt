@@ -13,7 +13,8 @@ from Rattle.syntax.specs.Internal.Productions use
     condition, else_branch, expression, expression_end, expression_list, expressions_up_to,
     field_patterns_up_to, field_values_up_to, finally, further_alternatives_up_to,
     further_segments_up_to, generic_argument, generic_arguments_up_to, import, imports_up_to,
-    initializer, input_list, inputs_up_to, let_else, method_arguments, operators_up_to, path,
+    initializer, input_list, inputs_up_to, let_else, method_arguments, more_bounds_up_to,
+    operators_up_to, path,
     pattern, pattern_rest, patterns_up_to, plain_parameter, plus, range_end, range_pattern,
     result_type, segment, semicolon, statements_up_to, struct_base, trait_path, tuple_pattern_rest,
     tuple_rest, tuple_type_rest, ty, types_up_to
@@ -54,7 +55,7 @@ rule_of (Task.ArrayTypeRest start) = array_type_rest start.stack_len
 rule_of Task.ResultType = result_type
 rule_of Task.Annotation = annotation
 rule_of (Task.BoundList clauses) = bound_list clauses
-rule_of (Task.MoreBounds clauses limit) = plus clauses >> bounds_up_to clauses limit
+rule_of (Task.MoreBounds clauses limit) = more_bounds_up_to clauses limit
 rule_of Task.TraitPath = trait_path
 rule_of Task.Pattern = pattern
 rule_of (Task.PatternRest start) = pattern_rest start.stack_len

@@ -265,6 +265,9 @@ keyword_expr structs =
     ∣ "let" ⇒ is Ast.let_test · pat ~ "=" · operand COMPARISON structs
     ∣ when (next "async" and closure_is_second)
         (is Ast.async_closure <· any_token · closure structs)
+    ∣ when (next "async" and second "#")
+        (is Ast.async_closure <· any_token
+          · (hints true >>= λ _. when (next "|" or next "||" or next "move") (closure structs) ∣ fail))
     ∣ "async" ⇒ is Ast.async · flag "move" · clauses · block
     ∣ when (next "#")
         (hints true >>= λ _. when (next "|" or next "||" or next "move") (closure structs) ∣ fail)

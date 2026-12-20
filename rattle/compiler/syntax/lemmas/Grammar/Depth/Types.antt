@@ -2,7 +2,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- How the rules for types and patterns start.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
 use Rattle.syntax.specs.Internal.Productions as M
 from Rattle.syntax.specs.Internal.Steps use Mark, Nested
 from Rattle.syntax.specs.Internal.Tests use
@@ -98,8 +99,20 @@ pub plus : (clauses : Bool) → Tame Start.waits (M.plus clauses)
 unfolding M.plus
 plus clauses = after Plus nothing ∣ at_bound clauses ⇒ fail ∣ nothing
 
+abbrev pub bounds_start : ℕ → Start
+bounds_start zero = Start.reads
+bounds_start (suc _) = Start.nests
+
+pub bounds_up_to : (clauses : Bool) (limit : ℕ) → Tame (bounds_start limit) (M.bounds_up_to clauses limit)
+unfolding M.bounds_up_to
+bounds_up_to clauses zero = fail
+bounds_up_to clauses (suc limit) =
+    at_bound false
+      ⇒ (bound >> (after Plus (bounds_up_to clauses limit) ∣ at_bound clauses ⇒ fail ∣ nothing))
+    ∣ nothing
+
 pub bounds : (clauses : Bool) → Tame Start.nests (M.bounds clauses)
-bounds clauses = while (at_bound clauses) (bound >> plus clauses)
+bounds clauses = bounds_up_to clauses MAX_FILE_BYTES
 
 pub bound_list : (clauses : Bool) → Tame Start.nests (M.bound_list clauses)
 unfolding M.bound_list
