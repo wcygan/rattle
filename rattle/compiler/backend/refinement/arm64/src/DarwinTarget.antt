@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Apple Silicon (`aarch64_darwin`) target invariants, 16 KiB `MapPages`/`UnmapPages`
+-- page-boundary specifications, and the `runtime/darwin/` (`libSystem.B.dylib`) foreign-call
+-- ABI contract.
+
+from Arm64.Base use u64
+from Arm64.Insn use Insn
+from Arm64.Semantics use step_insn
+from Arm64.State use PreservesX18, SpAligned16, State, X18, X28, read_gpr
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.DarwinAbi use
+    DARWIN_PAGE_SHIFT, DARWIN_PAGE_SIZE, PreservesCalleeSaved, aarch64_darwin_target
+from RattleLanguage.Syntax use map_pages, remap_pages, spawn, system_call, unmap_pages, wait, wake
+from RattleLanguage.Target use aarch64_darwin, has_intrinsic, word_bytes, x86_64
+from native.Bool use eqb
+from std.Bool use Bool, true
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## `aarch64_darwin` target invariants
+
+pub darwin_target_eq : aarch64_darwin ≡ aarch64_darwin_target
+darwin_target_eq = refl
+
+pub darwin_page_size_eq : aarch64_darwin.page_size ≡ 16384
+darwin_page_size_eq = refl
+
+pub darwin_page_size_pow2 : aarch64_darwin.page_size ≡ 2 ^ DARWIN_PAGE_SHIFT
+darwin_page_size_pow2 = refl
+
+pub darwin_page_size_is_4x_x86 : aarch64_darwin.page_size ≡ 4 * x86_64.page_size
+darwin_page_size_is_4x_x86 = refl
+
+pub darwin_word_bytes_eq : word_bytes aarch64_darwin ≡ 8
+darwin_word_bytes_eq = refl
+
+pub darwin_pointer_align_eq : aarch64_darwin.pointer_align ≡ 8
+darwin_pointer_align_eq = refl
+
+pub darwin_int_max_align_eq : aarch64_darwin.int_max_align ≡ 16
+darwin_int_max_align_eq = refl
+
+pub darwin_max_atomic_size_eq : aarch64_darwin.max_atomic_size ≡ 8
+darwin_max_atomic_size_eq = refl
+
+pub darwin_has_mapping : aarch64_darwin.has_mapping ≡ true
+darwin_has_mapping = refl
+
+pub darwin_has_system_calls : aarch64_darwin.has_system_calls ≡ true
+darwin_has_system_calls = refl
+
+pub darwin_has_threads : aarch64_darwin.has_threads ≡ true
+darwin_has_threads = refl
+
+pub darwin_has_thread_locals : aarch64_darwin.has_thread_locals ≡ true
+darwin_has_thread_locals = refl
+
+pub darwin_has_map_pages : has_intrinsic aarch64_darwin map_pages ≡ true
+darwin_has_map_pages = refl
+
+pub darwin_has_unmap_pages : has_intrinsic aarch64_darwin unmap_pages ≡ true
+darwin_has_unmap_pages = refl
+
+pub darwin_has_remap_pages : has_intrinsic aarch64_darwin remap_pages ≡ true
+darwin_has_remap_pages = refl
+
+pub darwin_has_spawn : has_intrinsic aarch64_darwin spawn ≡ true
+darwin_has_spawn = refl
+
+pub darwin_has_wait : has_intrinsic aarch64_darwin wait ≡ true
+darwin_has_wait = refl
+
+pub darwin_has_wake : has_intrinsic aarch64_darwin wake ≡ true
+darwin_has_wake = refl
+
+pub darwin_has_syscall : (name : String) → has_intrinsic aarch64_darwin (system_call name) ≡ true
+darwin_has_syscall _ = refl
+
+-- ## 16 KiB page alignment lemmas
+
+abbrev pub PageAligned16k : ℕ → Type 0
+PageAligned16k addr = addr % DARWIN_PAGE_SIZE ≡ 0
+
+abbrev pub is_page_aligned_16k : ℕ → Bool
+is_page_aligned_16k addr = eqb (addr % DARWIN_PAGE_SIZE) 0
+
+abbrev pub page_align_down_16k : ℕ → ℕ
+page_align_down_16k addr = addr / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE
+
+abbrev pub page_align_up_16k : ℕ → ℕ
+page_align_up_16k addr = (addr + (DARWIN_PAGE_SIZE - 1)) / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE
+
+pub page_aligned_16k_implies_4k : (addr : ℕ) → PageAligned16k addr → addr % 4096 ≡ 0
+page_aligned_16k_implies_4k addr h = grind
+
+pub page_aligned_16k_implies_16 : (addr : ℕ) → PageAligned16k addr → addr % 16 ≡ 0
+page_aligned_16k_implies_16 addr h = grind
+
+pub page_aligned_16k_implies_8 : (addr : ℕ) → PageAligned16k addr → addr % 8 ≡ 0
+page_aligned_16k_implies_8 addr h = grind
+
+pub page_aligned_16k_implies_4 : (addr : ℕ) → PageAligned16k addr → addr % 4 ≡ 0
+page_aligned_16k_implies_4 addr h = grind
+
+pub page_align_down_16k_aligned : (addr : ℕ) → PageAligned16k (page_align_down_16k addr)
+page_align_down_16k_aligned addr = grind
+
+pub page_align_down_16k_le : (addr : ℕ) → page_align_down_16k addr ≤ addr
+page_align_down_16k_le addr = grind
+
+pub page_align_down_16k_idempotent :
+    (addr : ℕ) → PageAligned16k addr → page_align_down_16k addr ≡ addr
+page_align_down_16k_idempotent addr h = grind
+
+pub page_align_up_16k_aligned : (addr : ℕ) → PageAligned16k (page_align_up_16k addr)
+page_align_up_16k_aligned addr = grind
+
+pub page_align_up_16k_ge : (addr : ℕ) → addr ≤ page_align_up_16k addr
+page_align_up_16k_ge addr = grind
+
+pub page_align_up_16k_lt : (addr : ℕ) → page_align_up_16k addr < addr + DARWIN_PAGE_SIZE
+page_align_up_16k_lt addr = grind
+
+pub page_add_preserves_16k :
+    (base len : ℕ) → PageAligned16k base → PageAligned16k len → PageAligned16k (base + len)
+page_add_preserves_16k base len hb hl = grind
+
+pub page_sub_preserves_16k :
+    (base len : ℕ) → PageAligned16k base → PageAligned16k len → PageAligned16k (base - len)
+page_sub_preserves_16k base len hb hl = grind
+
+-- ## 16 KiB `MapPages` / `UnmapPages` page-boundary specifications
+
+pub record MapPagesSpec (addr len : ℕ) : Type 0 where
+  pub addr_aligned : PageAligned16k addr
+  pub len_aligned : PageAligned16k len
+  pub len_nonzero : 0 < len
+  pub in_address_space : addr + len < 2 ^ 64
+
+pub record UnmapPagesSpec (addr len : ℕ) : Type 0 where
+  pub addr_aligned : PageAligned16k addr
+  pub len_aligned : PageAligned16k len
+  pub len_nonzero : 0 < len
+  pub in_address_space : addr + len < 2 ^ 64
+
+pub map_pages_end_aligned :
+    {addr len : ℕ} → MapPagesSpec addr len → PageAligned16k (addr + len)
+map_pages_end_aligned {addr} {len} spec =
+    page_add_preserves_16k addr len spec.addr_aligned spec.len_aligned
+
+pub map_pages_addr_aligned16 : {addr len : ℕ} → MapPagesSpec addr len → addr % 16 ≡ 0
+map_pages_addr_aligned16 {addr} spec = page_aligned_16k_implies_16 addr spec.addr_aligned
+
+pub map_pages_min_size : {addr len : ℕ} → MapPagesSpec addr len → DARWIN_PAGE_SIZE ≤ len
+map_pages_min_size {len} spec =
+    let hl : len % 16384 ≡ 0 = spec.len_aligned in
+    let hz : 0 < len = spec.len_nonzero in
+    grind
+
+pub unmap_pages_end_aligned :
+    {addr len : ℕ} → UnmapPagesSpec addr len → PageAligned16k (addr + len)
+unmap_pages_end_aligned {addr} {len} spec =
+    page_add_preserves_16k addr len spec.addr_aligned spec.len_aligned
+
+pub unmap_pages_addr_aligned16 : {addr len : ℕ} → UnmapPagesSpec addr len → addr % 16 ≡ 0
+unmap_pages_addr_aligned16 {addr} spec = page_aligned_16k_implies_16 addr spec.addr_aligned
+
+pub unmap_pages_min_size : {addr len : ℕ} → UnmapPagesSpec addr len → DARWIN_PAGE_SIZE ≤ len
+unmap_pages_min_size {len} spec =
+    let hl : len % 16384 ≡ 0 = spec.len_aligned in
+    let hz : 0 < len = spec.len_nonzero in
+    grind
+
+pub map_then_unmap_same_range :
+    {addr len : ℕ} → MapPagesSpec addr len → UnmapPagesSpec addr len
+map_then_unmap_same_range spec = record {
+  addr_aligned = spec.addr_aligned;
+  len_aligned = spec.len_aligned;
+  len_nonzero = spec.len_nonzero;
+  in_address_space = spec.in_address_space;
+}
+
+pub map_pages_single_page :
+    (addr : ℕ) → PageAligned16k addr → addr + DARWIN_PAGE_SIZE < 2 ^ 64
+    → MapPagesSpec addr DARWIN_PAGE_SIZE
+map_pages_single_page addr halign hbound = record {
+  addr_aligned = halign;
+  len_aligned = refl;
+  len_nonzero = omega;
+  in_address_space = hbound;
+}
+
+-- ## `runtime/darwin/` (`libSystem.B.dylib`) foreign-call ABI contract
+
+-- Variadic C arguments on Apple Silicon are passed in 8-byte stack slots, rounded up to a
+-- 16-byte aligned frame boundary so `sp % 16 ≡ 0` holds across every `libSystem.B.dylib` call.
+abbrev pub variadic_slot_bytes : ℕ
+variadic_slot_bytes = 8
+
+abbrev pub variadic_frame_size : ℕ → ℕ
+variadic_frame_size n = (n * variadic_slot_bytes + 15) / 16 * 16
+
+pub variadic_frame_aligned16 : (n : ℕ) → variadic_frame_size n % 16 ≡ 0
+variadic_frame_aligned16 n = grind
+
+pub variadic_frame_covers : (n : ℕ) → n * variadic_slot_bytes ≤ variadic_frame_size n
+variadic_frame_covers n = grind
+
+pub record VariadicSlot (slot_idx sp_val : ℕ) : Type 0 where
+  pub sp_aligned : sp_val % 16 ≡ 0
+  pub slot_aligned8 : (sp_val + slot_idx * variadic_slot_bytes) % 8 ≡ 0
+
+pub variadic_slot_mk :
+    (slot_idx sp_val : ℕ) → sp_val % 16 ≡ 0 → VariadicSlot slot_idx sp_val
+variadic_slot_mk slot_idx sp_val hsp = record {
+  sp_aligned = hsp;
+  slot_aligned8 = grind;
+}
+
+-- Precondition before crossing from Rattle code into a `libSystem.B.dylib` runtime shim.
+pub record ForeignCallPre (before : State) (tls_base n_variadic : ℕ) : Type 0 where
+  pub sp_aligned : SpAligned16 before
+  pub tls_in_x28 : read_gpr before.regs X28 ≡ u64 tls_base
+  pub variadic_area_aligned : variadic_frame_size n_variadic % 16 ≡ 0
+
+pub foreign_call_pre_mk :
+    (before : State) (tls_base n_variadic : ℕ)
+    → SpAligned16 before
+    → read_gpr before.regs X28 ≡ u64 tls_base
+    → ForeignCallPre before tls_base n_variadic
+foreign_call_pre_mk before tls_base n_variadic hsp htls = record {
+  sp_aligned = hsp;
+  tls_in_x28 = htls;
+  variadic_area_aligned = variadic_frame_aligned16 n_variadic;
+}
+
+-- Postcondition guaranteed by a `runtime/darwin/` shim wrapping `libSystem.B.dylib`:
+--   - callee-saved `x19..x29` (including `x28` TLS delta and `x29` FP) preserved
+--   - `sp` preserved and 16-byte aligned
+--   - Apple-reserved `x18` never touched
+--   - `x28` TLS delta restored to `u64 tls_base`
+pub record LibSystemContract (before after : State) (tls_base : ℕ) : Type 0 where
+  pub callee_saved : PreservesCalleeSaved before.regs after.regs
+  pub x18_preserved : PreservesX18 before after
+  pub tls_restored : read_gpr after.regs X28 ≡ u64 tls_base
+  pub sp_aligned_after : SpAligned16 after
+
+pub libsystem_preserves_x19_x28 :
+    {before after : State} {tls_base : ℕ}
+    → LibSystemContract before after tls_base
+    → (k : ℕ) → 19 ≤ k → k ≤ 28
+    → read_gpr after.regs k ≡ read_gpr before.regs k
+libsystem_preserves_x19_x28 contract k hlo hhi =
+    contract.callee_saved.preserves_callee_saved k hlo omega
+
+pub libsystem_preserves_x28_eq :
+    {before after : State} {tls_base : ℕ}
+    → LibSystemContract before after tls_base
+    → read_gpr before.regs X28 ≡ u64 tls_base
+    → read_gpr after.regs X28 ≡ read_gpr before.regs X28
+libsystem_preserves_x28_eq contract hpre =
+    contract.callee_saved.preserves_callee_saved X28 omega omega
+
+pub libsystem_preserves_sp :
+    {before after : State} {tls_base : ℕ}
+    → LibSystemContract before after tls_base
+    → after.regs.sp ≡ before.regs.sp
+libsystem_preserves_sp contract = contract.callee_saved.same_sp
+
+pub libsystem_preserves_x18 :
+    {before after : State} {tls_base : ℕ}
+    → LibSystemContract before after tls_base
+    → read_gpr after.regs X18 ≡ read_gpr before.regs X18
+libsystem_preserves_x18 contract = contract.x18_preserved
+
+pub libsystem_contract_refl :
+    (s : State) (tls_base : ℕ)
+    → SpAligned16 s
+    → read_gpr s.regs X28 ≡ u64 tls_base
+    → LibSystemContract s s tls_base
+libsystem_contract_refl s tls_base hsp htls = record {
+  callee_saved = record {
+    same_sp = refl;
+    preserves_x18 = refl;
+    preserves_callee_saved = λ _ _ _. refl;
+  };
+  x18_preserved = refl;
+  tls_restored = htls;
+  sp_aligned_after = hsp;
+}
+
+pub libsystem_contract_compose :
+    {s0 s1 s2 : State} {tls_base : ℕ}
+    → LibSystemContract s0 s1 tls_base
+    → LibSystemContract s1 s2 tls_base
+    → LibSystemContract s0 s2 tls_base
+libsystem_contract_compose c01 c12 = record {
+  callee_saved = record {
+    same_sp = c12.callee_saved.same_sp ∙ c01.callee_saved.same_sp;
+    preserves_x18 = c12.callee_saved.preserves_x18 ∙ c01.callee_saved.preserves_x18;
+    preserves_callee_saved = λ k hlo hhi.
+        c12.callee_saved.preserves_callee_saved k hlo hhi
+        ∙ c01.callee_saved.preserves_callee_saved k hlo hhi;
+  };
+  x18_preserved = c12.x18_preserved ∙ c01.x18_preserved;
+  tls_restored = c12.tls_restored;
+  sp_aligned_after = c12.sp_aligned_after;
+}
+
+-- A `NOP` instruction trivially satisfies the full `libSystem.B.dylib` register contract.
+pub nop_satisfies_libsystem :
+    (s : State) (tls_base : ℕ)
+    → SpAligned16 s
+    → read_gpr s.regs X28 ≡ u64 tls_base
+    → LibSystemContract s (step_insn Insn.Nop s) tls_base
+unfolding step_insn read_gpr
+nop_satisfies_libsystem s tls_base hsp htls = record {
+  callee_saved = record {
+    same_sp = refl;
+    preserves_x18 = refl;
+    preserves_callee_saved = λ _ _ _. refl;
+  };
+  x18_preserved = refl;
+  tls_restored = htls;
+  sp_aligned_after = hsp;
+}

@@ -58,6 +58,22 @@ x86_64 = record {
   has_thread_locals = true;
 }
 
+abbrev pub aarch64_darwin : Target
+aarch64_darwin = record {
+  pointer_size = bits64;
+  pointer_align = 8;
+  int_max_align = 16;
+  are_powers = (3, 4, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 8;
+  has_fetch = λ _ _. false;
+  page_size = 16384;
+  has_system_calls = true;
+  has_mapping = true;
+  has_threads = true;
+  has_thread_locals = true;
+}
+
 mod _ (target : Target) where
   abbrev pub word_bytes : ℕ
   word_bytes = elim target.pointer_size [ bits32 ↦ 4 | bits64 ↦ 8 ]

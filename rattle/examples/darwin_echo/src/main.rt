@@ -36,6 +36,41 @@ const ACT_CLOSE: u8 = 3;
 const HTTP_OK_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
+/// HTTP/1.1 200 status line prefix.
+const HTTP_OK_PREFIX: &[u8] = b"HTTP/1.1 200 OK";
+
+/// Echo round-trip payload exercised on loopback TCP.
+const ECHO_PAYLOAD: &[u8] = b"rattle-darwin-echo";
+
+/// Returns `true` when `a` and `b` have equal length and identical bytes.
+#[total]
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → length a.now ≡ length b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns `true` when `buf` starts with `HTTP/1.1 200 OK`.
+#[total]
+fn is_http_ok(buf: &[u8]) -> bool
+    ensures { result ≡ true → 15 ≤ length buf.now }
+{
+    if buf.len() < HTTP_OK_PREFIX.len() {
+        return false;
+    }
+    bytes_equal(&buf[..HTTP_OK_PREFIX.len()], HTTP_OK_PREFIX)
+}
+
 /// Returns `true` when `buf` starts with the ASCII prefix `GET `.
 #[total]
 fn is_http_get(buf: &[u8]) -> bool
@@ -141,6 +176,23 @@ fn run_kqueue_selftest(port: u16) -> bool {
         return false;
     }
 
+    let write_ev: Kevent = decode_kevent(encode_kevent(7, EVFILT_WRITE, EV_CLEAR, 0, 4096, 42));
+    let write_ready = decode_readiness(write_ev);
+    if !write_ready.writable || write_ready.readable || write_ready.error || write_ready.eof {
+        return false;
+    }
+    if readiness_action(write_ready) != ACT_WRITE {
+        return false;
+    }
+
+    let idle_ready = decode_readiness(decode_kevent(encode_kevent(7, 0, 0, 0, 0, 42)));
+    if idle_ready.readable || idle_ready.writable || idle_ready.error || idle_ready.eof {
+        return false;
+    }
+    if readiness_action(idle_ready) != ACT_IDLE {
+        return false;
+    }
+
     let eof_ev: Kevent = decode_kevent(encode_kevent(7, EVFILT_READ, EV_EOF, 0, 0, 42));
     if readiness_action(decode_readiness(eof_ev)) != ACT_CLOSE {
         return false;
@@ -171,7 +223,7 @@ fn handle_connection(mut stream: TcpStream) -> io::Result<usize> {
 }
 
 #[unconfined]
-fn run_loopback_demo() -> io::Result<(u16, bool, usize, usize, u128)> {
+fn run_loopback_demo() -> io::Result<(u16, bool, bool, usize, bool, usize, u128)> {
     let start = Instant::now();
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     let listener = TcpListener::bind(bind_addr)?;
@@ -180,28 +232,49 @@ fn run_loopback_demo() -> io::Result<(u16, bool, usize, usize, u128)> {
 
     let kqueue_ok = run_kqueue_selftest(port);
 
-    // Perform a single loopback HTTP/1.1 GET round-trip (non-blocking kernel queue).
-    let mut client = TcpStream::connect(bound)?;
-    let (server_stream, _peer) = listener.accept()?;
-    client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
-    let served = handle_connection(server_stream)?;
+    // 1. Loopback HTTP/1.1 GET round-trip (non-blocking kernel queue).
+    let mut http_client = TcpStream::connect(bound)?;
+    let (http_server, _peer) = listener.accept()?;
+    http_client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let served_http = handle_connection(http_server)?;
 
-    let mut resp = [0u8; 128];
-    let resp_bytes = client.read(&mut resp)?;
+    let mut http_resp = [0u8; 128];
+    let http_resp_bytes = http_client.read(&mut http_resp)?;
+    let http_ok = served_http == HTTP_OK_RESPONSE.len()
+        && http_resp_bytes == HTTP_OK_RESPONSE.len()
+        && is_http_ok(&http_resp[..http_resp_bytes])
+        && bytes_equal(&http_resp[..http_resp_bytes], HTTP_OK_RESPONSE);
+
+    // 2. Loopback raw TCP echo round-trip.
+    let mut echo_client = TcpStream::connect(bound)?;
+    let (echo_server, _echo_peer) = listener.accept()?;
+    echo_client.write_all(ECHO_PAYLOAD)?;
+    let served_echo = handle_connection(echo_server)?;
+
+    let mut echo_resp = [0u8; 128];
+    let echo_resp_bytes = echo_client.read(&mut echo_resp)?;
+    let echo_ok = served_echo == ECHO_PAYLOAD.len()
+        && echo_resp_bytes == ECHO_PAYLOAD.len()
+        && bytes_equal(&echo_resp[..echo_resp_bytes], ECHO_PAYLOAD);
+
     let elapsed_us = start.elapsed().as_micros();
-    Ok((port, kqueue_ok, served, resp_bytes, elapsed_us))
+    Ok((port, kqueue_ok, http_ok, served_http, echo_ok, served_echo, elapsed_us))
 }
 
 #[unconfined]
 fn main() {
     match run_loopback_demo() {
-        Ok((port, kqueue_ok, served, resp_bytes, elapsed_us)) => {
+        Ok((port, kqueue_ok, http_ok, served_http, echo_ok, served_echo, elapsed_us)) => {
             println!(
-                "darwin_echo: kqueue_ok={kqueue_ok} port={port} served={served} resp_bytes={resp_bytes} elapsed_us={elapsed_us}"
+                "darwin_echo: kqueue_ok={kqueue_ok} http_ok={http_ok} echo_ok={echo_ok} port={port} http_bytes={served_http} echo_bytes={served_echo} elapsed_us={elapsed_us}"
             );
+            if !kqueue_ok || !http_ok || !echo_ok {
+                std::process::exit(1);
+            }
         }
         Err(err) => {
             println!("darwin_echo: error={err}");
+            std::process::exit(1);
         }
     }
 }
