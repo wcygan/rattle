@@ -1336,7 +1336,7 @@ fn emit_dynamic_owned_def_term(
     frame_state: &FrameState,
     depth: u32,
 ) -> Result<bool, String> {
-    if depth >= 6 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
+    if depth >= 8 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
         return Ok(false);
     }
     if let Some(&ati) = arg_list.get(term_idx as usize) {
@@ -1442,113 +1442,245 @@ fn emit_dynamic_owned_def_term(
     let Some(sub_def) = registry.get(nid) else {
         return Ok(false);
     };
-    if sub_def.variants.len() > 1 {
-        return Ok(false);
-    }
-    let Some(sub_fields) = sub_def.variants.first() else {
-        return Ok(false);
-    };
-    // Check whether any field actually depends on an open generic parameter.
-    let mut has_open = false;
-    for &sfty in sub_fields {
-        if let Ty::Term(sfi) = sfty {
-            if let Some(&sa) = nargs.get(sfi as usize) {
-                if owned_def_term_is_open(sa, def, arg_list, frame_state.generic_param_count, terms, 0)
-                {
-                    has_open = true;
-                    break;
-                }
-            }
-        }
-    }
-    if !has_open {
-        return Ok(false);
-    }
-    asm.movz(dst_size, 0, 0)?;
-    asm.mov_imm64(dst_align, sub_def.min_align.max(1) as u64)?;
-    for &sfty in sub_fields {
-        let mut handled = false;
-        if let Ty::Term(sfi) = sfty {
-            if let Some(&sa) = nargs.get(sfi as usize) {
-                if owned_def_term_is_open(sa, def, arg_list, frame_state.generic_param_count, terms, 0)
-                {
-                    asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
-                    let inner_fs = FrameState {
-                        storage_offsets: HashMap::new(),
-                        local_offsets: HashMap::new(),
-                        local_tys: HashMap::new(),
-                        local_sizes: HashMap::new(),
-                        repeat_locals: HashMap::new(),
-                        option_locals: HashSet::new(),
-                        promoted: HashMap::new(),
-                        saved_pairs: frame_state.saved_pairs,
-                        with_runtime: frame_state.with_runtime,
-                        sret_ptr_off: frame_state.sret_ptr_off,
-                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
-                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
-                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(16)),
-                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
-                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
-                        impl_wrap_len: frame_state.impl_wrap_len,
-                        generic_param_count: frame_state.generic_param_count,
-                    };
-                    let ok = emit_dynamic_owned_def_term(
-                        asm,
-                        Reg::X14,
-                        Reg::X15,
+    // Check whether any field in any variant actually depends on an open generic parameter.
+    let has_open = sub_def.variants.iter().any(|sub_fields| {
+        sub_fields.iter().any(|&sfty| {
+            if let Ty::Term(sfi) = sfty {
+                if let Some(&sa) = nargs.get(sfi as usize) {
+                    return owned_def_term_is_open(
                         sa,
                         def,
                         arg_list,
+                        frame_state.generic_param_count,
                         terms,
-                        registry,
-                        &inner_fs,
-                        depth + 1,
-                    )?;
-                    asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
-                    if ok {
-                        // X11 = saved dst_size, X12 = saved dst_align, X14 = field_size, X15 = field_align
-                        asm.mov_imm64(Reg::X13, 1)?;
-                        asm.cmp_reg(Reg::X15, Reg::X13);
-                        asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
-                        asm.sub_imm(Reg::X13, Reg::X15, 1, false)?;
-                        asm.add_reg(Reg::X11, Reg::X11, Reg::X13);
-                        asm.sub_reg(Reg::X13, Reg::XZR, Reg::X15);
-                        asm.and_reg(Reg::X11, Reg::X11, Reg::X13);
-                        asm.add_reg(dst_size, Reg::X11, Reg::X14);
-                        asm.cmp_reg(Reg::X15, Reg::X12);
-                        asm.csel(dst_align, Reg::X15, Reg::X12, Cond::HI);
-                        handled = true;
-                    } else {
-                        asm.mov_reg(dst_size, Reg::X11)?;
-                        asm.mov_reg(dst_align, Reg::X12)?;
+                        0,
+                    );
+                }
+            }
+            false
+        })
+    });
+    if !has_open {
+        return Ok(false);
+    }
+    let has_tag = sub_def.variants.len() > 1 || sub_def.tag_ty.is_some();
+    let tag_layout = if has_tag {
+        match sub_def.tag_ty {
+            Some(int_ty) => layout::int_ty_layout(int_ty),
+            None => layout::Layout::new(8, 8),
+        }
+    } else {
+        layout::Layout::new(0, 1)
+    };
+    let tag_size = tag_layout.size as u64;
+    let tag_align = (tag_layout.align.max(1) as u64).max(sub_def.min_align.max(1) as u64);
+    if sub_def.variants.len() <= 1 {
+        let Some(sub_fields) = sub_def.variants.first() else {
+            return Ok(false);
+        };
+        asm.mov_imm64(dst_size, tag_size)?;
+        asm.mov_imm64(dst_align, tag_align)?;
+        for &sfty in sub_fields {
+            let mut handled = false;
+            if let Ty::Term(sfi) = sfty {
+                if let Some(&sa) = nargs.get(sfi as usize) {
+                    if owned_def_term_is_open(
+                        sa,
+                        def,
+                        arg_list,
+                        frame_state.generic_param_count,
+                        terms,
+                        0,
+                    ) {
+                        asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
+                        let inner_fs = FrameState {
+                            storage_offsets: HashMap::new(),
+                            local_offsets: HashMap::new(),
+                            local_tys: HashMap::new(),
+                            local_sizes: HashMap::new(),
+                            repeat_locals: HashMap::new(),
+                            option_locals: HashSet::new(),
+                            promoted: HashMap::new(),
+                            saved_pairs: frame_state.saved_pairs,
+                            with_runtime: frame_state.with_runtime,
+                            sret_ptr_off: frame_state.sret_ptr_off,
+                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                            method_site_off: frame_state
+                                .method_site_off
+                                .map(|o| o.wrapping_add(16)),
+                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                            impl_wrap_len: frame_state.impl_wrap_len,
+                            generic_param_count: frame_state.generic_param_count,
+                        };
+                        let ok = emit_dynamic_owned_def_term(
+                            asm,
+                            Reg::X14,
+                            Reg::X15,
+                            sa,
+                            def,
+                            arg_list,
+                            terms,
+                            registry,
+                            &inner_fs,
+                            depth + 1,
+                        )?;
+                        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                        if ok {
+                            // X11 = saved dst_size, X12 = saved dst_align, X14 = field_size, X15 = field_align
+                            asm.mov_imm64(Reg::X13, 1)?;
+                            asm.cmp_reg(Reg::X15, Reg::X13);
+                            asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
+                            asm.sub_imm(Reg::X13, Reg::X15, 1, false)?;
+                            asm.add_reg(Reg::X11, Reg::X11, Reg::X13);
+                            asm.sub_reg(Reg::X13, Reg::XZR, Reg::X15);
+                            asm.and_reg(Reg::X11, Reg::X11, Reg::X13);
+                            asm.add_reg(dst_size, Reg::X11, Reg::X14);
+                            asm.cmp_reg(Reg::X15, Reg::X12);
+                            asm.csel(dst_align, Reg::X15, Reg::X12, Cond::HI);
+                            handled = true;
+                        } else {
+                            asm.mov_reg(dst_size, Reg::X11)?;
+                            asm.mov_reg(dst_align, Reg::X12)?;
+                        }
                     }
                 }
             }
-        }
-        if !handled {
-            let fl = match sfty {
-                Ty::Term(sfi) => match nargs.get(sfi as usize) {
-                    Some(&sa) => match arg_list.get(sa as usize) {
-                        Some(&ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
-                        None => layout::def_field_layout(def, Ty::Term(sa), registry),
+            if !handled {
+                let fl = match sfty {
+                    Ty::Term(sfi) => match nargs.get(sfi as usize) {
+                        Some(&sa) => match arg_list.get(sa as usize) {
+                            Some(&ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
+                            None => layout::def_field_layout(def, Ty::Term(sa), registry),
+                        },
+                        None => layout::def_field_layout(sub_def, Ty::Term(sfi), registry),
                     },
-                    None => layout::def_field_layout(sub_def, Ty::Term(sfi), registry),
-                },
-                other => layout::ty_layout(other, terms, registry),
-            };
-            let al = fl.align.max(1) as u64;
-            asm.mov_imm64(Reg::X12, al)?;
-            asm.cmp_reg(Reg::X12, dst_align);
-            asm.csel(dst_align, Reg::X12, dst_align, Cond::HI);
-            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
-            asm.add_reg(dst_size, dst_size, Reg::X11);
-            asm.mov_imm64(Reg::X12, 0u64.wrapping_sub(al))?;
-            asm.and_reg(dst_size, dst_size, Reg::X12);
-            asm.mov_imm64(Reg::X12, fl.size as u64)?;
-            asm.add_reg(dst_size, dst_size, Reg::X12);
+                    other => layout::ty_layout(other, terms, registry),
+                };
+                let al = fl.align.max(1) as u64;
+                asm.mov_imm64(Reg::X12, al)?;
+                asm.cmp_reg(Reg::X12, dst_align);
+                asm.csel(dst_align, Reg::X12, dst_align, Cond::HI);
+                asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                asm.add_reg(dst_size, dst_size, Reg::X11);
+                asm.mov_imm64(Reg::X12, 0u64.wrapping_sub(al))?;
+                asm.and_reg(dst_size, dst_size, Reg::X12);
+                asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                asm.add_reg(dst_size, dst_size, Reg::X12);
+            }
         }
+        // Final struct tail padding: align_up(dst_size, dst_align).
+        asm.sub_imm(Reg::X11, dst_align, 1, false)?;
+        asm.add_reg(dst_size, dst_size, Reg::X11);
+        asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
+        asm.and_reg(dst_size, dst_size, Reg::X12);
+        return Ok(true);
     }
-    // Final struct tail padding: align_up(dst_size, dst_align).
+    // Multi-variant enum: dst_size holds max variant size, dst_align holds max align.
+    asm.mov_imm64(dst_size, tag_size)?;
+    asm.mov_imm64(dst_align, tag_align)?;
+    for sub_fields in &sub_def.variants {
+        asm.mov_imm64(Reg::X13, tag_size)?;
+        for &sfty in sub_fields {
+            let mut handled = false;
+            if let Ty::Term(sfi) = sfty {
+                if let Some(&sa) = nargs.get(sfi as usize) {
+                    if owned_def_term_is_open(
+                        sa,
+                        def,
+                        arg_list,
+                        frame_state.generic_param_count,
+                        terms,
+                        0,
+                    ) {
+                        let inner_fs = FrameState {
+                            storage_offsets: HashMap::new(),
+                            local_offsets: HashMap::new(),
+                            local_tys: HashMap::new(),
+                            local_sizes: HashMap::new(),
+                            repeat_locals: HashMap::new(),
+                            option_locals: HashSet::new(),
+                            promoted: HashMap::new(),
+                            saved_pairs: frame_state.saved_pairs,
+                            with_runtime: frame_state.with_runtime,
+                            sret_ptr_off: frame_state.sret_ptr_off,
+                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(32)),
+                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(32)),
+                            method_site_off: frame_state
+                                .method_site_off
+                                .map(|o| o.wrapping_add(32)),
+                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(32),
+                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(32)),
+                            impl_wrap_len: frame_state.impl_wrap_len,
+                            generic_param_count: frame_state.generic_param_count,
+                        };
+                        asm.stp_pre(dst_size, dst_align, Reg::SP, -32)?;
+                        asm.str64(Reg::X13, Reg::SP, 16)?;
+                        let ok = emit_dynamic_owned_def_term(
+                            asm,
+                            Reg::X14,
+                            Reg::X15,
+                            sa,
+                            def,
+                            arg_list,
+                            terms,
+                            registry,
+                            &inner_fs,
+                            depth + 1,
+                        )?;
+                        if ok {
+                            asm.mov_imm64(Reg::X11, 1)?;
+                            asm.cmp_reg(Reg::X15, Reg::X11);
+                            asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
+                            asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                            asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 32)?;
+                            // X11 = saved dst_size, X12 = saved dst_align, X13 = variant cursor,
+                            // X14 = field_size, X15 = field_align
+                            asm.cmp_reg(Reg::X15, Reg::X12);
+                            asm.csel(Reg::X12, Reg::X15, Reg::X12, Cond::HI);
+                            asm.add_reg(Reg::X13, Reg::X13, Reg::X15);
+                            asm.sub_imm(Reg::X13, Reg::X13, 1, false)?;
+                            asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                            asm.and_reg(Reg::X13, Reg::X13, Reg::X15);
+                            asm.add_reg(Reg::X13, Reg::X13, Reg::X14);
+                            asm.mov_reg(dst_size, Reg::X11)?;
+                            asm.mov_reg(dst_align, Reg::X12)?;
+                            handled = true;
+                        } else {
+                            asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                            asm.ldp_post(dst_size, dst_align, Reg::SP, 32)?;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                let fl = match sfty {
+                    Ty::Term(sfi) => match nargs.get(sfi as usize) {
+                        Some(&sa) => match arg_list.get(sa as usize) {
+                            Some(&ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
+                            None => layout::def_field_layout(def, Ty::Term(sa), registry),
+                        },
+                        None => layout::def_field_layout(sub_def, Ty::Term(sfi), registry),
+                    },
+                    other => layout::ty_layout(other, terms, registry),
+                };
+                let al = fl.align.max(1) as u64;
+                asm.mov_imm64(Reg::X12, al)?;
+                asm.cmp_reg(Reg::X12, dst_align);
+                asm.csel(dst_align, Reg::X12, dst_align, Cond::HI);
+                asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                asm.add_reg(Reg::X13, Reg::X13, Reg::X11);
+                asm.mov_imm64(Reg::X12, 0u64.wrapping_sub(al))?;
+                asm.and_reg(Reg::X13, Reg::X13, Reg::X12);
+                asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                asm.add_reg(Reg::X13, Reg::X13, Reg::X12);
+            }
+        }
+        asm.cmp_reg(Reg::X13, dst_size);
+        asm.csel(dst_size, Reg::X13, dst_size, Cond::HI);
+    }
+    // Final enum tail padding: align_up(dst_size, dst_align).
     asm.sub_imm(Reg::X11, dst_align, 1, false)?;
     asm.add_reg(dst_size, dst_size, Reg::X11);
     asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
@@ -1564,7 +1696,7 @@ fn owned_def_term_is_open(
     terms: &[Term<'_>],
     depth: u32,
 ) -> bool {
-    if depth >= 6 {
+    if depth >= 8 {
         return false;
     }
     if let Some(&ati) = arg_list.get(term_idx as usize) {
@@ -2146,6 +2278,16 @@ fn emit_dynamic_named_with_args(
                         generic::term_is_dynamic(sa, frame_state.generic_param_count, terms)
                     });
                 }
+                if owned_def_term_is_open(
+                    fi,
+                    def,
+                    arg_list,
+                    frame_state.generic_param_count,
+                    terms,
+                    0,
+                ) {
+                    return true;
+                }
                 if let Some((elem, len)) = resolve_def_owned_array_full(
                     fi,
                     def,
@@ -2476,6 +2618,70 @@ fn emit_dynamic_named_with_args(
                         } else {
                             asm.ldp_post(dst_size, dst_align, Reg::SP, 16)?;
                         }
+                    } else if owned_def_term_is_open(
+                        fi,
+                        def,
+                        arg_list,
+                        frame_state.generic_param_count,
+                        terms,
+                        0,
+                    ) {
+                        let inner_fs = FrameState {
+                            storage_offsets: HashMap::new(),
+                            local_offsets: HashMap::new(),
+                            local_tys: HashMap::new(),
+                            local_sizes: HashMap::new(),
+                            repeat_locals: HashMap::new(),
+                            option_locals: HashSet::new(),
+                            promoted: HashMap::new(),
+                            saved_pairs: frame_state.saved_pairs,
+                            with_runtime: frame_state.with_runtime,
+                            sret_ptr_off: frame_state.sret_ptr_off,
+                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                            method_site_off: frame_state
+                                .method_site_off
+                                .map(|o| o.wrapping_add(16)),
+                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                            impl_wrap_len: frame_state.impl_wrap_len,
+                            generic_param_count: frame_state.generic_param_count,
+                        };
+                        asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
+                        let ok = emit_dynamic_owned_def_term(
+                            asm,
+                            Reg::X14,
+                            Reg::X15,
+                            fi,
+                            def,
+                            arg_list,
+                            terms,
+                            registry,
+                            &inner_fs,
+                            depth + 1,
+                        )?;
+                        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                        if ok {
+                            asm.mov_imm64(Reg::X13, 1)?;
+                            asm.cmp_reg(Reg::X15, Reg::X13);
+                            asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
+                            let keep_lbl = asm.create_label();
+                            asm.cmp_reg(Reg::X15, Reg::X12);
+                            asm.b_cond(Cond::LE, keep_lbl);
+                            asm.mov_reg(Reg::X12, Reg::X15)?;
+                            asm.define_label(keep_lbl)?;
+                            asm.add_reg(Reg::X11, Reg::X11, Reg::X15);
+                            asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                            asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                            asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                            asm.add_reg(Reg::X11, Reg::X11, Reg::X14);
+                            asm.mov_reg(dst_size, Reg::X11)?;
+                            asm.mov_reg(dst_align, Reg::X12)?;
+                            handled_open = true;
+                        } else {
+                            asm.mov_reg(dst_size, Reg::X11)?;
+                            asm.mov_reg(dst_align, Reg::X12)?;
+                        }
                     }
                 }
                 if !handled_open {
@@ -2770,6 +2976,70 @@ fn emit_dynamic_named_with_args(
                             }
                         }
                         asm.mul(Reg::X14, Reg::X14, Reg::X11);
+                        asm.mov_imm64(Reg::X11, 1)?;
+                        asm.cmp_reg(Reg::X15, Reg::X11);
+                        asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
+                        asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 32)?;
+                        let keep_lbl = asm.create_label();
+                        asm.cmp_reg(Reg::X15, Reg::X12);
+                        asm.b_cond(Cond::LE, keep_lbl);
+                        asm.mov_reg(Reg::X12, Reg::X15)?;
+                        asm.define_label(keep_lbl)?;
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X15);
+                        asm.sub_imm(Reg::X13, Reg::X13, 1, false)?;
+                        asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                        asm.and_reg(Reg::X13, Reg::X13, Reg::X15);
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X14);
+                        asm.mov_reg(dst_size, Reg::X11)?;
+                        asm.mov_reg(dst_align, Reg::X12)?;
+                        handled_open = true;
+                    } else {
+                        asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                        asm.ldp_post(dst_size, dst_align, Reg::SP, 32)?;
+                    }
+                } else if owned_def_term_is_open(
+                    fi,
+                    def,
+                    arg_list,
+                    frame_state.generic_param_count,
+                    terms,
+                    0,
+                ) {
+                    let inner_fs = FrameState {
+                        storage_offsets: HashMap::new(),
+                        local_offsets: HashMap::new(),
+                        local_tys: HashMap::new(),
+                        local_sizes: HashMap::new(),
+                        repeat_locals: HashMap::new(),
+                        option_locals: HashSet::new(),
+                        promoted: HashMap::new(),
+                        saved_pairs: frame_state.saved_pairs,
+                        with_runtime: frame_state.with_runtime,
+                        sret_ptr_off: frame_state.sret_ptr_off,
+                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(32)),
+                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(32)),
+                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(32)),
+                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(32),
+                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(32)),
+                        impl_wrap_len: frame_state.impl_wrap_len,
+                        generic_param_count: frame_state.generic_param_count,
+                    };
+                    asm.stp_pre(dst_size, dst_align, Reg::SP, -32)?;
+                    asm.str64(Reg::X13, Reg::SP, 16)?;
+                    let ok = emit_dynamic_owned_def_term(
+                        asm,
+                        Reg::X14,
+                        Reg::X15,
+                        fi,
+                        def,
+                        arg_list,
+                        terms,
+                        registry,
+                        &inner_fs,
+                        depth + 1,
+                    )?;
+                    if ok {
                         asm.mov_imm64(Reg::X11, 1)?;
                         asm.cmp_reg(Reg::X15, Reg::X11);
                         asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
