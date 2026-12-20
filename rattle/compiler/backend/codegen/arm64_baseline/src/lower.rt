@@ -300,7 +300,7 @@ fn ty_is_open_param_depth(
     registry: &TypeRegistry,
     depth: u32,
 ) -> bool {
-    if depth >= 6 {
+    if generic_param_count == 0 || depth >= 6 {
         return false;
     }
     let Ty::Term(ti) = ty else {
@@ -312,11 +312,19 @@ fn ty_is_open_param_depth(
     if term_is_part_chain_of_param(ti, generic_param_count, terms, 0) {
         return true;
     }
-    if let Some(Term::Array(e, l)) = terms.get(ti as usize) {
-        return *e < generic_param_count || *l < generic_param_count;
+    if let Some(
+        Term::Type(inner)
+        | Term::MaybeUninit(inner)
+        | Term::FixedArray(inner, _)
+        | Term::FixedSimd(inner, _),
+    ) = terms.get(ti as usize)
+    {
+        return ty_is_open_param_depth(*inner, generic_param_count, terms, registry, depth + 1);
     }
-    if let Some(Term::Simd(e, l)) = terms.get(ti as usize) {
-        return *e < generic_param_count || *l < generic_param_count;
+    if let Some(Term::Array(e, l) | Term::Simd(e, l)) = terms.get(ti as usize) {
+        return *e < generic_param_count
+            || *l < generic_param_count
+            || ty_is_open_param_depth(Ty::Term(*e), generic_param_count, terms, registry, depth + 1);
     }
     if let Some(Term::Named(id, args)) = terms.get(ti as usize) {
         if let Some(def) = registry.get(id) {
@@ -3566,6 +3574,16 @@ fn scan_body_regalloc(
                         disqualified.insert(local);
                         for aop in args {
                             score_operand(aop, weight, scores);
+                        }
+                    }
+                    Rvalue::Intrinsic(Intrinsic::Transmute(_, _), args) => {
+                        disqualified.insert(local);
+                        for aop in args {
+                            if let Operand::Copy(src_l) = aop {
+                                disqualified.insert(src_l);
+                            } else {
+                                score_operand(aop, weight, scores);
+                            }
                         }
                     }
                     Rvalue::Intrinsic(_, args) => {
@@ -9838,6 +9856,57 @@ fn lower_assign<'a>(
             if let Some(&op) = arg_list.first() {
                 let sz = layout::ty_size(*from_ty, terms, registry);
                 if let Operand::Copy(src_local) = op {
+                    if !frame_state.promoted.contains_key(&local)
+                        && !frame_state.promoted.contains_key(&src_local)
+                    {
+                        if let Some(ti) = open_term_index(*from_ty, frame_state.generic_param_count)
+                        {
+                            if frame_state.table_ptr_off.is_some() {
+                                let dst_off = frame_state.slot_offset(local);
+                                let src_off = frame_state.slot_offset(src_local);
+                                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                                emit_lea_sp(asm, Reg::X10, src_off)?;
+                                generic::emit_measure_from(
+                                    asm,
+                                    Reg::X11,
+                                    GenericArg::Known(ti),
+                                    false,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    registry,
+                                    frame_state.table_ptr_off,
+                                    &mut |a, m_op, dst| {
+                                        emit_load_operand(a, m_op, dst, frame_state)
+                                    },
+                                )?;
+                                return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11);
+                            }
+                        } else if let Ty::Term(ti) = *from_ty {
+                            if frame_state.table_ptr_off.is_some()
+                                && generic::term_layout_is_dynamic(
+                                    ti,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    registry,
+                                )
+                                && emit_dynamic_named_layout(
+                                    asm,
+                                    Reg::X14,
+                                    Reg::X15,
+                                    ti,
+                                    terms,
+                                    registry,
+                                    frame_state,
+                                )?
+                            {
+                                let dst_off = frame_state.slot_offset(local);
+                                let src_off = frame_state.slot_offset(src_local);
+                                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                                emit_lea_sp(asm, Reg::X10, src_off)?;
+                                return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X14);
+                            }
+                        }
+                    }
                     if sz > 16 {
                         let dst_off = frame_state.slot_offset(local);
                         let src_off = frame_state.slot_offset(src_local);
