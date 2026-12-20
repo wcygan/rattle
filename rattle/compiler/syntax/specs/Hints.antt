@@ -39,7 +39,7 @@ at_hint_name is_closure =
 
 -- It and the next token may be one that we don't know, like `cr".."`.
 abbrev pub at_prefix : Test
-at_prefix = second_is Quoted and non (next "=" or next "(" or next "," or at OpenExpression)
+at_prefix = second_is Quoted and non (next "=" or next "(" or next "," or next "]" or at OpenExpression)
 
 -- A path can end in one of these real attributes.
 abbrev pub at_real_name : Test
@@ -64,7 +64,7 @@ unfoldable pub after_bracket : (limit : ℕ) → Input → Option Input
 after_bracket zero input = None
 after_bracket (suc limit) input =
     let later = after_bracket limit (after_token input) in
-    if at_stray input then None else if next "]" input then Some (after_token input) else later
+    if next "]" input then Some (after_token input) else if at_stray input then None else later
 
 unfoldable pub after_hint : (is_closure : Bool) → Input → Option Input
 after_hint is_closure input =

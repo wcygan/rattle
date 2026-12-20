@@ -186,45 +186,51 @@ bound_makes = by_fitting bound_steps (one_of Sort.bound) bound_fitting
 abbrev pub bound : Rule
 bound = called M.bound (as_a Sort.bound) G.bound bound_agrees (one_of Sort.bound) bound_makes
 
-abbrev pub plus : Rule
-plus = after Plus nothing ∣ at_bound ⇒ fail ∣ nothing
+abbrev pub plus : (clauses : Bool) → Rule
+plus clauses = after Plus nothing ∣ at_bound clauses ⇒ fail ∣ nothing
 
-pub bounds_step :
-    Gives (bound >> plus) (as_a Sort.bound) (G.bound <· N.separator "+" (non G.at_bound))
-bounds_step cx text = grind_qf
+pub bounds_step : (clauses : Bool)
+    → Gives (bound >> plus clauses) (as_a Sort.bound) (
+        G.bound <· N.separator "+" (non (G.at_bound clauses)))
+bounds_step clauses cx text = grind_qf
 
-pub bounds_fitting : Fitting (bound >> plus) (element_of (non at_bound) (Shape.syntax Sort.bound))
+pub bounds_fitting : (clauses : Bool)
+    → Fitting (bound >> plus clauses) (element_of (non (at_bound clauses)) (Shape.syntax Sort.bound))
 unfolding part_fits
-bounds_fitting text before = grind_qf
+bounds_fitting clauses text before = grind_qf
 
-abbrev pub bounds : Rule
-bounds =
-    each (non at_bound) (bound >> plus) (Shape.syntax Sort.bound)
-      (G.bound <· N.separator "+" (non G.at_bound)) bounds_step bounds_fitting
+abbrev pub bounds : (clauses : Bool) → Rule
+bounds clauses =
+    each (non (at_bound clauses)) (bound >> plus clauses) (Shape.syntax Sort.bound)
+      (G.bound <· N.separator "+" (non (G.at_bound clauses))) (bounds_step clauses)
+      (bounds_fitting clauses)
 
-abbrev bound_list_steps : Rule
-bound_list_steps = node Form.List bounds
+abbrev bound_list_steps : (clauses : Bool) → Rule
+bound_list_steps clauses = node Form.List (bounds clauses)
 
-bound_list_gives : Gives bound_list_steps (as_many Sort.bound) G.bounds
+bound_list_gives : (clauses : Bool) → Gives (bound_list_steps clauses) (as_many Sort.bound) (G.bounds clauses)
 unfolding G.bounds
-bound_list_gives cx text = grind_qf
+bound_list_gives clauses cx text = grind_qf
 
-pub bound_list_agrees : Agrees M.bound_list (as_many Sort.bound) G.bounds
+pub bound_list_agrees : (clauses : Bool) → Agrees (M.bound_list clauses) (as_many Sort.bound) (G.bounds clauses)
 unfolding same_steps M.bound_list M.plus
-bound_list_agrees = by_steps bound_list_steps (as_many Sort.bound) G.bounds bound_list_gives
+bound_list_agrees clauses =
+    by_steps (bound_list_steps clauses) (as_many Sort.bound) (G.bounds clauses)
+      (bound_list_gives clauses)
 
-bound_list_fitting : Fitting bound_list_steps (one_list Sort.bound)
+bound_list_fitting : (clauses : Bool) → Fitting (bound_list_steps clauses) (one_list Sort.bound)
 unfolding part_fits
-bound_list_fitting text before = grind_qf
+bound_list_fitting clauses text before = grind_qf
 
-pub bound_list_makes : (cx : Context) → Makes (M.bound_list cx.deeper) (one_list Sort.bound)
+pub bound_list_makes : (clauses : Bool) (cx : Context) → Makes (M.bound_list clauses cx.deeper) (one_list Sort.bound)
 unfolding same_steps M.bound_list M.plus
-bound_list_makes = by_fitting bound_list_steps (one_list Sort.bound) bound_list_fitting
+bound_list_makes clauses =
+    by_fitting (bound_list_steps clauses) (one_list Sort.bound) (bound_list_fitting clauses)
 
-abbrev pub bound_list : Rule
-bound_list =
-    called M.bound_list (as_many Sort.bound) G.bounds bound_list_agrees (one_list Sort.bound)
-      bound_list_makes
+abbrev pub bound_list : (clauses : Bool) → Rule
+bound_list clauses =
+    called (M.bound_list clauses) (as_many Sort.bound) (G.bounds clauses) (bound_list_agrees clauses)
+      (one_list Sort.bound) (bound_list_makes clauses)
 
 abbrev generic_argument_steps : Rule
 generic_argument_steps =
@@ -236,7 +242,7 @@ generic_argument_steps =
     ∣ marked λ start.
       ty
       >> (after Eq (ty >> close start Form.GenericAssociatedType)
-          ∣ after Colon (bound_list >> close start Form.AssociatedBound)
+          ∣ after Colon (bound_list false >> close start Form.AssociatedBound)
           ∣ nothing)
 
 generic_argument_gives : Gives generic_argument_steps as_an_argument G.argument
@@ -435,10 +441,10 @@ array_type = marked λ start.
         ∣ expect CloseBracket >> close start Form.SliceType)
 
 abbrev pub dyn_type : Rule
-dyn_type = node Form.DynType (expect Dyn >> bound_list)
+dyn_type = node Form.DynType (expect Dyn >> bound_list true)
 
 abbrev pub impl_type : Rule
-impl_type = node Form.ImplType (expect Impl >> bound_list)
+impl_type = node Form.ImplType (expect Impl >> bound_list true)
 
 abbrev pub fn_input : Rule
 fn_input = (at_input_name ⇒ skip >> skip ∣ nothing) >> ty

@@ -29,9 +29,10 @@ from Rattle.syntax.specs.Notation use ◌<·◌
 from Rattle.syntax.types use
     And, CloseParen, Colon, Comma, Const, Eq, Fn, Identifier, Lifetime, Lt, Mut, OpenParen,
     SelfValue, Semicolon, Where, form-Form as Form
+from std.Bool use false, true
 
 abbrev pub optional_bounds : Rule
-optional_bounds = optional Colon bound_list
+optional_bounds = optional Colon (bound_list false)
 
 abbrev pub const_default : Rule
 const_default = optional Eq generic_argument
@@ -175,7 +176,7 @@ predicate_steps = marked λ start.
     ∣ binder
       >> (at Lifetime ⇒ keep ∣ ty)
       >> expect Colon
-      >> bound_list
+      >> bound_list true
       >> close start Form.Predicate
 
 predicate_gives : Gives predicate_steps (as_a Sort.predicate) G.predicate

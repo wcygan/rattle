@@ -94,16 +94,16 @@ bound =
     ∣ after OpenParen (trait_bound >> expect CloseParen)
     ∣ trait_bound
 
-pub plus : Tame Start.waits M.plus
+pub plus : (clauses : Bool) → Tame Start.waits (M.plus clauses)
 unfolding M.plus
-plus = after Plus nothing ∣ at_bound ⇒ fail ∣ nothing
+plus clauses = after Plus nothing ∣ at_bound clauses ⇒ fail ∣ nothing
 
-pub bounds : Tame Start.nests M.bounds
-bounds = while at_bound (bound >> plus)
+pub bounds : (clauses : Bool) → Tame Start.nests (M.bounds clauses)
+bounds clauses = while (at_bound clauses) (bound >> plus clauses)
 
-pub bound_list : Tame Start.nests M.bound_list
+pub bound_list : (clauses : Bool) → Tame Start.nests (M.bound_list clauses)
 unfolding M.bound_list
-bound_list = node Form.List bounds
+bound_list clauses = node Form.List (bounds clauses)
 
 pub generic_argument : Tame Start.nests M.generic_argument
 unfolding M.generic_argument
@@ -116,7 +116,7 @@ generic_argument =
     ∣ marked λ start.
       ty
       >> (after Eq (ty >> close start Form.GenericAssociatedType)
-          ∣ after Colon (bound_list >> close start Form.AssociatedBound)
+          ∣ after Colon (bound_list false >> close start Form.AssociatedBound)
           ∣ nothing)
 
 pub generic_arguments : Tame Start.nests M.generic_arguments
@@ -200,11 +200,11 @@ array_type = marked λ start.
 
 pub dyn_type : Tame Start.reads M.dyn_type
 unfolding M.dyn_type
-dyn_type = node Form.DynType (expect Dyn >> bound_list)
+dyn_type = node Form.DynType (expect Dyn >> bound_list true)
 
 pub impl_type : Tame Start.reads M.impl_type
 unfolding M.impl_type
-impl_type = node Form.ImplType (expect Impl >> bound_list)
+impl_type = node Form.ImplType (expect Impl >> bound_list true)
 
 pub fn_input : Tame Start.nests M.fn_input
 fn_input = (at_input_name ⇒ skip >> skip ∣ nothing) >> ty

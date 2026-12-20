@@ -261,7 +261,7 @@ pub(super) fn after_type_argument(parser: &mut Parser<'_>, start: Mark)
     if parser.eat(Eq) {
         parser.later(&[Task::Type, Task::Close(start, Form::GenericAssociatedType)]);
     } else if parser.eat(Colon) {
-        parser.later(&[Task::BoundList, Task::Close(start, Form::AssociatedBound)]);
+        parser.later(&[Task::BoundList(false), Task::Close(start, Form::AssociatedBound)]);
     }
 }
 
@@ -465,7 +465,7 @@ fn dyn_type(parser: &mut Parser<'_>)
 {
     let start = parser.mark();
     parser.expect(Dyn);
-    parser.later(&[Task::BoundList, Task::Close(start, Form::DynType)]);
+    parser.later(&[Task::BoundList(true), Task::Close(start, Form::DynType)]);
 }
 
 fn impl_type(parser: &mut Parser<'_>)
@@ -474,7 +474,7 @@ fn impl_type(parser: &mut Parser<'_>)
 {
     let start = parser.mark();
     parser.expect(Impl);
-    parser.later(&[Task::BoundList, Task::Close(start, Form::ImplType)]);
+    parser.later(&[Task::BoundList(true), Task::Close(start, Form::ImplType)]);
 }
 
 fn fn_type(parser: &mut Parser<'_>)
@@ -579,19 +579,19 @@ fn lifetimes(parser: &mut Parser<'_>)
     parser.fail(Error::TooLong);
 }
 
-pub(super) fn bound_list(parser: &mut Parser<'_>)
-    ensures { Begins bound_list (rank 12) parser.old parser.new }
+pub(super) fn bound_list(parser: &mut Parser<'_>, clauses: bool)
+    ensures { Begins (bound_list clauses) (rank 12) parser.old parser.new }
 {
     let start = parser.mark();
     parser.later(&[Task::Close(start, Form::List)]);
-    bounds(parser, MAX_FILE_BYTES);
+    bounds(parser, clauses, MAX_FILE_BYTES);
 }
 
-pub(super) fn bounds(parser: &mut Parser<'_>, limit: u32)
-    ensures { Begins (bounds_up_to limit) (rounds limit 5 parser.old) parser.old parser.new }
+pub(super) fn bounds(parser: &mut Parser<'_>, clauses: bool, limit: u32)
+    ensures { Begins (bounds_up_to clauses limit) (rounds limit 5 parser.old) parser.old parser.new }
 {
-    if parser.allows(limit) && at_bound(parser) {
-        parser.later(&[Task::MoreBounds(limit - 1)]);
+    if parser.allows(limit) && at_bound(parser, clauses) {
+        parser.later(&[Task::MoreBounds(clauses, limit - 1)]);
         bound(parser);
     }
 }
@@ -679,25 +679,25 @@ pub(super) fn at_clause(parser: &Parser<'_>) -> bool
         || (at_clause_word(parser) && (parser.second_is(OpenBrace) || parser.second_is(Identifier)))
 }
 
-fn at_bound(parser: &Parser<'_>) -> bool
-    ensures passes { result ≡ passes at_bound parser.now }
+fn at_bound(parser: &Parser<'_>, clauses: bool) -> bool
+    ensures passes { result ≡ passes (at_bound clauses) parser.now }
     ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
 {
     parser.at(Lifetime)
         || parser.at(OpenParen)
         || parser.at(Question)
-        || parser.at(For)
+        || (parser.at(For) && parser.second_is(Lt))
         || (parser.at(Use) && parser.second_is(Lt))
-        || (at_plain_path(parser) && !at_clause(parser) && !at_logic(parser))
+        || (at_plain_path(parser) && !(clauses && at_clause(parser)) && !at_logic(parser))
 }
 
-pub(super) fn plus(parser: &mut Parser<'_>)
-    ensures { Parses plus parser.old parser.new }
+pub(super) fn plus(parser: &mut Parser<'_>, clauses: bool)
+    ensures { Parses (plus clauses) parser.old parser.new }
 {
     if parser.eat(Plus) {
         return;
     }
-    if at_bound(parser) {
+    if at_bound(parser, clauses) {
         parser.fail(Error::Expected(Plus));
     }
 }
