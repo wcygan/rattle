@@ -8,8 +8,9 @@ use crate::encode::{
     self, Cond, Reg, VReg, enc_adcs_reg, enc_add_imm, enc_add_pageoff12_placeholder, enc_add_reg,
     enc_addp_v16b, enc_adds_reg, enc_addv_b8, enc_addv_b16, enc_adrp_placeholder, enc_and_reg,
     enc_and_v16b, enc_asr_reg, enc_b, enc_b_cond, enc_bl, enc_blr, enc_br, enc_brk, enc_bsl_v16b,
-    enc_clz, enc_clz_w, enc_cmeq_v16b, enc_cmp_imm, enc_cmp_reg, enc_cnt_v8b, enc_csel, enc_cset,
-    enc_dmb_ish, enc_dup_v16b, enc_dup_v2d, enc_eor_reg, enc_fabs_d, enc_fabs_s, enc_fadd_d,
+    enc_clz, enc_clz_w, enc_cmeq_v16b, enc_cmhi_v16b, enc_cmhs_v16b, enc_cmp_imm, enc_cmp_reg,
+    enc_cnt_v8b, enc_csel, enc_cset, enc_dmb_ish, enc_dup_v16b, enc_dup_v2d, enc_eor_reg,
+    enc_eor_v16b, enc_fabs_d, enc_fabs_s, enc_fadd_d,
     enc_fadd_s, enc_fcmp_d, enc_fcmp_s, enc_fcvt_d_s, enc_fcvt_s_d, enc_fcvtzs_w_d, enc_fcvtzs_w_s,
     enc_fcvtzs_x_d, enc_fcvtzs_x_s, enc_fcvtzu_w_d, enc_fcvtzu_w_s, enc_fcvtzu_x_d, enc_fcvtzu_x_s,
     enc_fdiv_d, enc_fdiv_s, enc_fmov_d_x, enc_fmov_s_w, enc_fmov_w_s, enc_fmov_x_d, enc_fmul_d,
@@ -17,7 +18,8 @@ use crate::encode::{
     enc_fsub_d, enc_fsub_s, enc_ldar, enc_ldar_w, enc_ldarb, enc_ldarh, enc_ldaxr, enc_ldaxr_w,
     enc_ldaxrb, enc_ldaxrh, enc_ldp_off, enc_ldp_post, enc_ldr32, enc_ldr64, enc_ldr_d, enc_ldr_q,
     enc_ldr_s, enc_ldrb8, enc_ldrh16, enc_ldrsb64, enc_ldrsh64, enc_ldrsw, enc_lsl_reg,
-    enc_lsr_reg, enc_movk, enc_movz, enc_msub, enc_mul, enc_orr_reg, enc_rbit, enc_rbit_w, enc_ret,
+    enc_lsr_reg, enc_movk, enc_movz, enc_msub, enc_mul, enc_not_v16b, enc_orr_reg, enc_orr_v16b,
+    enc_rbit, enc_rbit_w, enc_ret,
     enc_rev, enc_rev16, enc_rev16_w, enc_rev_w, enc_sbcs_reg, enc_scvtf_d_w, enc_scvtf_d_x,
     enc_scvtf_s_w, enc_scvtf_s_x, enc_sdiv, enc_shrn_v8b, enc_smulh, enc_stlr, enc_stlr_w,
     enc_stlrb, enc_stlrh, enc_stlxr, enc_stlxr_w, enc_stlxrb, enc_stlxrh, enc_stp_off, enc_stp_pre,
@@ -618,6 +620,26 @@ impl Assembler {
 
     pub fn and_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
         self.emit_u32(enc_and_v16b(vd, vn, vm));
+    }
+
+    pub fn orr_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_orr_v16b(vd, vn, vm));
+    }
+
+    pub fn eor_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_eor_v16b(vd, vn, vm));
+    }
+
+    pub fn not_v16b(&mut self, vd: VReg, vn: VReg) {
+        self.emit_u32(enc_not_v16b(vd, vn));
+    }
+
+    pub fn cmhi_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_cmhi_v16b(vd, vn, vm));
+    }
+
+    pub fn cmhs_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit_u32(enc_cmhs_v16b(vd, vn, vm));
     }
 
     pub fn bsl_v16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {

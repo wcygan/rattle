@@ -604,6 +604,36 @@ pub fn enc_and_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
     0x4e20_1c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
 }
 
+/// `ORR Vd.16B, Vn.16B, Vm.16B` — bitwise OR across 128 bits.
+#[inline]
+pub fn enc_orr_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x4ea0_1c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `EOR Vd.16B, Vn.16B, Vm.16B` — bitwise XOR across 128 bits.
+#[inline]
+pub fn enc_eor_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x6e20_1c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `NOT Vd.16B, Vn.16B` — bitwise NOT across 128 bits.
+#[inline]
+pub fn enc_not_v16b(vd: VReg, vn: VReg) -> u32 {
+    0x6e20_5800 | (vn.code() << 5) | vd.code()
+}
+
+/// `CMHI Vd.16B, Vn.16B, Vm.16B` — per-byte unsigned greater-than (`0xff` or `0x00`).
+#[inline]
+pub fn enc_cmhi_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x6e20_3400 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
+/// `CMHS Vd.16B, Vn.16B, Vm.16B` — per-byte unsigned greater-or-equal (`0xff` or `0x00`).
+#[inline]
+pub fn enc_cmhs_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
+    0x6e20_3c00 | (vm.code() << 16) | (vn.code() << 5) | vd.code()
+}
+
 /// `BSL Vd.16B, Vn.16B, Vm.16B` — bitwise select (`Vd = (Vn & Vd) | (Vm & !Vd)`).
 #[inline]
 pub fn enc_bsl_v16b(vd: VReg, vn: VReg, vm: VReg) -> u32 {
