@@ -1,0 +1,206 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `darwin_echo` — a compact, contract-annotated macOS TCP echo & HTTP/1.1
+//! loopback demo using `std::os::darwin` (`kqueue`/`kevent` and `sockaddr_in`
+//! types/encoders) together with `std::net` sockets on Apple Silicon
+//! (`aarch64-apple-darwin`).
+//!
+//! No raw `svc #0x80` instructions or `x18` references are used; all socket
+//! operations go through `std::net` and `libSystem.B.dylib` shims in
+//! `runtime/darwin_syscalls`.
+
+#![targets("x86_64-linux", "aarch64-apple-darwin")]
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::darwin::{
+    AF_INET, EVFILT_READ, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_EOF, EV_ERROR, EV_ONESHOT, Interest,
+    KEVENT_BYTES, Kevent, Readiness, SOCKADDR_IN_BYTES, decode_kevent, decode_readiness,
+    decode_sockaddr_in, encode_kevent, encode_sockaddr_in, interest_to_kevents,
+};
+use std::time::Instant;
+
+/// Request kind codes returned by `classify_request`.
+const REQ_EMPTY: u8 = 0;
+const REQ_HTTP_GET: u8 = 1;
+const REQ_ECHO: u8 = 2;
+
+/// Event-loop action codes returned by `readiness_action`.
+const ACT_IDLE: u8 = 0;
+const ACT_READ: u8 = 1;
+const ACT_WRITE: u8 = 2;
+const ACT_CLOSE: u8 = 3;
+
+/// Fixed HTTP/1.1 health response returned for `GET ` requests.
+const HTTP_OK_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Returns `true` when `buf` starts with the ASCII prefix `GET `.
+#[total]
+fn is_http_get(buf: &[u8]) -> bool
+    ensures { result ≡ true → 4 ≤ length buf.now }
+{
+    if buf.len() < 4 {
+        return false;
+    }
+    buf[0] == b'G' && buf[1] == b'E' && buf[2] == b'T' && buf[3] == b' '
+}
+
+/// Classifies an incoming TCP payload into empty (0), HTTP/1.1 GET (1), or raw echo (2).
+#[total]
+fn classify_request(buf: &[u8]) -> u8
+    ensures { result ≤ 2 }
+{
+    if buf.is_empty() {
+        REQ_EMPTY
+    } else if is_http_get(buf) {
+        REQ_HTTP_GET
+    } else {
+        REQ_ECHO
+    }
+}
+
+/// Computes the bounded number of bytes to echo back from `req` without exceeding `limit`.
+#[total]
+fn echo_byte_count(req: &[u8], limit: usize) -> usize
+    requires { 0 < limit }
+    ensures { result ≤ limit }
+    ensures { result ≤ length req.now }
+{
+    if req.len() < limit {
+        req.len()
+    } else {
+        limit
+    }
+}
+
+/// Maps a decoded Darwin `kqueue` `Readiness` event to a bounded action code:
+/// 0 = idle, 1 = read/echo, 2 = write, 3 = close on error or EOF.
+#[total]
+fn readiness_action(ready: Readiness) -> u8
+    ensures { result ≤ 3 }
+{
+    if ready.error || ready.eof {
+        ACT_CLOSE
+    } else if ready.readable {
+        ACT_READ
+    } else if ready.writable {
+        ACT_WRITE
+    } else {
+        ACT_IDLE
+    }
+}
+
+/// Verifies `std::os::darwin` wire encoding/decoding for `sockaddr_in` and `kevent`
+/// readiness events (no raw `kqueue()` syscall shim is wired in `darwin_syscalls` yet).
+fn run_kqueue_selftest(port: u16) -> bool {
+    let sa_bytes = encode_sockaddr_in(port, Ipv4Addr::LOCALHOST.to_bits());
+    if sa_bytes.len() != SOCKADDR_IN_BYTES || sa_bytes[1] != AF_INET as u8 {
+        return false;
+    }
+    let decoded_sa = match decode_sockaddr_in(sa_bytes) {
+        Some(sa) => sa,
+        None => return false,
+    };
+    if decoded_sa.port != port || decoded_sa.addr != Ipv4Addr::LOCALHOST.to_bits() {
+        return false;
+    }
+
+    let interest = Interest {
+        readable: true,
+        writable: true,
+        oneshot: true,
+        edge_triggered: true,
+    };
+    let (ev_read_bytes, ev_write_bytes, count) = interest_to_kevents(7, interest, 42);
+    if count != 2 || ev_read_bytes.len() != KEVENT_BYTES || ev_write_bytes.len() != KEVENT_BYTES {
+        return false;
+    }
+    let ev_read = decode_kevent(ev_read_bytes);
+    let ev_write = decode_kevent(ev_write_bytes);
+    let expected_flags = EV_ADD | EV_ONESHOT | EV_CLEAR;
+    if ev_read.ident != 7
+        || ev_read.filter != EVFILT_READ
+        || ev_read.flags != expected_flags
+        || ev_read.udata != 42
+    {
+        return false;
+    }
+    if ev_write.filter != EVFILT_WRITE || ev_write.flags != expected_flags {
+        return false;
+    }
+
+    let ready_bytes = encode_kevent(7, EVFILT_READ, EV_CLEAR, 0, 128, 42);
+    let ready: Readiness = decode_readiness(decode_kevent(ready_bytes));
+    if !ready.readable || ready.error || ready.eof || ready.available != 128 {
+        return false;
+    }
+    if readiness_action(ready) != ACT_READ {
+        return false;
+    }
+
+    let eof_ev: Kevent = decode_kevent(encode_kevent(7, EVFILT_READ, EV_EOF, 0, 0, 42));
+    if readiness_action(decode_readiness(eof_ev)) != ACT_CLOSE {
+        return false;
+    }
+
+    let err_ev: Kevent = decode_kevent(encode_kevent(7, EVFILT_READ, EV_ERROR, 0, 54, 42));
+    let err_ready = decode_readiness(err_ev);
+    err_ready.error && err_ready.errno == 54 && readiness_action(err_ready) == ACT_CLOSE
+}
+
+/// Reads a single request from `stream`, classifies it with `classify_request`,
+/// and replies with either HTTP/1.1 `200 OK` or the echoed bytes.
+#[unconfined]
+fn handle_connection(mut stream: TcpStream) -> io::Result<usize> {
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf)?;
+    let kind = classify_request(&buf[..n]);
+    if kind == REQ_HTTP_GET {
+        stream.write_all(HTTP_OK_RESPONSE)?;
+        Ok(HTTP_OK_RESPONSE.len())
+    } else if kind == REQ_ECHO {
+        let count = echo_byte_count(&buf[..n], buf.len());
+        stream.write_all(&buf[..count])?;
+        Ok(count)
+    } else {
+        Ok(0)
+    }
+}
+
+#[unconfined]
+fn run_loopback_demo() -> io::Result<(u16, bool, usize, usize, u128)> {
+    let start = Instant::now();
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(bind_addr)?;
+    let bound = listener.local_addr()?;
+    let port = bound.port();
+
+    let kqueue_ok = run_kqueue_selftest(port);
+
+    // Perform a single loopback HTTP/1.1 GET round-trip (non-blocking kernel queue).
+    let mut client = TcpStream::connect(bound)?;
+    let (server_stream, _peer) = listener.accept()?;
+    client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    let served = handle_connection(server_stream)?;
+
+    let mut resp = [0u8; 128];
+    let resp_bytes = client.read(&mut resp)?;
+    let elapsed_us = start.elapsed().as_micros();
+    Ok((port, kqueue_ok, served, resp_bytes, elapsed_us))
+}
+
+#[unconfined]
+fn main() {
+    match run_loopback_demo() {
+        Ok((port, kqueue_ok, served, resp_bytes, elapsed_us)) => {
+            println!(
+                "darwin_echo: kqueue_ok={kqueue_ok} port={port} served={served} resp_bytes={resp_bytes} elapsed_us={elapsed_us}"
+            );
+        }
+        Err(err) => {
+            println!("darwin_echo: error={err}");
+        }
+    }
+}
