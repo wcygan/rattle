@@ -11,7 +11,7 @@ use mir::{
     IntTy, Intrinsic, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
     WideOp,
 };
-use mir_library::{Bodies, Defined};
+use mir_library::{Bodies, Defined, StoredUnit};
 use object::Arm64Reloc;
 use object::macho::{self, MachoReloc, MachoSymbol};
 use std::collections::{HashMap, HashSet};
@@ -300,7 +300,7 @@ fn ty_is_open_param_depth(
     registry: &TypeRegistry,
     depth: u32,
 ) -> bool {
-    if depth >= 6 {
+    if generic_param_count == 0 || depth >= 6 {
         return false;
     }
     let Ty::Term(ti) = ty else {
@@ -312,11 +312,19 @@ fn ty_is_open_param_depth(
     if term_is_part_chain_of_param(ti, generic_param_count, terms, 0) {
         return true;
     }
-    if let Some(Term::Array(e, l)) = terms.get(ti as usize) {
-        return *e < generic_param_count || *l < generic_param_count;
+    if let Some(
+        Term::Type(inner)
+        | Term::MaybeUninit(inner)
+        | Term::FixedArray(inner, _)
+        | Term::FixedSimd(inner, _),
+    ) = terms.get(ti as usize)
+    {
+        return ty_is_open_param_depth(*inner, generic_param_count, terms, registry, depth + 1);
     }
-    if let Some(Term::Simd(e, l)) = terms.get(ti as usize) {
-        return *e < generic_param_count || *l < generic_param_count;
+    if let Some(Term::Array(e, l) | Term::Simd(e, l)) = terms.get(ti as usize) {
+        return *e < generic_param_count
+            || *l < generic_param_count
+            || ty_is_open_param_depth(Ty::Term(*e), generic_param_count, terms, registry, depth + 1);
     }
     if let Some(Term::Named(id, args)) = terms.get(ti as usize) {
         if let Some(def) = registry.get(id) {
@@ -1324,64 +1332,522 @@ fn emit_dynamic_field_offset_named(
 /// Recursively emits `(size, align)` of an `OwnedTerm` inside a `TypeDefinition`'s `def.terms`
 /// into `(dst_size, dst_align)`, handling arbitrary nesting of `OwnedTerm::Named` whose args
 /// mix caller generic parameters (`arg_list`), nested `OwnedTerm::Named`, and concrete scalars.
-fn emit_dynamic_owned_def_term(
+#[derive(Drop)]
+struct OwnedEnvFrame {
+    def_id: ItemId,
+    nargs: Vec<u32>,
+    parent: u32,
+}
+
+fn align_up_u32_local(val: u32, align: u32) -> u32 {
+    let a = align.max(1);
+    val.wrapping_add(a - 1) & !(a - 1)
+}
+
+fn simd_align_u32_local(total: u32) -> u32 {
+    let mut a = 1u32;
+    while a < total && a < 16 {
+        a *= 2;
+    }
+    a
+}
+
+fn resolve_owned_root_arg_env(
+    term_idx: u32,
+    frame_idx: usize,
+    env: &[OwnedEnvFrame],
+    root_args: &[mir::TermIndex],
+    depth: u32,
+) -> Option<mir::TermIndex> {
+    if depth >= 16 {
+        return None;
+    }
+    if frame_idx == 0 {
+        return root_args.get(term_idx as usize).copied();
+    }
+    let frame = env.get(frame_idx)?;
+    if (term_idx as usize) < frame.nargs.len() {
+        return resolve_owned_root_arg_env(
+            frame.nargs[term_idx as usize],
+            frame.parent as usize,
+            env,
+            root_args,
+            depth + 1,
+        );
+    }
+    None
+}
+
+fn resolve_owned_const_env(
+    term_idx: u32,
+    frame_idx: usize,
+    env: &[OwnedEnvFrame],
+    root_def: &layout::OwnedTypeDef,
+    root_args: &[mir::TermIndex],
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> Option<u64> {
+    if depth >= 16 {
+        return None;
+    }
+    if frame_idx == 0 {
+        if let Some(&ati) = root_args.get(term_idx as usize) {
+            return match terms.get(ati as usize) {
+                Some(Term::Const(n)) => Some(*n),
+                _ => None,
+            };
+        }
+    } else if let Some(frame) = env.get(frame_idx) {
+        if (term_idx as usize) < frame.nargs.len() {
+            return resolve_owned_const_env(
+                frame.nargs[term_idx as usize],
+                frame.parent as usize,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            );
+        }
+    }
+    let cur_def = if frame_idx == 0 {
+        root_def
+    } else {
+        registry.get(&env.get(frame_idx)?.def_id)?
+    };
+    match cur_def.terms.get(term_idx as usize) {
+        Some(layout::OwnedTerm::Const(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn static_owned_term_layout_env(
+    term_idx: u32,
+    frame_idx: usize,
+    env: &mut Vec<OwnedEnvFrame>,
+    root_def: &layout::OwnedTypeDef,
+    root_args: &[mir::TermIndex],
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> layout::Layout {
+    if depth >= 16 {
+        return layout::Layout::new(8, 8);
+    }
+    if frame_idx == 0 {
+        if let Some(&ati) = root_args.get(term_idx as usize) {
+            return layout::ty_layout(Ty::Term(ati), terms, registry);
+        }
+    } else {
+        let nargs_len = env[frame_idx].nargs.len();
+        if (term_idx as usize) < nargs_len {
+            let arg_ti = env[frame_idx].nargs[term_idx as usize];
+            let parent = env[frame_idx].parent as usize;
+            return static_owned_term_layout_env(
+                arg_ti,
+                parent,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            );
+        }
+    }
+    let cur_def = if frame_idx == 0 {
+        root_def
+    } else {
+        let Some(d) = registry.get(&env[frame_idx].def_id) else {
+            return layout::Layout::new(8, 8);
+        };
+        d
+    };
+    match cur_def.terms.get(term_idx as usize) {
+        Some(layout::OwnedTerm::Type(t)) | Some(layout::OwnedTerm::MaybeUninit(t)) => match *t {
+            Ty::Term(inner) => static_owned_term_layout_env(
+                inner,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            ),
+            other => layout::ty_layout(other, terms, registry),
+        },
+        Some(layout::OwnedTerm::FixedArray(elem_ty, count)) => {
+            let elem = match *elem_ty {
+                Ty::Term(inner) => static_owned_term_layout_env(
+                    inner,
+                    frame_idx,
+                    env,
+                    root_def,
+                    root_args,
+                    terms,
+                    registry,
+                    depth + 1,
+                ),
+                other => layout::ty_layout(other, terms, registry),
+            };
+            let stride = align_up_u32_local(elem.size, elem.align);
+            layout::Layout::new(stride.wrapping_mul(*count as u32), elem.align.max(1))
+        }
+        Some(layout::OwnedTerm::FixedSimd(elem_ty, count)) => {
+            let elem = match *elem_ty {
+                Ty::Term(inner) => static_owned_term_layout_env(
+                    inner,
+                    frame_idx,
+                    env,
+                    root_def,
+                    root_args,
+                    terms,
+                    registry,
+                    depth + 1,
+                ),
+                other => layout::ty_layout(other, terms, registry),
+            };
+            let total = elem.size.wrapping_mul(*count);
+            layout::Layout::new(total, simd_align_u32_local(total))
+        }
+        Some(layout::OwnedTerm::Array(e, l)) => {
+            let elem = static_owned_term_layout_env(
+                *e,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            );
+            let count = resolve_owned_const_env(
+                *l,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            )
+            .unwrap_or(0);
+            let stride = align_up_u32_local(elem.size, elem.align);
+            layout::Layout::new(stride.wrapping_mul(count as u32), elem.align.max(1))
+        }
+        Some(layout::OwnedTerm::Simd(e, l)) => {
+            let elem = static_owned_term_layout_env(
+                *e,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            );
+            let count = resolve_owned_const_env(
+                *l,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            )
+            .unwrap_or(0);
+            let total = elem.size.wrapping_mul(count as u32);
+            layout::Layout::new(total, simd_align_u32_local(total))
+        }
+        Some(layout::OwnedTerm::Named(nid, nargs)) => {
+            let Some(sub_def) = registry.get(nid) else {
+                return layout::Layout::new(8, 8);
+            };
+            let sub_frame = env.len();
+            env.push(OwnedEnvFrame {
+                def_id: *nid,
+                nargs: nargs.clone(),
+                parent: frame_idx as u32,
+            });
+            let has_tag = sub_def.variants.len() > 1 || sub_def.tag_ty.is_some();
+            let tag_layout = if has_tag {
+                match sub_def.tag_ty {
+                    Some(int_ty) => layout::int_ty_layout(int_ty),
+                    None => layout::Layout::new(8, 8),
+                }
+            } else {
+                layout::Layout::new(0, 1)
+            };
+            let mut max_align = sub_def.min_align.max(tag_layout.align).max(1);
+            let mut max_size = tag_layout.size;
+            for sub_fields in &sub_def.variants {
+                let mut cursor = tag_layout.size;
+                for &sfty in sub_fields {
+                    let fl = match sfty {
+                        Ty::Term(sfi) => static_owned_term_layout_env(
+                            sfi,
+                            sub_frame,
+                            env,
+                            root_def,
+                            root_args,
+                            terms,
+                            registry,
+                            depth + 1,
+                        ),
+                        other => layout::ty_layout(other, terms, registry),
+                    };
+                    let fa = fl.align.max(1);
+                    if fa > max_align {
+                        max_align = fa;
+                    }
+                    cursor = align_up_u32_local(cursor, fa);
+                    cursor = cursor.wrapping_add(fl.size);
+                }
+                if cursor > max_size {
+                    max_size = cursor;
+                }
+            }
+            env.pop();
+            layout::Layout::new(align_up_u32_local(max_size, max_align), max_align)
+        }
+        _ => layout::Layout::new(8, 8),
+    }
+}
+
+fn owned_term_is_open_env(
+    term_idx: u32,
+    frame_idx: usize,
+    env: &mut Vec<OwnedEnvFrame>,
+    root_def: &layout::OwnedTypeDef,
+    root_args: &[mir::TermIndex],
+    generic_param_count: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    if frame_idx == 0 {
+        if let Some(&ati) = root_args.get(term_idx as usize) {
+            return ati < generic_param_count
+                || term_is_part_chain_of_param(ati, generic_param_count, terms, 0);
+        }
+    } else {
+        let nargs_len = env[frame_idx].nargs.len();
+        if (term_idx as usize) < nargs_len {
+            let arg_ti = env[frame_idx].nargs[term_idx as usize];
+            let parent = env[frame_idx].parent as usize;
+            return owned_term_is_open_env(
+                arg_ti,
+                parent,
+                env,
+                root_def,
+                root_args,
+                generic_param_count,
+                terms,
+                registry,
+                depth + 1,
+            );
+        }
+    }
+    let cur_def = if frame_idx == 0 {
+        root_def
+    } else {
+        let Some(d) = registry.get(&env[frame_idx].def_id) else {
+            return false;
+        };
+        d
+    };
+    match cur_def.terms.get(term_idx as usize) {
+        Some(layout::OwnedTerm::Array(e, l)) | Some(layout::OwnedTerm::Simd(e, l)) => {
+            owned_term_is_open_env(
+                *e,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                generic_param_count,
+                terms,
+                registry,
+                depth + 1,
+            ) || owned_term_is_open_env(
+                *l,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                generic_param_count,
+                terms,
+                registry,
+                depth + 1,
+            )
+        }
+        Some(layout::OwnedTerm::MaybeUninit(Ty::Term(inner)))
+        | Some(layout::OwnedTerm::Type(Ty::Term(inner))) => owned_term_is_open_env(
+            *inner,
+            frame_idx,
+            env,
+            root_def,
+            root_args,
+            generic_param_count,
+            terms,
+            registry,
+            depth + 1,
+        ),
+        Some(layout::OwnedTerm::Named(nid, nargs)) => {
+            let any_arg_open = nargs.iter().any(|&na| {
+                owned_term_is_open_env(
+                    na,
+                    frame_idx,
+                    env,
+                    root_def,
+                    root_args,
+                    generic_param_count,
+                    terms,
+                    registry,
+                    depth + 1,
+                )
+            });
+            if !any_arg_open {
+                return false;
+            }
+            let Some(sub_def) = registry.get(nid) else {
+                return true;
+            };
+            let sub_frame = env.len();
+            env.push(OwnedEnvFrame {
+                def_id: *nid,
+                nargs: nargs.clone(),
+                parent: frame_idx as u32,
+            });
+            let mut open = false;
+            for sub_fields in &sub_def.variants {
+                for &sfty in sub_fields {
+                    if let Ty::Term(sfi) = sfty {
+                        if owned_term_is_open_env(
+                            sfi,
+                            sub_frame,
+                            env,
+                            root_def,
+                            root_args,
+                            generic_param_count,
+                            terms,
+                            registry,
+                            depth + 1,
+                        ) {
+                            open = true;
+                            break;
+                        }
+                    }
+                }
+                if open {
+                    break;
+                }
+            }
+            env.pop();
+            open
+        }
+        _ => false,
+    }
+}
+
+fn emit_dynamic_owned_def_term_env(
     asm: &mut Assembler,
     dst_size: Reg,
     dst_align: Reg,
     term_idx: u32,
-    def: &layout::OwnedTypeDef,
-    arg_list: &[mir::TermIndex],
+    frame_idx: usize,
+    env: &mut Vec<OwnedEnvFrame>,
+    root_def: &layout::OwnedTypeDef,
+    root_args: &[mir::TermIndex],
     terms: &[Term<'_>],
     registry: &TypeRegistry,
     frame_state: &FrameState,
     depth: u32,
 ) -> Result<bool, String> {
-    if depth >= 8 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
+    if depth >= 16 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
         return Ok(false);
     }
-    if let Some(&ati) = arg_list.get(term_idx as usize) {
-        if ati < frame_state.generic_param_count
-            || term_is_part_chain_of_param(ati, frame_state.generic_param_count, terms, 0)
-        {
-            generic::emit_measure_from(
-                asm,
-                dst_align,
-                GenericArg::Known(ati),
-                true,
-                frame_state.generic_param_count,
-                terms,
-                registry,
-                frame_state.table_ptr_off,
-                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
-            )?;
-            asm.mov_imm64(Reg::X11, 1)?;
-            asm.cmp_reg(dst_align, Reg::X11);
-            asm.csel(dst_align, dst_align, Reg::X11, Cond::CS);
-            generic::emit_measure_from(
+    if frame_idx == 0 {
+        if let Some(&ati) = root_args.get(term_idx as usize) {
+            if ati < frame_state.generic_param_count
+                || term_is_part_chain_of_param(ati, frame_state.generic_param_count, terms, 0)
+            {
+                generic::emit_measure_from(
+                    asm,
+                    dst_align,
+                    GenericArg::Known(ati),
+                    true,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    frame_state.table_ptr_off,
+                    &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                )?;
+                asm.mov_imm64(Reg::X11, 1)?;
+                asm.cmp_reg(dst_align, Reg::X11);
+                asm.csel(dst_align, dst_align, Reg::X11, Cond::CS);
+                generic::emit_measure_from(
+                    asm,
+                    dst_size,
+                    GenericArg::Known(ati),
+                    false,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    frame_state.table_ptr_off,
+                    &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+    } else {
+        let nargs_len = env[frame_idx].nargs.len();
+        if (term_idx as usize) < nargs_len {
+            let arg_ti = env[frame_idx].nargs[term_idx as usize];
+            let parent = env[frame_idx].parent as usize;
+            return emit_dynamic_owned_def_term_env(
                 asm,
                 dst_size,
-                GenericArg::Known(ati),
-                false,
-                frame_state.generic_param_count,
+                dst_align,
+                arg_ti,
+                parent,
+                env,
+                root_def,
+                root_args,
                 terms,
                 registry,
-                frame_state.table_ptr_off,
-                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
-            )?;
-            return Ok(true);
+                frame_state,
+                depth + 1,
+            );
         }
-        return Ok(false);
     }
-    let (nid, nargs) = match def.terms.get(term_idx as usize) {
+    let cur_def = if frame_idx == 0 {
+        root_def
+    } else {
+        let Some(d) = registry.get(&env[frame_idx].def_id) else {
+            return Ok(false);
+        };
+        d
+    };
+    let (nid, nargs) = match cur_def.terms.get(term_idx as usize) {
         Some(layout::OwnedTerm::MaybeUninit(Ty::Term(inner)))
         | Some(layout::OwnedTerm::Type(Ty::Term(inner))) => {
-            return emit_dynamic_owned_def_term(
+            return emit_dynamic_owned_def_term_env(
                 asm,
                 dst_size,
                 dst_align,
                 *inner,
-                def,
-                arg_list,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
                 terms,
                 registry,
                 frame_state,
@@ -1390,47 +1856,63 @@ fn emit_dynamic_owned_def_term(
         }
         Some(layout::OwnedTerm::Array(elem_ti, len_ti))
         | Some(layout::OwnedTerm::Simd(elem_ti, len_ti)) => {
-            let got_elem = emit_dynamic_owned_def_term(
+            let got_elem = emit_dynamic_owned_def_term_env(
                 asm,
                 dst_size,
                 dst_align,
                 *elem_ti,
-                def,
-                arg_list,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
                 terms,
                 registry,
                 frame_state,
                 depth + 1,
             )?;
             if !got_elem {
-                let fl = match resolve_def_field_arg(*elem_ti, def, arg_list) {
-                    Some(ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
-                    None => layout::def_field_layout(def, Ty::Term(*elem_ti), registry),
-                };
+                let fl = static_owned_term_layout_env(
+                    *elem_ti,
+                    frame_idx,
+                    env,
+                    root_def,
+                    root_args,
+                    terms,
+                    registry,
+                    depth + 1,
+                );
                 asm.mov_imm64(dst_size, fl.size as u64)?;
                 asm.mov_imm64(dst_align, fl.align.max(1) as u64)?;
             }
-            match def.terms.get(*len_ti as usize) {
-                Some(layout::OwnedTerm::Const(n)) => {
+            if let Some(n) = resolve_owned_const_env(
+                *len_ti,
+                frame_idx,
+                env,
+                root_def,
+                root_args,
+                terms,
+                registry,
+                depth + 1,
+            ) {
+                asm.mov_imm64(Reg::X11, n)?;
+            } else {
+                let Some(len_arg) =
+                    resolve_owned_root_arg_env(*len_ti, frame_idx, env, root_args, 0)
+                else {
+                    return Ok(false);
+                };
+                if len_arg < frame_state.generic_param_count {
+                    generic::emit_load_table_slot(
+                        asm,
+                        Reg::X11,
+                        len_arg,
+                        frame_state.table_ptr_off,
+                    )?;
+                    asm.ldr64(Reg::X11, Reg::X11, 0)?;
+                } else if let Some(Term::Const(n)) = terms.get(len_arg as usize) {
                     asm.mov_imm64(Reg::X11, *n)?;
-                }
-                _ => {
-                    let Some(len_arg) = resolve_def_field_arg(*len_ti, def, arg_list) else {
-                        return Ok(false);
-                    };
-                    if len_arg < frame_state.generic_param_count {
-                        generic::emit_load_table_slot(
-                            asm,
-                            Reg::X11,
-                            len_arg,
-                            frame_state.table_ptr_off,
-                        )?;
-                        asm.ldr64(Reg::X11, Reg::X11, 0)?;
-                    } else if let Some(Term::Const(n)) = terms.get(len_arg as usize) {
-                        asm.mov_imm64(Reg::X11, *n)?;
-                    } else {
-                        return Ok(false);
-                    }
+                } else {
+                    return Ok(false);
                 }
             }
             asm.mul(dst_size, dst_size, Reg::X11);
@@ -1442,25 +1924,40 @@ fn emit_dynamic_owned_def_term(
     let Some(sub_def) = registry.get(nid) else {
         return Ok(false);
     };
-    // Check whether any field in any variant actually depends on an open generic parameter.
-    let has_open = sub_def.variants.iter().any(|sub_fields| {
-        sub_fields.iter().any(|&sfty| {
+    let sub_frame = env.len();
+    env.push(OwnedEnvFrame {
+        def_id: *nid,
+        nargs: nargs.clone(),
+        parent: frame_idx as u32,
+    });
+    // Check whether any field in any variant of `sub_def` depends on an open generic parameter
+    // (evaluated in `sub_frame`, so nested `OwnedTerm::Named` inside `sub_def.terms` work!).
+    let mut has_open = false;
+    for sub_fields in &sub_def.variants {
+        for &sfty in sub_fields {
             if let Ty::Term(sfi) = sfty {
-                if let Some(&sa) = nargs.get(sfi as usize) {
-                    return owned_def_term_is_open(
-                        sa,
-                        def,
-                        arg_list,
-                        frame_state.generic_param_count,
-                        terms,
-                        0,
-                    );
+                if owned_term_is_open_env(
+                    sfi,
+                    sub_frame,
+                    env,
+                    root_def,
+                    root_args,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    depth + 1,
+                ) {
+                    has_open = true;
+                    break;
                 }
             }
-            false
-        })
-    });
+        }
+        if has_open {
+            break;
+        }
+    }
     if !has_open {
+        env.pop();
         return Ok(false);
     }
     let has_tag = sub_def.variants.len() > 1 || sub_def.tag_ty.is_some();
@@ -1476,6 +1973,7 @@ fn emit_dynamic_owned_def_term(
     let tag_align = (tag_layout.align.max(1) as u64).max(sub_def.min_align.max(1) as u64);
     if sub_def.variants.len() <= 1 {
         let Some(sub_fields) = sub_def.variants.first() else {
+            env.pop();
             return Ok(false);
         };
         asm.mov_imm64(dst_size, tag_size)?;
@@ -1483,79 +1981,82 @@ fn emit_dynamic_owned_def_term(
         for &sfty in sub_fields {
             let mut handled = false;
             if let Ty::Term(sfi) = sfty {
-                if let Some(&sa) = nargs.get(sfi as usize) {
-                    if owned_def_term_is_open(
-                        sa,
-                        def,
-                        arg_list,
-                        frame_state.generic_param_count,
+                if owned_term_is_open_env(
+                    sfi,
+                    sub_frame,
+                    env,
+                    root_def,
+                    root_args,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    depth + 1,
+                ) {
+                    asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
+                    let inner_fs = FrameState {
+                        storage_offsets: HashMap::new(),
+                        local_offsets: HashMap::new(),
+                        local_tys: HashMap::new(),
+                        local_sizes: HashMap::new(),
+                        repeat_locals: HashMap::new(),
+                        option_locals: HashSet::new(),
+                        promoted: HashMap::new(),
+                        saved_pairs: frame_state.saved_pairs,
+                        with_runtime: frame_state.with_runtime,
+                        sret_ptr_off: frame_state.sret_ptr_off,
+                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(16)),
+                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                        impl_wrap_len: frame_state.impl_wrap_len,
+                        generic_param_count: frame_state.generic_param_count,
+                    };
+                    let ok = emit_dynamic_owned_def_term_env(
+                        asm,
+                        Reg::X14,
+                        Reg::X15,
+                        sfi,
+                        sub_frame,
+                        env,
+                        root_def,
+                        root_args,
                         terms,
-                        0,
-                    ) {
-                        asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
-                        let inner_fs = FrameState {
-                            storage_offsets: HashMap::new(),
-                            local_offsets: HashMap::new(),
-                            local_tys: HashMap::new(),
-                            local_sizes: HashMap::new(),
-                            repeat_locals: HashMap::new(),
-                            option_locals: HashSet::new(),
-                            promoted: HashMap::new(),
-                            saved_pairs: frame_state.saved_pairs,
-                            with_runtime: frame_state.with_runtime,
-                            sret_ptr_off: frame_state.sret_ptr_off,
-                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
-                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
-                            method_site_off: frame_state
-                                .method_site_off
-                                .map(|o| o.wrapping_add(16)),
-                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
-                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
-                            impl_wrap_len: frame_state.impl_wrap_len,
-                            generic_param_count: frame_state.generic_param_count,
-                        };
-                        let ok = emit_dynamic_owned_def_term(
-                            asm,
-                            Reg::X14,
-                            Reg::X15,
-                            sa,
-                            def,
-                            arg_list,
-                            terms,
-                            registry,
-                            &inner_fs,
-                            depth + 1,
-                        )?;
-                        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
-                        if ok {
-                            // X11 = saved dst_size, X12 = saved dst_align, X14 = field_size, X15 = field_align
-                            asm.mov_imm64(Reg::X13, 1)?;
-                            asm.cmp_reg(Reg::X15, Reg::X13);
-                            asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
-                            asm.sub_imm(Reg::X13, Reg::X15, 1, false)?;
-                            asm.add_reg(Reg::X11, Reg::X11, Reg::X13);
-                            asm.sub_reg(Reg::X13, Reg::XZR, Reg::X15);
-                            asm.and_reg(Reg::X11, Reg::X11, Reg::X13);
-                            asm.add_reg(dst_size, Reg::X11, Reg::X14);
-                            asm.cmp_reg(Reg::X15, Reg::X12);
-                            asm.csel(dst_align, Reg::X15, Reg::X12, Cond::HI);
-                            handled = true;
-                        } else {
-                            asm.mov_reg(dst_size, Reg::X11)?;
-                            asm.mov_reg(dst_align, Reg::X12)?;
-                        }
+                        registry,
+                        &inner_fs,
+                        depth + 1,
+                    )?;
+                    asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                    if ok {
+                        asm.mov_imm64(Reg::X13, 1)?;
+                        asm.cmp_reg(Reg::X15, Reg::X13);
+                        asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
+                        asm.sub_imm(Reg::X13, Reg::X15, 1, false)?;
+                        asm.add_reg(Reg::X11, Reg::X11, Reg::X13);
+                        asm.sub_reg(Reg::X13, Reg::XZR, Reg::X15);
+                        asm.and_reg(Reg::X11, Reg::X11, Reg::X13);
+                        asm.add_reg(dst_size, Reg::X11, Reg::X14);
+                        asm.cmp_reg(Reg::X15, Reg::X12);
+                        asm.csel(dst_align, Reg::X15, Reg::X12, Cond::HI);
+                        handled = true;
+                    } else {
+                        asm.mov_reg(dst_size, Reg::X11)?;
+                        asm.mov_reg(dst_align, Reg::X12)?;
                     }
                 }
             }
             if !handled {
                 let fl = match sfty {
-                    Ty::Term(sfi) => match nargs.get(sfi as usize) {
-                        Some(&sa) => match arg_list.get(sa as usize) {
-                            Some(&ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
-                            None => layout::def_field_layout(def, Ty::Term(sa), registry),
-                        },
-                        None => layout::def_field_layout(sub_def, Ty::Term(sfi), registry),
-                    },
+                    Ty::Term(sfi) => static_owned_term_layout_env(
+                        sfi,
+                        sub_frame,
+                        env,
+                        root_def,
+                        root_args,
+                        terms,
+                        registry,
+                        depth + 1,
+                    ),
                     other => layout::ty_layout(other, terms, registry),
                 };
                 let al = fl.align.max(1) as u64;
@@ -1575,6 +2076,7 @@ fn emit_dynamic_owned_def_term(
         asm.add_reg(dst_size, dst_size, Reg::X11);
         asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
         asm.and_reg(dst_size, dst_size, Reg::X12);
+        env.pop();
         return Ok(true);
     }
     // Multi-variant enum: dst_size holds max variant size, dst_align holds max align.
@@ -1585,84 +2087,86 @@ fn emit_dynamic_owned_def_term(
         for &sfty in sub_fields {
             let mut handled = false;
             if let Ty::Term(sfi) = sfty {
-                if let Some(&sa) = nargs.get(sfi as usize) {
-                    if owned_def_term_is_open(
-                        sa,
-                        def,
-                        arg_list,
-                        frame_state.generic_param_count,
+                if owned_term_is_open_env(
+                    sfi,
+                    sub_frame,
+                    env,
+                    root_def,
+                    root_args,
+                    frame_state.generic_param_count,
+                    terms,
+                    registry,
+                    depth + 1,
+                ) {
+                    let inner_fs = FrameState {
+                        storage_offsets: HashMap::new(),
+                        local_offsets: HashMap::new(),
+                        local_tys: HashMap::new(),
+                        local_sizes: HashMap::new(),
+                        repeat_locals: HashMap::new(),
+                        option_locals: HashSet::new(),
+                        promoted: HashMap::new(),
+                        saved_pairs: frame_state.saved_pairs,
+                        with_runtime: frame_state.with_runtime,
+                        sret_ptr_off: frame_state.sret_ptr_off,
+                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(32)),
+                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(32)),
+                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(32)),
+                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(32),
+                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(32)),
+                        impl_wrap_len: frame_state.impl_wrap_len,
+                        generic_param_count: frame_state.generic_param_count,
+                    };
+                    asm.stp_pre(dst_size, dst_align, Reg::SP, -32)?;
+                    asm.str64(Reg::X13, Reg::SP, 16)?;
+                    let ok = emit_dynamic_owned_def_term_env(
+                        asm,
+                        Reg::X14,
+                        Reg::X15,
+                        sfi,
+                        sub_frame,
+                        env,
+                        root_def,
+                        root_args,
                         terms,
-                        0,
-                    ) {
-                        let inner_fs = FrameState {
-                            storage_offsets: HashMap::new(),
-                            local_offsets: HashMap::new(),
-                            local_tys: HashMap::new(),
-                            local_sizes: HashMap::new(),
-                            repeat_locals: HashMap::new(),
-                            option_locals: HashSet::new(),
-                            promoted: HashMap::new(),
-                            saved_pairs: frame_state.saved_pairs,
-                            with_runtime: frame_state.with_runtime,
-                            sret_ptr_off: frame_state.sret_ptr_off,
-                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(32)),
-                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(32)),
-                            method_site_off: frame_state
-                                .method_site_off
-                                .map(|o| o.wrapping_add(32)),
-                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(32),
-                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(32)),
-                            impl_wrap_len: frame_state.impl_wrap_len,
-                            generic_param_count: frame_state.generic_param_count,
-                        };
-                        asm.stp_pre(dst_size, dst_align, Reg::SP, -32)?;
-                        asm.str64(Reg::X13, Reg::SP, 16)?;
-                        let ok = emit_dynamic_owned_def_term(
-                            asm,
-                            Reg::X14,
-                            Reg::X15,
-                            sa,
-                            def,
-                            arg_list,
-                            terms,
-                            registry,
-                            &inner_fs,
-                            depth + 1,
-                        )?;
-                        if ok {
-                            asm.mov_imm64(Reg::X11, 1)?;
-                            asm.cmp_reg(Reg::X15, Reg::X11);
-                            asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
-                            asm.ldr64(Reg::X13, Reg::SP, 16)?;
-                            asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 32)?;
-                            // X11 = saved dst_size, X12 = saved dst_align, X13 = variant cursor,
-                            // X14 = field_size, X15 = field_align
-                            asm.cmp_reg(Reg::X15, Reg::X12);
-                            asm.csel(Reg::X12, Reg::X15, Reg::X12, Cond::HI);
-                            asm.add_reg(Reg::X13, Reg::X13, Reg::X15);
-                            asm.sub_imm(Reg::X13, Reg::X13, 1, false)?;
-                            asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
-                            asm.and_reg(Reg::X13, Reg::X13, Reg::X15);
-                            asm.add_reg(Reg::X13, Reg::X13, Reg::X14);
-                            asm.mov_reg(dst_size, Reg::X11)?;
-                            asm.mov_reg(dst_align, Reg::X12)?;
-                            handled = true;
-                        } else {
-                            asm.ldr64(Reg::X13, Reg::SP, 16)?;
-                            asm.ldp_post(dst_size, dst_align, Reg::SP, 32)?;
-                        }
+                        registry,
+                        &inner_fs,
+                        depth + 1,
+                    )?;
+                    if ok {
+                        asm.mov_imm64(Reg::X11, 1)?;
+                        asm.cmp_reg(Reg::X15, Reg::X11);
+                        asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
+                        asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 32)?;
+                        asm.cmp_reg(Reg::X15, Reg::X12);
+                        asm.csel(Reg::X12, Reg::X15, Reg::X12, Cond::HI);
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X15);
+                        asm.sub_imm(Reg::X13, Reg::X13, 1, false)?;
+                        asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                        asm.and_reg(Reg::X13, Reg::X13, Reg::X15);
+                        asm.add_reg(Reg::X13, Reg::X13, Reg::X14);
+                        asm.mov_reg(dst_size, Reg::X11)?;
+                        asm.mov_reg(dst_align, Reg::X12)?;
+                        handled = true;
+                    } else {
+                        asm.ldr64(Reg::X13, Reg::SP, 16)?;
+                        asm.ldp_post(dst_size, dst_align, Reg::SP, 32)?;
                     }
                 }
             }
             if !handled {
                 let fl = match sfty {
-                    Ty::Term(sfi) => match nargs.get(sfi as usize) {
-                        Some(&sa) => match arg_list.get(sa as usize) {
-                            Some(&ati) => layout::ty_layout(Ty::Term(ati), terms, registry),
-                            None => layout::def_field_layout(def, Ty::Term(sa), registry),
-                        },
-                        None => layout::def_field_layout(sub_def, Ty::Term(sfi), registry),
-                    },
+                    Ty::Term(sfi) => static_owned_term_layout_env(
+                        sfi,
+                        sub_frame,
+                        env,
+                        root_def,
+                        root_args,
+                        terms,
+                        registry,
+                        depth + 1,
+                    ),
                     other => layout::ty_layout(other, terms, registry),
                 };
                 let al = fl.align.max(1) as u64;
@@ -1685,7 +2189,44 @@ fn emit_dynamic_owned_def_term(
     asm.add_reg(dst_size, dst_size, Reg::X11);
     asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
     asm.and_reg(dst_size, dst_size, Reg::X12);
+    env.pop();
     Ok(true)
+}
+
+fn emit_dynamic_owned_def_term(
+    asm: &mut Assembler,
+    dst_size: Reg,
+    dst_align: Reg,
+    term_idx: u32,
+    def: &layout::OwnedTypeDef,
+    arg_list: &[mir::TermIndex],
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    frame_state: &FrameState,
+    depth: u32,
+) -> Result<bool, String> {
+    if depth >= 16 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
+        return Ok(false);
+    }
+    let mut env = vec![OwnedEnvFrame {
+        def_id: def.id,
+        nargs: Vec::new(),
+        parent: u32::MAX,
+    }];
+    emit_dynamic_owned_def_term_env(
+        asm,
+        dst_size,
+        dst_align,
+        term_idx,
+        0,
+        &mut env,
+        def,
+        arg_list,
+        terms,
+        registry,
+        frame_state,
+        depth,
+    )
 }
 
 fn owned_def_term_is_open(
@@ -1696,7 +2237,7 @@ fn owned_def_term_is_open(
     terms: &[Term<'_>],
     depth: u32,
 ) -> bool {
-    if depth >= 8 {
+    if depth >= 16 {
         return false;
     }
     if let Some(&ati) = arg_list.get(term_idx as usize) {
@@ -1741,6 +2282,46 @@ fn resolve_def_field_arg(
         depth += 1;
     }
     None
+}
+
+fn resolve_def_elem_arg(
+    fi: u32,
+    def: &layout::OwnedTypeDef,
+    arg_list: &[mir::TermIndex],
+    registry: &layout::TypeRegistry,
+    depth: u32,
+) -> Option<mir::TermIndex> {
+    if depth >= 4 {
+        return None;
+    }
+    if let Some(resolved) = resolve_def_field_arg(fi, def, arg_list) {
+        return Some(resolved);
+    }
+    match def.terms.get(fi as usize) {
+        Some(layout::OwnedTerm::MaybeUninit(Ty::Term(inner)))
+        | Some(layout::OwnedTerm::Type(Ty::Term(inner))) => {
+            resolve_def_elem_arg(*inner, def, arg_list, registry, depth + 1)
+        }
+        Some(layout::OwnedTerm::Named(nid, nargs)) => {
+            let ndef = registry.get(nid)?;
+            if ndef.variants.len() != 1 || ndef.tag_ty.is_some() || ndef.min_align > 1 {
+                return None;
+            }
+            let fields = ndef.variants.first()?;
+            if fields.len() != 1 {
+                return None;
+            }
+            let Ty::Term(inner_fi) = fields[0] else {
+                return None;
+            };
+            let mut sub_args: Vec<mir::TermIndex> = Vec::with_capacity(nargs.len());
+            for na in nargs {
+                sub_args.push(resolve_def_field_arg(*na, def, arg_list)?);
+            }
+            resolve_def_elem_arg(inner_fi, ndef, &sub_args, registry, depth + 1)
+        }
+        _ => None,
+    }
 }
 
 fn resolve_def_owned_named(
@@ -2305,7 +2886,7 @@ fn emit_dynamic_named_with_args(
     frame_state: &FrameState,
     depth: u32,
 ) -> Result<bool, String> {
-    if depth >= 8 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
+    if depth >= 16 || frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
         return Ok(false);
     }
     let Some(def) = registry.get(id) else {
@@ -3568,6 +4149,16 @@ fn scan_body_regalloc(
                             score_operand(aop, weight, scores);
                         }
                     }
+                    Rvalue::Intrinsic(Intrinsic::Transmute(_, _), args) => {
+                        disqualified.insert(local);
+                        for aop in args {
+                            if let Operand::Copy(src_l) = aop {
+                                disqualified.insert(src_l);
+                            } else {
+                                score_operand(aop, weight, scores);
+                            }
+                        }
+                    }
                     Rvalue::Intrinsic(_, args) => {
                         for aop in args {
                             score_operand(aop, weight, scores);
@@ -3794,42 +4385,102 @@ pub fn compile_demo_hello() -> Result<Vec<u8>, String> {
 
 /// Lowers a single `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`.
 pub fn compile_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], false, false)
+    compile_multi_inner(&[bodies], &[], &[], false, false)
 }
 
 /// Lowers a single `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`
 /// designed to be linked with `runtime_darwin::build_darwin_runtime_object("_rattle_main")`.
 pub fn compile_to_macho_with_runtime(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], false, true)
+    compile_multi_inner(&[bodies], &[], &[], false, true)
+}
+
+/// Lowers a single [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`, seeding
+/// `TypeRegistry` from dependency `.rtc` [`StoredUnit`]s for accurate cross-crate layouts.
+pub fn compile_to_macho_with_layouts(
+    bodies: &Bodies,
+    layouts: &[&StoredUnit],
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
+    compile_multi_inner(&[bodies], layouts, &[], false, with_runtime)
+}
+
+/// Lowers a single [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`, seeding
+/// `TypeRegistry` from dependency `.rtc` [`StoredUnit`]s and cross-crate function ABI
+/// (`fn_open_params`, `fn_open_results`, `fn_sret_results`) from dependency `.rtg`
+/// [`Bodies`] bundles (e.g. generic functions like `std::fs::write`).
+pub fn compile_to_macho_with_layouts_and_abi(
+    bodies: &Bodies,
+    layouts: &[&StoredUnit],
+    abi_bundles: &[&Bodies],
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
+    compile_multi_inner(&[bodies], layouts, abi_bundles, false, with_runtime)
 }
 
 /// Lowers all defined functions in a single library `.rtb` (no `main` required).
 pub fn compile_lib_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], true, false)
+    compile_multi_inner(&[bodies], &[], &[], true, false)
 }
 
 /// Lowers multiple `.rtb` bundles into a single ARM64 Darwin Mach-O `MH_OBJECT` with `_main`.
 pub fn compile_multi_to_macho(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, false, false)
+    compile_multi_inner(bundles, &[], &[], false, false)
 }
 
 /// Lowers multiple `.rtb` bundles into a single ARM64 Darwin Mach-O `MH_OBJECT` with
 /// `_rattle_main` for linking with `runtime_darwin.o` (and `darwin_syscalls.o`).
 pub fn compile_multi_to_macho_with_runtime(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, false, true)
+    compile_multi_inner(bundles, &[], &[], false, true)
 }
 
 /// Lowers multiple library `.rtb` bundles (no `main` required) into a single Mach-O `MH_OBJECT`.
 pub fn compile_multi_lib_to_macho(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, true, false)
+    compile_multi_inner(bundles, &[], &[], true, false)
+}
+
+fn record_fn_abi(
+    id: ItemId,
+    f: &Function<'_>,
+    registry: &TypeRegistry,
+    fn_open_params: &mut HashMap<ItemId, Vec<bool>>,
+    fn_open_results: &mut HashSet<ItemId>,
+    fn_sret_results: &mut HashSet<ItemId>,
+) {
+    let gp = f.generics.parameter_count;
+    let mut fn_terms: Vec<Term<'_>> = Vec::with_capacity((gp as usize) + f.generics.terms.len());
+    let mut k = 0u32;
+    while k < gp {
+        fn_terms.push(Term::Const(0));
+        k += 1;
+    }
+    for t in f.generics.terms.clone() {
+        fn_terms.push(t);
+    }
+    let flags: Vec<bool> = f
+        .parameters
+        .clone()
+        .map(|ty| ty_is_open_param(ty, gp, &fn_terms, registry))
+        .collect();
+    if flags.iter().any(|&b| b) {
+        fn_open_params.insert(id, flags);
+    }
+    let ret_is_open = ty_is_open_param(f.result, gp, &fn_terms, registry);
+    if ret_is_open {
+        fn_open_results.insert(id);
+    }
+    if ret_is_open || layout::ty_size(f.result, &fn_terms, registry) > 16 {
+        fn_sret_results.insert(id);
+    }
 }
 
 fn compile_multi_inner(
     bundles: &[&Bodies],
+    layouts: &[&StoredUnit],
+    abi_bundles: &[&Bodies],
     lib_mode: bool,
     with_runtime: bool,
 ) -> Result<Vec<u8>, String> {
-    let (registry, mut statics) = multi::merge_declarations(bundles)?;
+    let (registry, mut statics) = multi::merge_declarations_with_layouts(bundles, layouts)?;
     let all_funcs = multi::merge_functions(bundles);
     let bundle_tag = all_funcs
         .first()
@@ -3848,6 +4499,7 @@ fn compile_multi_inner(
     let mut fn_open_params: HashMap<ItemId, Vec<bool>> = HashMap::new();
     let mut fn_open_results: HashSet<ItemId> = HashSet::new();
     let mut fn_sret_results: HashSet<ItemId> = HashSet::new();
+    let mut recorded_abi: HashSet<ItemId> = HashSet::new();
     for def in &all_funcs {
         by_id.insert(def.id, *def);
         let f_opt = if let Some(src) = &def.source {
@@ -3858,31 +4510,60 @@ fn compile_multi_inner(
             None
         };
         if let Some(f) = f_opt {
-            let gp = f.generics.parameter_count;
-            let mut fn_terms: Vec<Term<'_>> =
-                Vec::with_capacity((gp as usize) + f.generics.terms.len());
-            let mut k = 0u32;
-            while k < gp {
-                fn_terms.push(Term::Const(0));
-                k += 1;
+            record_fn_abi(
+                def.id,
+                &f,
+                &registry,
+                &mut fn_open_params,
+                &mut fn_open_results,
+                &mut fn_sret_results,
+            );
+            recorded_abi.insert(def.id);
+        }
+    }
+    for unit in layouts {
+        let funcs = unit.functions();
+        let mut fi = 0usize;
+        while fi < funcs.len() {
+            if let Some(named) = unit.load(funcs.at(fi)) {
+                let fid = named.id();
+                if !recorded_abi.contains(&fid) {
+                    let f = named.item().get();
+                    record_fn_abi(
+                        fid,
+                        &f,
+                        &registry,
+                        &mut fn_open_params,
+                        &mut fn_open_results,
+                        &mut fn_sret_results,
+                    );
+                    recorded_abi.insert(fid);
+                }
             }
-            for t in f.generics.terms.clone() {
-                fn_terms.push(t);
-            }
-            let flags: Vec<bool> = f
-                .parameters
-                .clone()
-                .map(|ty| ty_is_open_param(ty, gp, &fn_terms, &registry))
-                .collect();
-            if flags.iter().any(|&b| b) {
-                fn_open_params.insert(def.id, flags);
-            }
-            let ret_is_open = ty_is_open_param(f.result, gp, &fn_terms, &registry);
-            if ret_is_open {
-                fn_open_results.insert(def.id);
-            }
-            if ret_is_open || layout::ty_size(f.result, &fn_terms, &registry) > 16 {
-                fn_sret_results.insert(def.id);
+            fi += 1;
+        }
+    }
+    for b in abi_bundles {
+        for def in b.functions() {
+            if !recorded_abi.contains(&def.id) {
+                let f_opt = if let Some(src) = &def.source {
+                    Some(src.function.get())
+                } else if let Some(hdr) = &def.header {
+                    Some(hdr.get())
+                } else {
+                    None
+                };
+                if let Some(f) = f_opt {
+                    record_fn_abi(
+                        def.id,
+                        &f,
+                        &registry,
+                        &mut fn_open_params,
+                        &mut fn_open_results,
+                        &mut fn_sret_results,
+                    );
+                    recorded_abi.insert(def.id);
+                }
             }
         }
     }
@@ -8830,7 +9511,7 @@ fn lower_assign<'a>(
                         emit_lea_sp(asm, Reg::X10, src_off)?;
                         return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, sz, pending_relocs);
                     }
-                    if sz == 16 && !frame_state.promoted.contains_key(&local) {
+                    if sz > 8 && sz <= 16 && !frame_state.promoted.contains_key(&local) {
                         emit_load_slot_word(asm, Reg::X9, src_local, 0, frame_state)?;
                         emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
                         if !frame_state.promoted.contains_key(&src_local) {
@@ -9318,7 +9999,7 @@ fn lower_assign<'a>(
                     }
                 }
                 let dst_sz = layout::ty_size(dst_ty, terms, registry);
-                if dst_sz > 16 {
+                if dst_sz > 8 && dst_sz != 16 {
                     let dst_off = frame_state.slot_offset(local);
                     emit_lea_sp(asm, Reg::X9, dst_off)?;
                     emit_lea_sp(asm, Reg::X10, total_off)?;
@@ -9838,6 +10519,57 @@ fn lower_assign<'a>(
             if let Some(&op) = arg_list.first() {
                 let sz = layout::ty_size(*from_ty, terms, registry);
                 if let Operand::Copy(src_local) = op {
+                    if !frame_state.promoted.contains_key(&local)
+                        && !frame_state.promoted.contains_key(&src_local)
+                    {
+                        if let Some(ti) = open_term_index(*from_ty, frame_state.generic_param_count)
+                        {
+                            if frame_state.table_ptr_off.is_some() {
+                                let dst_off = frame_state.slot_offset(local);
+                                let src_off = frame_state.slot_offset(src_local);
+                                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                                emit_lea_sp(asm, Reg::X10, src_off)?;
+                                generic::emit_measure_from(
+                                    asm,
+                                    Reg::X11,
+                                    GenericArg::Known(ti),
+                                    false,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    registry,
+                                    frame_state.table_ptr_off,
+                                    &mut |a, m_op, dst| {
+                                        emit_load_operand(a, m_op, dst, frame_state)
+                                    },
+                                )?;
+                                return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11);
+                            }
+                        } else if let Ty::Term(ti) = *from_ty {
+                            if frame_state.table_ptr_off.is_some()
+                                && generic::term_layout_is_dynamic(
+                                    ti,
+                                    frame_state.generic_param_count,
+                                    terms,
+                                    registry,
+                                )
+                                && emit_dynamic_named_layout(
+                                    asm,
+                                    Reg::X14,
+                                    Reg::X15,
+                                    ti,
+                                    terms,
+                                    registry,
+                                    frame_state,
+                                )?
+                            {
+                                let dst_off = frame_state.slot_offset(local);
+                                let src_off = frame_state.slot_offset(src_local);
+                                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                                emit_lea_sp(asm, Reg::X10, src_off)?;
+                                return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X14);
+                            }
+                        }
+                    }
                     if sz > 16 {
                         let dst_off = frame_state.slot_offset(local);
                         let src_off = frame_state.slot_offset(src_local);
@@ -9845,7 +10577,7 @@ fn lower_assign<'a>(
                         emit_lea_sp(asm, Reg::X10, src_off)?;
                         return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, sz, pending_relocs);
                     }
-                    if sz == 16 {
+                    if sz > 8 && sz <= 16 {
                         emit_load_slot_word(asm, Reg::X9, src_local, 0, frame_state)?;
                         emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
                         emit_load_slot_word(asm, Reg::X9, src_local, 8, frame_state)?;
@@ -10526,6 +11258,8 @@ fn emit_place_addr(
         },
         _ => None,
     };
+    let mut cur_resolved_args: Vec<layout::ResolvedArg> =
+        layout::term_named_resolved_args(place.ty, terms, registry);
     let mut cur_owned_args: Option<Vec<mir::TermIndex>> = None;
     let mut cur_elem_stride: Option<u32> = None;
     let mut cur_elem_dyn: Option<mir::TermIndex> = None;
@@ -10567,9 +11301,20 @@ fn emit_place_addr(
                     let off = if let Some(ty) = cur_ty {
                         layout::field_offset(ty, variant, field_idx, terms, registry)
                     } else {
-                        match cur_id {
-                            Some(ref id) => {
-                                layout::field_offset_by_id(id, variant, field_idx, registry)
+                        match &cur_id {
+                            Some(id) => {
+                                let arg_layouts =
+                                    layout::arg_layouts_from_resolved(&cur_resolved_args);
+                                let arg_consts =
+                                    layout::arg_consts_from_resolved(&cur_resolved_args);
+                                layout::field_offset_by_id_with_args(
+                                    id,
+                                    variant,
+                                    field_idx,
+                                    &arg_layouts,
+                                    &arg_consts,
+                                    registry,
+                                )
                             }
                             None => field_idx.wrapping_mul(8),
                         }
@@ -10639,47 +11384,52 @@ fn emit_place_addr(
                         _ => None,
                     }
                 });
-                cur_elem_dyn = match cur_ty {
-                    Some(Ty::Term(ti)) => match terms.get(ti as usize) {
-                        Some(Term::Named(id, args)) => {
-                            let arg_list: Vec<mir::TermIndex> = args.clone().collect();
-                            registry.get(id).and_then(|def| {
-                                let fields = def.variants.get(variant as usize)?;
-                                let fty = *fields.get(field_idx as usize)?;
-                                let Ty::Term(fi) = fty else {
-                                    return None;
-                                };
-                                match def.terms.get(fi as usize) {
-                                    Some(layout::OwnedTerm::Array(elem_ti, _))
-                                    | Some(layout::OwnedTerm::Simd(elem_ti, _)) => {
-                                        resolve_def_field_arg(*elem_ti, def, &arg_list)
-                                    }
-                                    Some(layout::OwnedTerm::FixedArray(Ty::Term(elem_ti), _))
-                                    | Some(layout::OwnedTerm::FixedSimd(Ty::Term(elem_ti), _)) => {
-                                        resolve_def_field_arg(*elem_ti, def, &arg_list)
-                                    }
-                                    _ => None,
-                                }
-                            })
+                cur_elem_dyn = parent_def_args.as_ref().and_then(|(id, arg_list)| {
+                    let def = registry.get(id)?;
+                    let fields = def.variants.get(variant as usize)?;
+                    let fty = *fields.get(field_idx as usize)?;
+                    let Ty::Term(fi) = fty else {
+                        return None;
+                    };
+                    match def.terms.get(fi as usize) {
+                        Some(layout::OwnedTerm::Array(elem_ti, _))
+                        | Some(layout::OwnedTerm::Simd(elem_ti, _)) => {
+                            resolve_def_elem_arg(*elem_ti, def, arg_list, registry, 0)
+                        }
+                        Some(layout::OwnedTerm::FixedArray(Ty::Term(elem_ti), _))
+                        | Some(layout::OwnedTerm::FixedSimd(Ty::Term(elem_ti), _)) => {
+                            resolve_def_elem_arg(*elem_ti, def, arg_list, registry, 0)
                         }
                         _ => None,
-                    },
-                    _ => None,
-                };
+                    }
+                });
                 let next_owned_id = next_owned_named.as_ref().map(|(nid, _)| *nid);
-                cur_id = match next_ty {
-                    Some(Ty::Term(nti)) => match terms.get(nti as usize) {
-                        Some(Term::Named(nid, _)) => Some(*nid),
-                        _ => None,
-                    },
-                    Some(_) => None,
-                    None => next_owned_id.or_else(|| match cur_id {
-                        Some(ref id) => {
-                            layout::field_named_id_by_id(id, variant, field_idx, registry)
-                        }
-                        None => None,
-                    }),
-                };
+                match next_ty {
+                    Some(nty) => {
+                        cur_id = match nty {
+                            Ty::Term(nti) => match terms.get(nti as usize) {
+                                Some(Term::Named(nid, _)) => Some(*nid),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        cur_resolved_args = layout::term_named_resolved_args(nty, terms, registry);
+                    }
+                    None => {
+                        let (step_id, step_args) = match &cur_id {
+                            Some(id) => layout::field_step_resolved(
+                                id,
+                                variant,
+                                field_idx,
+                                &cur_resolved_args,
+                                registry,
+                            ),
+                            None => (None, Vec::new()),
+                        };
+                        cur_id = step_id.or(next_owned_id);
+                        cur_resolved_args = step_args;
+                    }
+                }
                 cur_owned_args = next_owned_named.map(|(_, sub_args)| sub_args);
                 cur_ty = next_ty;
             }

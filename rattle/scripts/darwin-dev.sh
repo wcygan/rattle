@@ -17,12 +17,15 @@
 #   RATTLE_REMOTE_ARM64_COMPILE Remote `arm64_compile` executable (default: arm64_compile)
 #   RATTLE_REMOTE_WORKDIR       Remote scratch dir (default: /tmp/rattle-darwin-dev)
 #   RATTLE_REMOTE_IFACES        Space-separated remote `.rti` interface paths (optional)
-#   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtg` codegen interface paths (optional)
+#   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtc` codegen interface paths (optional)
 #   RATTLE_DARWIN_IFACES        Space-separated local `.rti` interface paths (overrides darwin-lib/)
-#   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtc`/`.rtg` codegen interface paths (overrides darwin-lib/)
+#   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtc` codegen interface paths (overrides darwin-lib/)
+#   RATTLE_DARWIN_ABI_BODIES    Space-separated local `.rtg` exported body paths for ABI seeding (overrides darwin-lib/)
 #   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls_all.o` to link (overrides darwin-lib/)
 #   (Auto-discovery: if `rattle/build/darwin-lib/` exists relative to this script,
-#    `*.rti`, `*.rtc`/`*.rtg`, `*.o`, and `darwin_syscalls_all.o` are picked up automatically.)
+#    `*.rti`, `*.rtc`, extra `*.o` (excluding `darwin_syscalls_all.o` and
+#    `runtime_darwin.o`, which are linked via `--syscalls`/emitted runtime), and
+#    `darwin_syscalls_all.o` are picked up automatically.)
 #   ANTT_BIN                    Local `antt` executable for `prove` (default: antt)
 #   SDKROOT                     macOS SDK path (default: $(xcrun --show-sdk-path))
 #   RATTLE_DARWIN_CACHE         Local cache dir (default: ${TMPDIR:-/tmp}/rattle-darwin-cache)
@@ -201,8 +204,28 @@ resolve_native_iface_args() {
       [[ -f "$p" ]] && args+=(--codegen-interface "$p")
     done
   elif [[ -d "$lib_dir" ]]; then
-    for p in "$lib_dir"/*.rtc "$lib_dir"/*.rtg; do
+    for p in "$lib_dir"/*.rtc; do
       [[ -f "$p" ]] && args+=(--codegen-interface "$p")
+    done
+  fi
+
+  if [[ ${#args[@]} -gt 0 ]]; then
+    printf '%s\n' "${args[@]}"
+  fi
+}
+
+resolve_native_abi_args() {
+  local -a args=()
+  local p lib_dir
+  lib_dir="$(darwin_lib_dir)"
+
+  if [[ -n "${RATTLE_DARWIN_ABI_BODIES:-}" ]]; then
+    for p in ${RATTLE_DARWIN_ABI_BODIES}; do
+      [[ -f "$p" ]] && args+=(--abi-bodies "$p")
+    done
+  elif [[ -d "$lib_dir" ]]; then
+    for p in "$lib_dir"/*.rtg; do
+      [[ -f "$p" ]] && args+=(--abi-bodies "$p")
     done
   fi
 
@@ -218,7 +241,9 @@ resolve_darwin_lib_objects() {
   for p in "$lib_dir"/*.o; do
     [[ -f "$p" ]] || continue
     base="$(basename "$p")"
-    [[ "$base" == "darwin_syscalls_all.o" ]] && continue
+    # `rattle-darwin build` PLAN_LD (and link_local_darwin) already link the
+    # emitted runtime object and `--syscalls` object.
+    [[ "$base" == "darwin_syscalls_all.o" || "$base" == "runtime_darwin.o" ]] && continue
     printf '%s\n' "$p"
   done
 }
@@ -314,6 +339,10 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && extra_build_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local abi_arg=""
+        while IFS= read -r abi_arg; do
+          [[ -n "$abi_arg" ]] && extra_build_args+=("$abi_arg")
+        done < <(resolve_native_abi_args)
         local lib_objs=()
         local lib_obj=""
         while IFS= read -r lib_obj; do
@@ -356,6 +385,10 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && cli_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local abi_arg=""
+        while IFS= read -r abi_arg; do
+          [[ -n "$abi_arg" ]] && cli_args+=("$abi_arg")
+        done < <(resolve_native_abi_args)
         local lib_objs=()
         local lib_obj=""
         while IFS= read -r lib_obj; do

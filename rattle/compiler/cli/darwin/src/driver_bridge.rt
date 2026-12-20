@@ -13,9 +13,10 @@ use engine::Mode;
 use file_header::Header;
 use files::Disk;
 use limits::{CompilationConfig, EffortConfig};
+use link_versions::Versions;
 use mir_library::{Bodies, Layouts, StoredUnit};
 use pool::Pool;
-use resolve::Interface;
+use resolve::{BuildTarget, Interface};
 use std::fs;
 use std::sync::Arc;
 
@@ -32,15 +33,32 @@ pub struct SessionConfig {
     pub max_type_depth: u32,
 }
 
-/// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtg`
+/// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtc`
 /// dependency interfaces.
 #[unconfined]
 pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String> {
+    open_session_with_layouts(cfg, pool).map(|(session, _)| session)
+}
+
+/// Opens a `driver::Session` and also returns the decoded codegen interface [`Layouts`]
+/// so downstream codegen can seed its `TypeRegistry` from dependency `.rtc` files.
+#[unconfined]
+pub fn open_session_with_layouts(
+    cfg: &SessionConfig,
+    pool: &Pool,
+) -> Result<(Session, Vec<Layouts>), String> {
     let mut interfaces: Vec<Interface> = Vec::new();
     for path in &cfg.interfaces {
         let raw = fs::read(path).map_err(|err| format!("can't read interface `{path}`: {err}"))?;
         let interface = decode_interface(path, raw)?;
         interfaces.push(interface);
+    }
+
+    let mut all_interfaces_darwin = true;
+    for interface in &interfaces {
+        if !interface.targets().contains(&BuildTarget::Aarch64Darwin) {
+            all_interfaces_darwin = false;
+        }
     }
 
     let mut layouts: Vec<Layouts> = Vec::new();
@@ -80,6 +98,9 @@ pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String>
     if let Some(loaded) = &loaded {
         session.start_from(loaded);
     }
+    if all_interfaces_darwin && root_declares_darwin_target(cfg.root_file.as_str()) {
+        session.set_target(BuildTarget::Aarch64Darwin);
+    }
     session.omit_library();
     session.set_may_be_library(false);
 
@@ -90,7 +111,7 @@ pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String>
     if let Err((path, _)) = outcome {
         return Err(format!("can't load source file `{path}`"));
     }
-    Ok(session)
+    Ok((session, layouts))
 }
 
 /// Runs parse / resolve / typeck / borrowck / MIR lowering on `cfg.root_file`.
@@ -115,12 +136,22 @@ pub fn check_crate(cfg: &SessionConfig, pool: &Pool) -> Result<usize, String> {
 /// Resolves and checks `cfg.root_file`, returning its lowered MIR `Bodies`.
 #[unconfined]
 pub fn lower_to_bodies(cfg: &SessionConfig, pool: &Pool) -> Result<Bodies, String> {
-    let mut session = open_session(cfg, pool)?;
+    lower_to_bodies_with_layouts(cfg, pool).map(|(bodies, _)| bodies)
+}
+
+/// Resolves and checks `cfg.root_file`, returning its lowered MIR `Bodies` along with
+/// the decoded dependency codegen interface [`Layouts`].
+#[unconfined]
+pub fn lower_to_bodies_with_layouts(
+    cfg: &SessionConfig,
+    pool: &Pool,
+) -> Result<(Bodies, Vec<Layouts>), String> {
+    let (mut session, layouts) = open_session_with_layouts(cfg, pool)?;
     let outcome = session.bodies(pool);
     match outcome {
         Ok(bodies) => {
             std::mem::forget(session);
-            Ok(bodies)
+            Ok((bodies, layouts))
         }
         Err(errors) => {
             let report = format_diagnostics(&session, &errors);
@@ -152,6 +183,41 @@ pub fn compile_macho_object(bodies: &Bodies, with_runtime: bool) -> Result<Vec<u
     } else {
         arm64_baseline::compile_to_macho(bodies)
     }
+}
+
+/// Compiles `bodies` into an ARM64 Mach-O relocatable object file, seeding
+/// `TypeRegistry` from dependency `--codegen-interface` (`.rtc`) layouts and
+/// cross-crate function ABI from dependency `--abi-bodies` (`.rtg`) bundles so
+/// cross-crate aggregates and generic functions get exact AAPCS64 witness/sret ABI.
+pub fn compile_macho_object_with_layouts_and_abi(
+    bodies: &Bodies,
+    layouts: &[Layouts],
+    abi_bodies: &[Bodies],
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
+    let mut units: Vec<&StoredUnit> = Vec::new();
+    for layout in layouts {
+        if let Layouts::Stored(unit) = layout {
+            units.push(&**unit);
+        }
+    }
+    let mut abi_refs: Vec<&Bodies> = Vec::with_capacity(abi_bodies.len());
+    for b in abi_bodies {
+        abi_refs.push(b);
+    }
+    arm64_baseline::compile_to_macho_with_layouts_and_abi(bodies, &units, &abi_refs, with_runtime)
+}
+
+/// Loads dependency `.rtg` (`Kind::Bodies`) files for cross-crate function ABI seeding.
+#[unconfined]
+pub fn load_abi_bodies(paths: &[String]) -> Result<Vec<Bodies>, String> {
+    let mut out: Vec<Bodies> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = fs::read(path)
+            .map_err(|err| format!("can't read ABI bodies `{path}`: {err}"))?;
+        out.push(decode_bodies(path, raw)?);
+    }
+    Ok(out)
 }
 
 /// Emits the Darwin ARM64 runtime Mach-O object (`_rattle_main` entry).
@@ -250,10 +316,39 @@ fn excerpt_from_source(path: &str, source: &SourceFile, span: Span) -> String {
     )
 }
 
+#[unconfined]
+fn root_declares_darwin_target(path: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#![targets(") && trimmed.contains("\"aarch64-apple-darwin\"") {
+            return true;
+        }
+    }
+    false
+}
+
+fn wrong_kind(path: &str, found: &[u8], expected: &str) -> String {
+    match std::str::from_utf8(found) {
+        Ok(found) => {
+            format!("{path}: wrong kind of file: expected `{expected}`, found `{found}`")
+        }
+        Err(_) => format!("{path}: damaged header kind (expected `{expected}`)"),
+    }
+}
+
 fn decode_interface(path: &str, raw: Vec<u8>) -> Result<Interface, String> {
     let start = {
-        let (_, rest) =
+        let (header, rest) =
             Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rti` header"))?;
+        if header.kind != b"interface" {
+            return Err(wrong_kind(path, header.kind, "interface"));
+        }
         let (_, rest) = file_header::split_versions(rest)
             .ok_or_else(|| format!("{path}: damaged `.rti` versions"))?;
         raw.len().saturating_sub(rest.len())
@@ -262,14 +357,42 @@ fn decode_interface(path: &str, raw: Vec<u8>) -> Result<Interface, String> {
 }
 
 fn decode_layouts(path: &str, raw: Vec<u8>) -> Result<Layouts, String> {
-    let start = {
-        let (_, rest) =
-            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rtg` header"))?;
-        let (_, rest) = file_header::split_versions(rest)
-            .ok_or_else(|| format!("{path}: damaged `.rtg` versions"))?;
-        raw.len().saturating_sub(rest.len())
+    let (start, checksums) = {
+        let (header, rest) =
+            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rtc` header"))?;
+        if header.kind != b"codegen-interface" {
+            return Err(wrong_kind(path, header.kind, "codegen-interface"));
+        }
+        let (encoded, rest) = file_header::split_versions(rest)
+            .ok_or_else(|| format!("{path}: damaged `.rtc` versions"))?;
+        let versions = Versions::from_bytes(encoded)
+            .ok_or_else(|| format!("{path}: damaged `.rtc` versions"))?;
+        (raw.len().saturating_sub(rest.len()), versions.checksums())
     };
-    let unit = StoredUnit::from_vec(raw, start, &[])
-        .ok_or_else(|| format!("{path}: damaged `.rtg` payload"))?;
+    let unit = StoredUnit::from_vec(raw, start, &checksums)
+        .ok_or_else(|| format!("{path}: damaged `.rtc` payload"))?;
     Ok(Layouts::Stored(Arc::new(unit)))
+}
+
+fn split_limits_prefix(file: &[u8]) -> Option<(CompilationConfig, &[u8])> {
+    let size = encoding::to_bytes(&CompilationConfig::default()).len();
+    let (first, rest) = file.split_at_checked(size)?;
+    Some((encoding::from_bytes(first).ok()?, rest))
+}
+
+fn decode_bodies(path: &str, raw: Vec<u8>) -> Result<Bodies, String> {
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| format!("{path}: damaged `.rtg` directory"))?,
+        None => raw.as_slice(),
+    };
+    let (header, rest) =
+        Header::split(bytes).ok_or_else(|| format!("{path}: invalid `.rtg` header"))?;
+    if header.kind != b"bodies" {
+        return Err(wrong_kind(path, header.kind, "bodies"));
+    }
+    let (_, rest) = file_header::split_versions(rest)
+        .ok_or_else(|| format!("{path}: damaged `.rtg` versions"))?;
+    let (_, rest) =
+        split_limits_prefix(rest).ok_or_else(|| format!("{path}: damaged `.rtg` limits"))?;
+    encoding::from_bytes(rest).map_err(|_| format!("{path}: damaged `.rtg` payload"))
 }

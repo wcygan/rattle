@@ -14,6 +14,7 @@ rattle_binary(
     deps = [
         "//compiler/backend/bodies:mir_library",
         "//compiler/backend/codegen/arm64_baseline",
+        "//compiler/backend/link/versions:link_versions",
         "//compiler/backend/object",
         "//compiler/backend/runtime/darwin:runtime_darwin",
         "//compiler/base",
