@@ -91,6 +91,12 @@ unfolding after_hint
 parser-hints-skip_hint-returns-then-not-is_at-2-clause-rest known =
     bridge.but known.args.tokens.new (simp known.end-tokens (grind_qf, refl))
 
+pub parser-hints-skip_hint-returns-then-not-at_hint_name-clause-rest :
+    goal.parser-hints-skip_hint-returns-then-not-at_hint_name-clause-rest-goal
+unfolding after_hint
+parser-hints-skip_hint-returns-then-not-at_hint_name-clause-rest known =
+    bridge.but known.args.tokens.new (simp known.end-tokens (grind_qf, refl))
+
 pub parser-hints-skip_hint-returns-clause-rest :
     goal.parser-hints-skip_hint-returns-clause-rest-goal
 unfolding after_hint
