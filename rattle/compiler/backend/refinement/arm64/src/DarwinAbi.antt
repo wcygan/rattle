@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Apple Silicon AAPCS64 Stage-0 ABI (`darwin_stage0_abi : Abi`).
+--
+-- Captures the non-negotiable Apple Silicon invariants:
+--   - 16 KiB architectural page size (`DARWIN_PAGE_SIZE = 16384`, shift `14`)
+--   - Integer/pointer arguments in `x0..x7`, return value in `x0`
+--   - Indirect return (`sret`) pointer in `x8`
+--   - Witness/descriptor table pointer in `x17` (mirrors x86-64 `r10`)
+--   - Apple platform register `x18` preserved across calls (never read/written/spilled)
+--   - Callee-saved TLS delta in `x28` (`x28 ≡ u64 setting.thread_pointer`)
+--   - Return address in `x30` (`LR`, 4-byte aligned)
+--   - 16-byte aligned stack pointer (`sp % 16 ≡ 0`)
+
+from Arm64.Base use u64
+from Arm64.State use LR, Regs, X0, X17, X18, X28, X8, read_gpr
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Instruction use Registers
+from RattleArm64.Processor use Abi
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Cpu, Encoding, Image, Setting, function
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Target use Target, bits64, little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Provenance, Value, bool, byte, int, ptr, to_function, unit
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- ## Apple Silicon architectural constants
+
+abbrev pub DARWIN_PAGE_SIZE : ℕ
+DARWIN_PAGE_SIZE = 16384
+
+abbrev pub DARWIN_PAGE_SHIFT : ℕ
+DARWIN_PAGE_SHIFT = 14
+
+-- Apple Silicon (`aarch64-apple-darwin`) MIR target descriptor.
+abbrev pub aarch64_darwin_target : Target
+aarch64_darwin_target = record {
+  pointer_size = bits64;
+  pointer_align = 8;
+  int_max_align = 16;
+  are_powers = (3, 4, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 8;
+  has_fetch = λ _ _. false;
+  page_size = DARWIN_PAGE_SIZE;
+  has_system_calls = true;
+  has_mapping = true;
+  has_threads = true;
+  has_thread_locals = true;
+}
+
+-- ## 64-bit register representation of MIR values
+
+-- Two's-complement 64-bit register word for an integer value.
+abbrev pub word_of : ℤ → ℕ
+word_of (pos n) = u64 n
+word_of (negsuc n) = (2 ^ 64 - suc n % 2 ^ 64) % 2 ^ 64
+
+pub data Represents (encoding : Encoding) : Value → (word : ℕ) → Type 0 where
+  nothing : {word : ℕ} → Represents encoding unit word
+  flag : (b : Bool) → Represents encoding (bool b) (cond b 1 0)
+  integer : {ty : IntTy} (n : ℤ) → Represents encoding (int ty n) (word_of n)
+  reference : (pointer : Pointer)
+      → encoding (byte 0 pointer.provenance) 0
+      → Represents encoding (ptr pointer) (u64 pointer.address)
+
+-- Arguments passed in `x0..x7` (up to 8 scalar/pointer arguments).
+abbrev pub ArgsInRegs : Encoding → Regs → ℕ → List Value → Type 0
+ArgsInRegs _ _ _ [] = Unit
+ArgsInRegs encoding regs idx (v ∷ rest) =
+    (idx < 8) × Represents encoding v (read_gpr regs idx) × ArgsInRegs encoding regs (suc idx) rest
+
+-- ## Entry and return invariants
+
+-- Apple Silicon AAPCS64 entry conditions at a function boundary.
+pub record DarwinEntry (setting : Setting) (cpu : Cpu Registers) : Type 0 where
+  pub sp_aligned : cpu.registers.sp % 16 ≡ 0
+  pub sp_in_stack : setting.stack.start ≤ cpu.registers.sp × cpu.registers.sp ≤ end_of setting.stack
+  pub tls_delta : read_gpr cpu.registers X28 ≡ u64 setting.thread_pointer
+  pub lr_aligned : read_gpr cpu.registers LR % 4 ≡ 0
+  pub sret_word : read_gpr cpu.registers X8 < 2 ^ 64
+  pub witness_word : read_gpr cpu.registers X17 < 2 ^ 64
+
+-- Callee-saved register preservation (`sp`, Apple reserved `x18`, and `x19..x29` incl. `x28`/`fp`).
+pub record PreservesCalleeSaved (start after : Regs) : Type 0 where
+  pub same_sp : after.sp ≡ start.sp
+  pub preserves_x18 : read_gpr after X18 ≡ read_gpr start X18
+  pub preserves_callee_saved : (k : ℕ) → 19 ≤ k → k ≤ 29 → read_gpr after k ≡ read_gpr start k
+
+pub record DarwinPasses (setting : Setting) (encoding : Encoding) (arguments : List Value)
+    (cpu : Cpu Registers) : Type 0 where
+  pub args : ArgsInRegs encoding cpu.registers 0 arguments
+  pub entry : DarwinEntry setting cpu
+
+pub record DarwinReturns (encoding : Encoding) (start : Cpu Registers) (result : Value)
+    (cpu : Cpu Registers) : Type 0 where
+  pub returns_in_x0 : Represents encoding result (read_gpr cpu.registers X0)
+  pub returns_to_lr : cpu.registers.pc ≡ read_gpr start.registers LR
+  pub preserves : PreservesCalleeSaved start.registers cpu.registers
+
+-- ## Stage-0 empty witness-table cache
+
+abbrev pub PointsToCode : Image → Provenance → Type 0
+PointsToCode image (to_function origin callee) =
+    (result : Concrete) → image.entry (function callee result 0) ≡ some origin
+PointsToCode _ _ = ⊥
+
+abbrev pub no_cache : Program → Image → Cache (Unit {0})
+no_cache _ image = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _. PointsToCode image;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+-- ## Stage-0 Apple Silicon AAPCS64 `Abi`
+
+abbrev pub darwin_stage0_abi : Abi
+darwin_stage0_abi = record {
+  Tables = Unit;
+  Passes = λ setting _ encoding _ _ arguments cpu. DarwinPasses setting encoding arguments cpu;
+  Returns = λ _ encoding _ _ start result cpu. DarwinReturns encoding start result cpu;
+  frame_top = λ _ _ _ cpu. cpu.registers.sp;
+  is_lent = λ _ _ _ _ _. false;
+  cache = no_cache;
+}
