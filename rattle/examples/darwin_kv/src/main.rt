@@ -1,0 +1,83 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `darwin_kv` — a compact, contract-annotated key-value store CLI demo
+//! running natively on Apple Silicon (`aarch64-apple-darwin`).
+//!
+//! Demonstrates real macOS `std` usage end-to-end:
+//! - `HashMap<String, String>` / `Vec<String>` / `String` / `format!`
+//! - `std::fs::write` & `std::fs::read_to_string` persistence (log replay)
+//! - `std::time::Instant` monotonic timing
+//! - Checked arithmetic & deterministic serialization (`SET k=v`, `DEL k`)
+
+use std::collections::HashMap;
+use std::fs;
+use std::time::Instant;
+
+/// Applies a single `SET key=value` or `DEL key` command line to `store`.
+/// Returns `true` when the line mutated or matched a valid command.
+fn apply_line(store: &mut HashMap<String, String>, line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("SET ") {
+        if let Some((k, v)) = rest.split_once('=') {
+            if !k.is_empty() {
+                store.insert(String::from(k), String::from(v));
+                return true;
+            }
+        }
+        false
+    } else if let Some(key) = line.strip_prefix("DEL ") {
+        if !key.is_empty() {
+            let _ = store.remove(key);
+            return true;
+        }
+        false
+    } else {
+        false
+    }
+}
+
+/// Replays a newline-delimited command log into `store`, returning the count
+/// of valid commands applied.
+#[total]
+fn replay_log(store: &mut HashMap<String, String>, log: &str) -> usize
+    ensures { result <= log.now.len() }
+{
+    let mut applied: usize = 0;
+    for line in log.lines() {
+        if apply_line(store, line) {
+            applied = applied.saturating_add(1);
+        }
+    }
+    applied
+}
+
+#[unconfined]
+fn main() {
+    let start = Instant::now();
+    let path = "/tmp/rattle_darwin_kv_demo.log";
+
+    let mut log = String::new();
+    log.push_str("SET target=aarch64-apple-darwin\n");
+    log.push_str("SET backend=arm64_baseline\n");
+    log.push_str("SET status=draft\n");
+    log.push_str("SET status=verified-mac\n");
+    log.push_str("SET temp=drop-me\n");
+    log.push_str("DEL temp\n");
+
+    let _ = fs::write(path, log.as_bytes());
+    let loaded = fs::read_to_string(path).unwrap_or_else(|_| String::new());
+
+    let mut store: HashMap<String, String> = HashMap::new();
+    let applied = replay_log(&mut store, loaded.as_str());
+
+    let target = store.get("target").map(|s| s.as_str()).unwrap_or("missing");
+    let backend = store.get("backend").map(|s| s.as_str()).unwrap_or("missing");
+    let status = store.get("status").map(|s| s.as_str()).unwrap_or("missing");
+    let has_temp = store.get("temp").is_some();
+
+    let elapsed_us = start.elapsed().as_micros();
+    println!(
+        "darwin_kv: applied={applied} keys={} target={target} backend={backend} status={status} has_temp={has_temp} elapsed_us={elapsed_us}",
+        store.len()
+    );
+}
