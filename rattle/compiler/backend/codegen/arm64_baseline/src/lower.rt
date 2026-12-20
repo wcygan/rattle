@@ -206,7 +206,7 @@ fn owned_term_has_open_arg(
             );
     }
     match def.terms.get(ti as usize) {
-        Some(layout::OwnedTerm::Array(e, l)) => {
+        Some(layout::OwnedTerm::Array(e, l)) | Some(layout::OwnedTerm::Simd(e, l)) => {
             owned_term_has_open_arg(
                 def,
                 *e,
@@ -273,6 +273,7 @@ fn owned_term_has_open_arg(
                         } else if let Some(ot) = sub_def.terms.get(fi as usize) {
                             match ot {
                                 layout::OwnedTerm::Array(_, _)
+                                | layout::OwnedTerm::Simd(_, _)
                                 | layout::OwnedTerm::MaybeUninit(_)
                                 | layout::OwnedTerm::Type(_)
                                 | layout::OwnedTerm::Named(_, _) => return true,
@@ -312,6 +313,9 @@ fn ty_is_open_param_depth(
         return true;
     }
     if let Some(Term::Array(e, l)) = terms.get(ti as usize) {
+        return *e < generic_param_count || *l < generic_param_count;
+    }
+    if let Some(Term::Simd(e, l)) = terms.get(ti as usize) {
         return *e < generic_param_count || *l < generic_param_count;
     }
     if let Some(Term::Named(id, args)) = terms.get(ti as usize) {
@@ -1725,7 +1729,7 @@ fn emit_dynamic_named_layout(
     if frame_state.generic_param_count == 0 || frame_state.table_ptr_off.is_none() {
         return Ok(false);
     }
-    if let Some(Term::Array(elem_ti, len_ti)) = terms.get(term_idx as usize) {
+    if let Some(Term::Array(elem_ti, len_ti) | Term::Simd(elem_ti, len_ti)) = terms.get(term_idx as usize) {
         let gp = frame_state.generic_param_count;
         if *elem_ti < gp {
             generic::emit_measure_from(
@@ -6373,16 +6377,51 @@ fn lower_body<'a>(
                                     "SIMD array conversion requires local operand".to_string(),
                                 );
                             };
-                            let sz = frame_state
-                                .local_ty(local)
-                                .map(|ty| layout::ty_size(ty, terms, registry))
-                                .unwrap_or(16)
-                                .max(16);
-                            let mut qoff = 0u32;
-                            while qoff < sz {
-                                emit_load_slot_q_off(asm, VReg::V0, src_local, qoff, frame_state)?;
-                                emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
-                                qoff += 16;
+                            let mut copied_dyn = false;
+                            if frame_state.table_ptr_off.is_some() {
+                                let cands = [
+                                    frame_state.local_ty(local),
+                                    frame_state.local_ty(src_local),
+                                    Some(func.result),
+                                ];
+                                for cand in cands {
+                                    if copied_dyn {
+                                        break;
+                                    }
+                                    if let Some(Ty::Term(ti)) = cand {
+                                        if emit_dynamic_named_layout(
+                                            asm,
+                                            Reg::X14,
+                                            Reg::X15,
+                                            ti,
+                                            terms,
+                                            registry,
+                                            frame_state,
+                                        )? {
+                                            emit_lea_sp(asm, Reg::X0, frame_state.slot_offset(local))?;
+                                            emit_lea_sp(
+                                                asm,
+                                                Reg::X1,
+                                                frame_state.slot_offset(src_local),
+                                            )?;
+                                            emit_copy_bytes_dynamic(asm, Reg::X0, Reg::X1, Reg::X14)?;
+                                            copied_dyn = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !copied_dyn {
+                                let sz = frame_state
+                                    .local_ty(local)
+                                    .map(|ty| layout::ty_size(ty, terms, registry))
+                                    .unwrap_or(16)
+                                    .max(16);
+                                let mut qoff = 0u32;
+                                while qoff < sz {
+                                    emit_load_slot_q_off(asm, VReg::V0, src_local, qoff, frame_state)?;
+                                    emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
+                                    qoff += 16;
+                                }
                             }
                         } else if callee == intr_simd_splat_id && arg_list.len() == 1 {
                             let sz = frame_state
@@ -7321,11 +7360,55 @@ fn lower_body<'a>(
                     | VectorOp::ToArray(op)
                     | VectorOp::Reinterpret(op) => {
                         if let Operand::Copy(src_l) = op {
-                            let mut qoff = 0u32;
-                            while qoff < vec_sz {
-                                emit_load_slot_q_off(asm, VReg::V0, src_l, qoff, frame_state)?;
-                                emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
-                                qoff += 16;
+                            let mut copied_dyn = false;
+                            if frame_state.table_ptr_off.is_some() {
+                                let cands = [
+                                    frame_state.local_ty(local),
+                                    frame_state.local_ty(src_l),
+                                    Some(func.result),
+                                ];
+                                for cand in cands {
+                                    if copied_dyn {
+                                        break;
+                                    }
+                                    if let Some(Ty::Term(ti)) = cand {
+                                        if emit_dynamic_named_layout(
+                                            asm,
+                                            Reg::X14,
+                                            Reg::X15,
+                                            ti,
+                                            terms,
+                                            registry,
+                                            frame_state,
+                                        )? {
+                                            emit_lea_sp(
+                                                asm,
+                                                Reg::X0,
+                                                frame_state.slot_offset(local),
+                                            )?;
+                                            emit_lea_sp(
+                                                asm,
+                                                Reg::X1,
+                                                frame_state.slot_offset(src_l),
+                                            )?;
+                                            emit_copy_bytes_dynamic(
+                                                asm,
+                                                Reg::X0,
+                                                Reg::X1,
+                                                Reg::X14,
+                                            )?;
+                                            copied_dyn = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !copied_dyn {
+                                let mut qoff = 0u32;
+                                while qoff < vec_sz {
+                                    emit_load_slot_q_off(asm, VReg::V0, src_l, qoff, frame_state)?;
+                                    emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
+                                    qoff += 16;
+                                }
                             }
                         } else {
                             emit_load_operand(asm, op, Reg::X9, frame_state)?;
