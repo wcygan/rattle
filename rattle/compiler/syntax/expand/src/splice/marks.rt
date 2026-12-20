@@ -22,8 +22,8 @@ pub(super) fn has_contract(arguments: &Tokens, is_rs: bool) -> bool {
 
         match arguments.spelling(index) {
             "ensures" | "ghost" | "requires" if arguments.is(index, TokenKind::Identifier) => {}
-            "ensures" | "ghost" | "panics_only_if" | "requires" | "total_if" => return true,
-            "always" | "canceled" | "spec"
+            "ensures" | "ghost" | "requires" => return true,
+            "always" | "canceled" | "panics_only_if" | "spec" | "total_if"
                 if is_in_header
                     && !takes_name(arguments.spelling(index.saturating_sub(1)))
                     && starts_clause(arguments, docs::next_token(arguments, index)) => {
@@ -64,7 +64,23 @@ fn starts_mark(arguments: &Tokens, mut index: usize) -> bool {
 fn takes_name(word: &str) -> bool {
     matches!(
         word,
-        "enum" | "for" | "if" | "impl" | "in" | "match" | "mod" | "struct" | "trait" | "while"
+        ":" | "->"
+            | "::"
+            | "+"
+            | "&"
+            | "const"
+            | "dyn"
+            | "enum"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "match"
+            | "mod"
+            | "mut"
+            | "struct"
+            | "trait"
+            | "while"
     )
 }
 

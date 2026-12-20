@@ -150,6 +150,39 @@ remote_emit_objects() {
   cp -f "$cached_rt" "$rt_out"
 }
 
+resolve_syscalls_obj() {
+  if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
+    printf '%s' "${DARWIN_SYSCALLS_O}"
+    return 0
+  fi
+  local script_dir candidate
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for candidate in \
+    "${script_dir}/../build/darwin_syscalls_all.o" \
+    "${script_dir}/../compiler/backend/runtime/darwin_syscalls/darwin_syscalls_all.o" \
+    "/tmp/darwin_syscalls_all.o"; do
+    if [[ -f "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_native_iface_args() {
+  local -a args=()
+  local p
+  for p in ${RATTLE_DARWIN_IFACES:-}; do
+    [[ -f "$p" ]] && args+=(--interface "$p")
+  done
+  for p in ${RATTLE_DARWIN_CG_IFACES:-}; do
+    [[ -f "$p" ]] && args+=(--codegen-interface "$p")
+  done
+  if [[ ${#args[@]} -gt 0 ]]; then
+    printf '%s\n' "${args[@]}"
+  fi
+}
+
 link_local_darwin() {
   local obj="$1"
   local rt_obj="$2"
@@ -166,8 +199,9 @@ link_local_darwin() {
     "$obj"
     "$rt_obj"
   )
-  if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
-    ld_args+=("${DARWIN_SYSCALLS_O}")
+  local sysobj=""
+  if sysobj="$(resolve_syscalls_obj)"; then
+    ld_args+=("$sysobj")
   fi
   /usr/bin/ld "${ld_args[@]}"
 }
@@ -218,9 +252,14 @@ main() {
         if command -v xcrun >/dev/null 2>&1 || [[ -n "${SDKROOT:-}" ]]; then
           extra_build_args+=(--sdk "$(resolve_sdk)")
         fi
-        if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
-          extra_build_args+=(--syscalls "${DARWIN_SYSCALLS_O}")
+        local sysobj=""
+        if sysobj="$(resolve_syscalls_obj)"; then
+          extra_build_args+=(--syscalls "$sysobj")
         fi
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && extra_build_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
         local plan
         if plan="$("$native_cli" build "$src" --emit-plan ${extra_build_args[@]+"${extra_build_args[@]}"} "$@")"; then
           local line
@@ -250,9 +289,14 @@ main() {
         if command -v xcrun >/dev/null 2>&1 || [[ -n "${SDKROOT:-}" ]]; then
           cli_args+=(--sdk "$(resolve_sdk)")
         fi
-        if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
-          cli_args+=(--syscalls "${DARWIN_SYSCALLS_O}")
+        local sysobj=""
+        if sysobj="$(resolve_syscalls_obj)"; then
+          cli_args+=(--syscalls "$sysobj")
         fi
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && cli_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
         local plan
         if plan="$("$native_cli" run "$src" --emit-plan ${cli_args[@]+"${cli_args[@]}"})"; then
           local line
