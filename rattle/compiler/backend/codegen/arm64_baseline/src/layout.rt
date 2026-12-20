@@ -10,13 +10,27 @@
 use base::ItemId;
 use mir::{Declaration, Format, IntTy, Term, Ty, TypeDefinition};
 use mir_library::{Declared, StoredUnit};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// Maximum recursion depth guarding against malformed cyclic MIR type graphs.
-const MAX_LAYOUT_DEPTH: u32 = 16;
+const MAX_LAYOUT_DEPTH: u32 = 128;
 
 /// Maximum recursion depth for resolved generic argument trees.
 const MAX_ARG_TREE_DEPTH: u32 = 12;
+
+/// Bit 63 in `OwnedTypeDef::cached_used_params`: marks parameter usage analysis complete.
+const USED_DONE_BIT: u64 = 1u64 << 63;
+
+/// Bit 62 in `OwnedTypeDef::cached_used_params`: conservatively marks use of any param >= 62
+/// or a cycle/depth cutoff during parameter usage analysis.
+const USED_HIGH_BIT: u64 = 1u64 << 62;
+
+/// Mask covering all parameter-usage bits (bits 0..62 plus `USED_HIGH_BIT`).
+const USED_ALL_MASK: u64 = (1u64 << 63) - 1;
+
+/// Stack-buffer capacity for generic arguments before spilling to heap `Vec`.
+const INLINE_ARG_CAP: usize = 8;
 
 /// Recursive resolved representation of a type/const argument, preserving nested
 /// `ItemId` and generic arguments across cross-crate `Projection::Field` steps.
@@ -114,6 +128,12 @@ pub struct OwnedTypeDef {
     pub discriminants: Vec<i64>,
     pub min_align: u32,
     pub terms: Vec<OwnedTerm>,
+    param_count: u32,
+    /// Packed `((align as u64) << 32) | (size as u64)` when cached (`align >= 1`),
+    /// `0` when uncomputed, `1` when currently being computed (cycle guard).
+    cached_closed_layout: Cell<u64>,
+    /// `0` when uncomputed, `1` when in-progress, `USED_DONE_BIT | mask` when computed.
+    cached_used_params: Cell<u64>,
 }
 
 /// Owned simplified representation of `mir::Term` for cross-crate layout queries.
@@ -160,17 +180,35 @@ impl OwnedTerm {
 #[derive(Drop)]
 pub struct TypeRegistry {
     defs: HashMap<ItemId, OwnedTypeDef>,
+    /// Set once any memoized entry has been populated, so late registrations invalidate cleanly.
+    dirty: Cell<bool>,
 }
 
 impl TypeRegistry {
     pub fn new() -> Self {
         TypeRegistry {
             defs: HashMap::new(),
+            dirty: Cell::new(false),
+        }
+    }
+
+    fn invalidate_caches(&self) {
+        if self.dirty.get() {
+            for (_, def) in &self.defs {
+                def.cached_closed_layout.set(0);
+                def.cached_used_params.set(if def.param_count == 0 {
+                    USED_DONE_BIT
+                } else {
+                    0
+                });
+            }
+            self.dirty.set(false);
         }
     }
 
     /// Registers all `Declaration::Type` entries from a slice of declarations.
     pub fn register_declarations(&mut self, decls: &[Declared]) {
+        self.invalidate_caches();
         for decl in decls {
             if let Declaration::Type(td) = decl.declaration.get() {
                 let owned = owned_type_def(decl.id, &td);
@@ -183,6 +221,7 @@ impl TypeRegistry {
     /// Used to seed cross-crate type layouts (e.g. `String`, `Vec`) when compiling
     /// a single crate against prebuilt dependency codegen interfaces.
     pub fn register_stored_unit(&mut self, unit: &StoredUnit) {
+        self.invalidate_caches();
         let decls = unit.declarations();
         let mut i = 0usize;
         while i < decls.len() {
@@ -216,10 +255,11 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
     // indices `0..parameter_count` are generic parameters, and `parameter_count..`
     // index into `generics.terms`. Pad the front with `OwnedTerm::Other` placeholders
     // so direct indexing `def.terms[term_idx]` always resolves the right term.
+    let param_count = td.generics.parameter_count;
     let mut terms: Vec<OwnedTerm> =
-        Vec::with_capacity((td.generics.parameter_count as usize) + td.generics.terms.len());
+        Vec::with_capacity((param_count as usize) + td.generics.terms.len());
     let mut gp = 0u32;
-    while gp < td.generics.parameter_count {
+    while gp < param_count {
         terms.push(OwnedTerm::Other);
         gp += 1;
     }
@@ -231,6 +271,7 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
     } else {
         td.repr.align as u32
     };
+    let initial_used = if param_count == 0 { USED_DONE_BIT } else { 0 };
     OwnedTypeDef {
         id,
         variants,
@@ -238,6 +279,123 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
         discriminants,
         min_align,
         terms,
+        param_count,
+        cached_closed_layout: Cell::new(0),
+        cached_used_params: Cell::new(initial_used),
+    }
+}
+
+fn param_bit(idx: u32) -> u64 {
+    if idx < 62 {
+        1u64 << idx
+    } else {
+        USED_HIGH_BIT
+    }
+}
+
+fn param_is_used(used_mask: u64, idx: usize) -> bool {
+    if idx < 62 {
+        (used_mask & (1u64 << (idx as u32))) != 0
+    } else {
+        (used_mask & USED_HIGH_BIT) != 0
+    }
+}
+
+/// Returns a bitmask of generic parameters of `def` that can affect its byte layout.
+///
+/// Results are memoized on `def.cached_used_params` so pointer-indirected containers
+/// (e.g. `NonNull<T>`, `Box<T, A>`, `Vec<T, A>`, `HashMap<K, V, S>`) do not eagerly
+/// traverse unused element parameters like `T`, eliminating infinite recursion on
+/// recursive types such as `Box<Self>` / `Vec<Self>`.
+fn def_used_params(def: &OwnedTypeDef, registry: &TypeRegistry) -> u64 {
+    def_used_params_depth(def, registry, 0)
+}
+
+fn def_used_params_depth(def: &OwnedTypeDef, registry: &TypeRegistry, depth: u32) -> u64 {
+    let cached = def.cached_used_params.get();
+    if (cached & USED_DONE_BIT) != 0 {
+        return cached & USED_ALL_MASK;
+    }
+    if cached == 1 || depth >= MAX_LAYOUT_DEPTH {
+        return USED_ALL_MASK;
+    }
+    registry.dirty.set(true);
+    def.cached_used_params.set(1);
+    let mut mask = 0u64;
+    let mut v_idx = 0usize;
+    while v_idx < def.variants.len() {
+        let fields = &def.variants[v_idx];
+        let mut f_idx = 0usize;
+        while f_idx < fields.len() {
+            mask |= owned_ty_used_params(fields[f_idx], def, registry, depth + 1);
+            f_idx += 1;
+        }
+        v_idx += 1;
+    }
+    def.cached_used_params.set(USED_DONE_BIT | (mask & USED_ALL_MASK));
+    mask & USED_ALL_MASK
+}
+
+fn owned_ty_used_params(
+    ty: Ty,
+    def: &OwnedTypeDef,
+    registry: &TypeRegistry,
+    depth: u32,
+) -> u64 {
+    if scalar_layout(ty).is_some() {
+        return 0;
+    }
+    let Ty::Term(ti) = ty else {
+        return 0;
+    };
+    owned_term_idx_used_params(ti, def, registry, depth)
+}
+
+fn owned_term_idx_used_params(
+    ti: u32,
+    def: &OwnedTypeDef,
+    registry: &TypeRegistry,
+    depth: u32,
+) -> u64 {
+    if ti < def.param_count {
+        return param_bit(ti);
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        return USED_ALL_MASK;
+    }
+    let Some(term) = def.terms.get(ti as usize) else {
+        return 0;
+    };
+    match term {
+        OwnedTerm::Type(t)
+        | OwnedTerm::MaybeUninit(t)
+        | OwnedTerm::FixedArray(t, _)
+        | OwnedTerm::FixedSimd(t, _) => owned_ty_used_params(*t, def, registry, depth + 1),
+        OwnedTerm::Array(e, l) | OwnedTerm::Simd(e, l) => {
+            owned_term_idx_used_params(*e, def, registry, depth + 1)
+                | owned_term_idx_used_params(*l, def, registry, depth + 1)
+        }
+        OwnedTerm::Named(child_id, child_args) => {
+            let Some(child_def) = registry.get(child_id) else {
+                return 0;
+            };
+            let child_used = def_used_params_depth(child_def, registry, depth + 1);
+            if child_used == 0 {
+                return 0;
+            }
+            let mut mask = 0u64;
+            let mut k = 0usize;
+            while k < child_args.len() {
+                if param_is_used(child_used, k) {
+                    mask |= owned_term_idx_used_params(child_args[k], def, registry, depth + 1);
+                }
+                k += 1;
+            }
+            mask
+        }
+        OwnedTerm::Const(_) | OwnedTerm::Impl(_, _) | OwnedTerm::Part(_, _) | OwnedTerm::Other => {
+            0
+        }
     }
 }
 
@@ -318,10 +476,22 @@ pub fn ty_align(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> u32 {
 }
 
 fn ty_layout_depth(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry, depth: u32) -> Layout {
+    let mut hit_limit = false;
+    ty_layout_inner(ty, terms, registry, depth, &mut hit_limit)
+}
+
+fn ty_layout_inner(
+    ty: Ty,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
     if let Some(l) = scalar_layout(ty) {
         return l;
     }
     if depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
         return Layout::new(8, 8);
     }
     let Ty::Term(term_idx) = ty else {
@@ -330,24 +500,71 @@ fn ty_layout_depth(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry, depth: u
     let Some(term) = terms.get(term_idx as usize) else {
         return Layout::new(8, 8);
     };
-    term_layout_depth(term, terms, registry, depth + 1)
+    term_layout_inner(term, terms, registry, depth + 1, hit_limit)
 }
 
 fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistry, depth: u32) -> Layout {
+    let mut hit_limit = false;
+    term_layout_inner(term, terms, registry, depth, &mut hit_limit)
+}
+
+fn term_named_layout_many_args(
+    def: &OwnedTypeDef,
+    used: u64,
+    args: &mir::List<'_, u32>,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
+    let mut arg_layouts: Vec<Layout> = Vec::with_capacity(args.len());
+    let mut arg_consts: Vec<Option<u64>> = Vec::with_capacity(args.len());
+    let mut k = 0usize;
+    for ai in args.clone() {
+        if param_is_used(used, k) {
+            let l = match terms.get(ai as usize) {
+                Some(t) => term_layout_inner(t, terms, registry, depth + 1, hit_limit),
+                None => Layout::new(8, 8),
+            };
+            let c = match terms.get(ai as usize) {
+                Some(Term::Const(n)) => Some(*n),
+                _ => None,
+            };
+            arg_layouts.push(l);
+            arg_consts.push(c);
+        } else {
+            arg_layouts.push(Layout::zero());
+            arg_consts.push(None);
+        }
+        k += 1;
+    }
+    named_def_layout_inner(def, &arg_layouts, &arg_consts, registry, depth + 1, hit_limit)
+}
+
+fn term_layout_inner(
+    term: &Term<'_>,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
     if depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
         return Layout::new(8, 8);
     }
     match term {
-        Term::Type(inner_ty) => ty_layout_depth(*inner_ty, terms, registry, depth + 1),
-        Term::MaybeUninit(inner_ty) => ty_layout_depth(*inner_ty, terms, registry, depth + 1),
+        Term::Type(inner_ty) => ty_layout_inner(*inner_ty, terms, registry, depth + 1, hit_limit),
+        Term::MaybeUninit(inner_ty) => {
+            ty_layout_inner(*inner_ty, terms, registry, depth + 1, hit_limit)
+        }
         Term::FixedArray(elem_ty, count) => {
-            let elem = ty_layout_depth(*elem_ty, terms, registry, depth + 1);
+            let elem = ty_layout_inner(*elem_ty, terms, registry, depth + 1, hit_limit);
             let stride = align_up_u32(elem.size, elem.align);
             Layout::new(stride.wrapping_mul(*count as u32), elem.align)
         }
         Term::Array(elem_idx, len_idx) => {
             let elem = match terms.get(*elem_idx as usize) {
-                Some(t) => term_layout_depth(t, terms, registry, depth + 1),
+                Some(t) => term_layout_inner(t, terms, registry, depth + 1, hit_limit),
                 None => Layout::new(8, 8),
             };
             let count = match terms.get(*len_idx as usize) {
@@ -358,13 +575,13 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
             Layout::new(stride.wrapping_mul(count), elem.align)
         }
         Term::FixedSimd(lane_ty, count) => {
-            let lane = ty_layout_depth(*lane_ty, terms, registry, depth + 1);
+            let lane = ty_layout_inner(*lane_ty, terms, registry, depth + 1, hit_limit);
             let total = lane.size.wrapping_mul(*count);
             Layout::new(total, simd_align_u32(total))
         }
         Term::Simd(lane_idx, len_idx) => {
             let lane = match terms.get(*lane_idx as usize) {
-                Some(t) => term_layout_depth(t, terms, registry, depth + 1),
+                Some(t) => term_layout_inner(t, terms, registry, depth + 1, hit_limit),
                 None => Layout::new(1, 1),
             };
             let count = match terms.get(*len_idx as usize) {
@@ -376,29 +593,43 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
         }
         Term::Named(id, args) => {
             if let Some(def) = registry.get(id) {
-                let arg_layouts: Vec<Layout> = args
-                    .clone()
-                    .map(|ai| match terms.get(ai as usize) {
-                        Some(t) => term_layout_depth(t, terms, registry, depth + 1),
-                        None => Layout::new(8, 8),
-                    })
-                    .collect();
-                let arg_consts: Vec<Option<u64>> = args
-                    .clone()
-                    .map(|ai| match terms.get(ai as usize) {
-                        Some(Term::Const(n)) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                if arg_layouts.is_empty() {
-                    named_def_layout(def, registry, depth + 1)
+                let arg_len = args.len();
+                let used = def_used_params(def, registry);
+                if used == 0 && arg_len <= (def.param_count as usize) {
+                    return closed_def_layout(def, registry, depth + 1, hit_limit);
+                }
+                if arg_len == 0 {
+                    return named_def_layout_inner(def, &[], &[], registry, depth + 1, hit_limit);
+                }
+                if arg_len <= INLINE_ARG_CAP {
+                    let z = Layout::zero();
+                    let mut arg_layouts: [Layout; 8] = [z, z, z, z, z, z, z, z];
+                    let mut arg_consts: [Option<u64>; 8] =
+                        [None, None, None, None, None, None, None, None];
+                    let mut k = 0usize;
+                    for ai in args.clone() {
+                        if param_is_used(used, k) {
+                            arg_layouts[k] = match terms.get(ai as usize) {
+                                Some(t) => {
+                                    term_layout_inner(t, terms, registry, depth + 1, hit_limit)
+                                }
+                                None => Layout::new(8, 8),
+                            };
+                            arg_consts[k] = match terms.get(ai as usize) {
+                                Some(Term::Const(n)) => Some(*n),
+                                _ => None,
+                            };
+                        }
+                        k += 1;
+                    }
+                    let ls: &[Layout] = &arg_layouts;
+                    let cs: &[Option<u64>] = &arg_consts;
+                    let (used_l, _) = ls.split_at(arg_len);
+                    let (used_c, _) = cs.split_at(arg_len);
+                    named_def_layout_inner(def, used_l, used_c, registry, depth + 1, hit_limit)
                 } else {
-                    named_def_layout_with_args_consts(
-                        def,
-                        &arg_layouts,
-                        &arg_consts,
-                        registry,
-                        depth + 1,
+                    term_named_layout_many_args(
+                        def, used, args, terms, registry, depth, hit_limit,
                     )
                 }
             } else {
@@ -424,10 +655,24 @@ fn owned_ty_layout_depth_with_args(
     registry: &TypeRegistry,
     depth: u32,
 ) -> Layout {
+    let mut hit_limit = false;
+    owned_ty_layout_inner(ty, owned_terms, arg_layouts, arg_consts, registry, depth, &mut hit_limit)
+}
+
+fn owned_ty_layout_inner(
+    ty: Ty,
+    owned_terms: &[OwnedTerm],
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
     if let Some(l) = scalar_layout(ty) {
         return l;
     }
     if depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
         return Layout::new(8, 8);
     }
     let Ty::Term(term_idx) = ty else {
@@ -439,13 +684,14 @@ fn owned_ty_layout_depth_with_args(
     let Some(term) = owned_terms.get(term_idx as usize) else {
         return Layout::new(8, 8);
     };
-    owned_term_layout_depth_with_args(
+    owned_term_layout_inner(
         term,
         owned_terms,
         arg_layouts,
         arg_consts,
         registry,
         depth + 1,
+        hit_limit,
     )
 }
 
@@ -457,26 +703,102 @@ pub fn owned_term_layout_depth_with_args(
     registry: &TypeRegistry,
     depth: u32,
 ) -> Layout {
+    let mut hit_limit = false;
+    owned_term_layout_inner(
+        term,
+        owned_terms,
+        arg_layouts,
+        arg_consts,
+        registry,
+        depth,
+        &mut hit_limit,
+    )
+}
+
+fn owned_named_layout_many_args(
+    def: &OwnedTypeDef,
+    used: u64,
+    args: &[u32],
+    owned_terms: &[OwnedTerm],
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
+    let mut sub_args: Vec<Layout> = Vec::with_capacity(args.len());
+    let mut sub_consts: Vec<Option<u64>> = Vec::with_capacity(args.len());
+    let mut k = 0usize;
+    while k < args.len() {
+        if param_is_used(used, k) {
+            let ai = args[k];
+            let l = if (ai as usize) < arg_layouts.len() {
+                arg_layouts[ai as usize]
+            } else {
+                match owned_terms.get(ai as usize) {
+                    Some(t) => owned_term_layout_inner(
+                        t,
+                        owned_terms,
+                        arg_layouts,
+                        arg_consts,
+                        registry,
+                        depth + 1,
+                        hit_limit,
+                    ),
+                    None => Layout::new(8, 8),
+                }
+            };
+            let c = if let Some(c) = arg_consts.get(ai as usize) {
+                *c
+            } else {
+                match owned_terms.get(ai as usize) {
+                    Some(OwnedTerm::Const(n)) => Some(*n),
+                    _ => None,
+                }
+            };
+            sub_args.push(l);
+            sub_consts.push(c);
+        } else {
+            sub_args.push(Layout::zero());
+            sub_consts.push(None);
+        }
+        k += 1;
+    }
+    named_def_layout_inner(def, &sub_args, &sub_consts, registry, depth + 1, hit_limit)
+}
+
+fn owned_term_layout_inner(
+    term: &OwnedTerm,
+    owned_terms: &[OwnedTerm],
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
     if depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
         return Layout::new(8, 8);
     }
     match term {
-        OwnedTerm::Type(t) | OwnedTerm::MaybeUninit(t) => owned_ty_layout_depth_with_args(
+        OwnedTerm::Type(t) | OwnedTerm::MaybeUninit(t) => owned_ty_layout_inner(
             *t,
             owned_terms,
             arg_layouts,
             arg_consts,
             registry,
             depth + 1,
+            hit_limit,
         ),
         OwnedTerm::FixedArray(elem_ty, count) => {
-            let elem = owned_ty_layout_depth_with_args(
+            let elem = owned_ty_layout_inner(
                 *elem_ty,
                 owned_terms,
                 arg_layouts,
                 arg_consts,
                 registry,
                 depth + 1,
+                hit_limit,
             );
             let stride = align_up_u32(elem.size, elem.align);
             Layout::new(stride.wrapping_mul(*count as u32), elem.align)
@@ -486,13 +808,14 @@ pub fn owned_term_layout_depth_with_args(
                 arg_layouts[*elem_idx as usize]
             } else {
                 match owned_terms.get(*elem_idx as usize) {
-                    Some(t) => owned_term_layout_depth_with_args(
+                    Some(t) => owned_term_layout_inner(
                         t,
                         owned_terms,
                         arg_layouts,
                         arg_consts,
                         registry,
                         depth + 1,
+                        hit_limit,
                     ),
                     None => Layout::new(8, 8),
                 }
@@ -509,13 +832,14 @@ pub fn owned_term_layout_depth_with_args(
             Layout::new(stride.wrapping_mul(count), elem.align)
         }
         OwnedTerm::FixedSimd(lane_ty, count) => {
-            let lane = owned_ty_layout_depth_with_args(
+            let lane = owned_ty_layout_inner(
                 *lane_ty,
                 owned_terms,
                 arg_layouts,
                 arg_consts,
                 registry,
                 depth + 1,
+                hit_limit,
             );
             let total = lane.size.wrapping_mul(*count);
             Layout::new(total, simd_align_u32(total))
@@ -525,13 +849,14 @@ pub fn owned_term_layout_depth_with_args(
                 arg_layouts[*lane_idx as usize]
             } else {
                 match owned_terms.get(*lane_idx as usize) {
-                    Some(t) => owned_term_layout_depth_with_args(
+                    Some(t) => owned_term_layout_inner(
                         t,
                         owned_terms,
                         arg_layouts,
                         arg_consts,
                         registry,
                         depth + 1,
+                        hit_limit,
                     ),
                     None => Layout::new(1, 1),
                 }
@@ -549,48 +874,66 @@ pub fn owned_term_layout_depth_with_args(
         }
         OwnedTerm::Named(id, args) => {
             if let Some(def) = registry.get(id) {
-                if args.is_empty() {
-                    named_def_layout(def, registry, depth + 1)
-                } else {
-                    let sub_args: Vec<Layout> = args
-                        .iter()
-                        .map(|&ai| {
-                            if (ai as usize) < arg_layouts.len() {
+                let arg_len = args.len();
+                let used = def_used_params(def, registry);
+                if used == 0 && arg_len <= (def.param_count as usize) {
+                    return closed_def_layout(def, registry, depth + 1, hit_limit);
+                }
+                if arg_len == 0 {
+                    return named_def_layout_inner(def, &[], &[], registry, depth + 1, hit_limit);
+                }
+                if arg_len <= INLINE_ARG_CAP {
+                    let z = Layout::zero();
+                    let mut sub_args: [Layout; 8] = [z, z, z, z, z, z, z, z];
+                    let mut sub_consts: [Option<u64>; 8] =
+                        [None, None, None, None, None, None, None, None];
+                    let mut k = 0usize;
+                    while k < arg_len {
+                        if param_is_used(used, k) {
+                            let ai = args[k];
+                            sub_args[k] = if (ai as usize) < arg_layouts.len() {
                                 arg_layouts[ai as usize]
                             } else {
                                 match owned_terms.get(ai as usize) {
-                                    Some(t) => owned_term_layout_depth_with_args(
+                                    Some(t) => owned_term_layout_inner(
                                         t,
                                         owned_terms,
                                         arg_layouts,
                                         arg_consts,
                                         registry,
                                         depth + 1,
+                                        hit_limit,
                                     ),
                                     None => Layout::new(8, 8),
                                 }
-                            }
-                        })
-                        .collect();
-                    let sub_consts: Vec<Option<u64>> = args
-                        .iter()
-                        .map(|&ai| {
-                            if let Some(c) = arg_consts.get(ai as usize) {
+                            };
+                            sub_consts[k] = if let Some(c) = arg_consts.get(ai as usize) {
                                 *c
                             } else {
                                 match owned_terms.get(ai as usize) {
                                     Some(OwnedTerm::Const(n)) => Some(*n),
                                     _ => None,
                                 }
-                            }
-                        })
-                        .collect();
-                    named_def_layout_with_args_consts(
+                            };
+                        }
+                        k += 1;
+                    }
+                    let ls: &[Layout] = &sub_args;
+                    let cs: &[Option<u64>] = &sub_consts;
+                    let (used_l, _) = ls.split_at(arg_len);
+                    let (used_c, _) = cs.split_at(arg_len);
+                    named_def_layout_inner(def, used_l, used_c, registry, depth + 1, hit_limit)
+                } else {
+                    owned_named_layout_many_args(
                         def,
-                        &sub_args,
-                        &sub_consts,
+                        used,
+                        args,
+                        owned_terms,
+                        arg_layouts,
+                        arg_consts,
                         registry,
-                        depth + 1,
+                        depth,
+                        hit_limit,
                     )
                 }
             } else {
@@ -639,9 +982,68 @@ pub fn named_def_layout_with_args_consts(
     registry: &TypeRegistry,
     depth: u32,
 ) -> Layout {
-    if depth >= MAX_LAYOUT_DEPTH {
+    let mut hit_limit = false;
+    named_def_layout_inner(def, arg_layouts, arg_consts, registry, depth, &mut hit_limit)
+}
+
+fn closed_def_layout(
+    def: &OwnedTypeDef,
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
+    let cached = def.cached_closed_layout.get();
+    if (cached >> 32) != 0 {
+        return Layout {
+            size: cached as u32,
+            align: (cached >> 32) as u32,
+        };
+    }
+    if cached == 1 || depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
         return Layout::new(16, 8);
     }
+    registry.dirty.set(true);
+    def.cached_closed_layout.set(1);
+    let mut local_hit = false;
+    let res = compute_named_def_layout(def, &[], &[], registry, depth, &mut local_hit);
+    if local_hit {
+        def.cached_closed_layout.set(0);
+        *hit_limit = true;
+    } else {
+        let packed = ((res.align as u64) << 32) | (res.size as u64);
+        def.cached_closed_layout.set(packed);
+    }
+    res
+}
+
+fn named_def_layout_inner(
+    def: &OwnedTypeDef,
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
+    let used = def_used_params(def, registry);
+    if used == 0 && arg_layouts.len() <= (def.param_count as usize) {
+        return closed_def_layout(def, registry, depth, hit_limit);
+    }
+    if depth >= MAX_LAYOUT_DEPTH {
+        *hit_limit = true;
+        return Layout::new(16, 8);
+    }
+    compute_named_def_layout(def, arg_layouts, arg_consts, registry, depth, hit_limit)
+}
+
+fn compute_named_def_layout(
+    def: &OwnedTypeDef,
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+    hit_limit: &mut bool,
+) -> Layout {
     let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
     let tag_layout = if has_tag {
         match def.tag_ty {
@@ -661,13 +1063,14 @@ pub fn named_def_layout_with_args_consts(
         let fields = &def.variants[v_idx];
         let mut f_idx = 0usize;
         while f_idx < fields.len() {
-            let fl = owned_ty_layout_depth_with_args(
+            let fl = owned_ty_layout_inner(
                 fields[f_idx],
                 &def.terms,
                 arg_layouts,
                 arg_consts,
                 registry,
                 depth + 1,
+                hit_limit,
             );
             if fl.align > max_align {
                 max_align = fl.align;
@@ -757,20 +1160,20 @@ pub fn term_named_args_info(
     let Some(Term::Named(_, args)) = terms.get(term_idx as usize) else {
         return (Vec::new(), Vec::new());
     };
-    let arg_layouts: Vec<Layout> = args
-        .clone()
-        .map(|ai| match terms.get(ai as usize) {
+    let mut arg_layouts: Vec<Layout> = Vec::with_capacity(args.len());
+    let mut arg_consts: Vec<Option<u64>> = Vec::with_capacity(args.len());
+    for ai in args.clone() {
+        let l = match terms.get(ai as usize) {
             Some(t) => term_layout_depth(t, terms, registry, 1),
             None => Layout::new(8, 8),
-        })
-        .collect();
-    let arg_consts: Vec<Option<u64>> = args
-        .clone()
-        .map(|ai| match terms.get(ai as usize) {
+        };
+        let c = match terms.get(ai as usize) {
             Some(Term::Const(n)) => Some(*n),
             _ => None,
-        })
-        .collect();
+        };
+        arg_layouts.push(l);
+        arg_consts.push(c);
+    }
     (arg_layouts, arg_consts)
 }
 
@@ -1071,39 +1474,38 @@ pub fn field_step_named_with_args(
     let Some(OwnedTerm::Named(child_id, child_args)) = def.terms.get(fi as usize) else {
         return (None, Vec::new(), Vec::new());
     };
-    let sub_layouts: Vec<Layout> = child_args
-        .iter()
-        .map(|&ai| {
-            if (ai as usize) < arg_layouts.len() {
-                arg_layouts[ai as usize]
-            } else {
-                match def.terms.get(ai as usize) {
-                    Some(t) => owned_term_layout_depth_with_args(
-                        t,
-                        &def.terms,
-                        arg_layouts,
-                        arg_consts,
-                        registry,
-                        1,
-                    ),
-                    None => Layout::new(8, 8),
-                }
+    let mut sub_layouts: Vec<Layout> = Vec::with_capacity(child_args.len());
+    let mut sub_consts: Vec<Option<u64>> = Vec::with_capacity(child_args.len());
+    let mut k = 0usize;
+    while k < child_args.len() {
+        let ai = child_args[k];
+        let l = if (ai as usize) < arg_layouts.len() {
+            arg_layouts[ai as usize]
+        } else {
+            match def.terms.get(ai as usize) {
+                Some(t) => owned_term_layout_depth_with_args(
+                    t,
+                    &def.terms,
+                    arg_layouts,
+                    arg_consts,
+                    registry,
+                    1,
+                ),
+                None => Layout::new(8, 8),
             }
-        })
-        .collect();
-    let sub_consts: Vec<Option<u64>> = child_args
-        .iter()
-        .map(|&ai| {
-            if let Some(c) = arg_consts.get(ai as usize) {
-                *c
-            } else {
-                match def.terms.get(ai as usize) {
-                    Some(OwnedTerm::Const(n)) => Some(*n),
-                    _ => None,
-                }
+        };
+        let c = if let Some(c) = arg_consts.get(ai as usize) {
+            *c
+        } else {
+            match def.terms.get(ai as usize) {
+                Some(OwnedTerm::Const(n)) => Some(*n),
+                _ => None,
             }
-        })
-        .collect();
+        };
+        sub_layouts.push(l);
+        sub_consts.push(c);
+        k += 1;
+    }
     (Some(*child_id), sub_layouts, sub_consts)
 }
 
@@ -1148,20 +1550,30 @@ pub fn field_offset(
     let Some(fields) = def.variants.get(variant as usize) else {
         return field_idx.wrapping_mul(8);
     };
-    let arg_layouts: Vec<Layout> = args
-        .clone()
-        .map(|ai| match terms.get(ai as usize) {
-            Some(t) => term_layout_depth(t, terms, registry, 1),
-            None => Layout::new(8, 8),
-        })
-        .collect();
-    let arg_consts: Vec<Option<u64>> = args
-        .clone()
-        .map(|ai| match terms.get(ai as usize) {
-            Some(Term::Const(n)) => Some(*n),
-            _ => None,
-        })
-        .collect();
+    let used = def_used_params(def, registry);
+    let mut arg_layouts: Vec<Layout> = Vec::with_capacity(args.len());
+    let mut arg_consts: Vec<Option<u64>> = Vec::with_capacity(args.len());
+    if used != 0 {
+        let mut k = 0usize;
+        for ai in args.clone() {
+            if param_is_used(used, k) {
+                let l = match terms.get(ai as usize) {
+                    Some(t) => term_layout_depth(t, terms, registry, 1),
+                    None => Layout::new(8, 8),
+                };
+                let c = match terms.get(ai as usize) {
+                    Some(Term::Const(n)) => Some(*n),
+                    _ => None,
+                };
+                arg_layouts.push(l);
+                arg_consts.push(c);
+            } else {
+                arg_layouts.push(Layout::zero());
+                arg_consts.push(None);
+            }
+            k += 1;
+        }
+    }
     let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
     let tag_size = if has_tag {
         match def.tag_ty {

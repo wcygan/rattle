@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Root module for the AnTT AArch64 core ISA model (Milestone 1).
+pub mod Base
+pub mod Decode
+pub mod Encode
+pub mod Insn
+pub mod MachO
+pub mod Proofs
+pub mod Semantics
+pub mod State
+from Arm64.Base use add64, bits, msb64, slice, sub64, u32, u5, u64, u8
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Insn use Insn as Inst
+from Arm64.Semantics use step_insn, sub_flags
+from Arm64.State use
+    Cond, State as MachineState, cond_code, cond_of_nat, flags_zero, read_byte, read_gpr,
+    read_gpr_sp, read_u64, write_byte, write_gpr, write_gpr_sp, write_u64
+from std.Bool use false, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- Smoke theorems: concrete encode/decode round-trips by computation (`refl`).
+pub smoke_movz : decode (encode (Inst.Movz 0 42 0)) ≡ some (Inst.Movz 0 42 0)
+unfolding decode encode bits slice u32
+smoke_movz = refl
+
+pub smoke_movz_word : encode (Inst.Movz 0 42 0) ≡ 0xd2800540
+unfolding encode bits
+smoke_movz_word = refl
+
+pub smoke_movk : decode (encode (Inst.Movk 3 0x1234 2)) ≡ some (Inst.Movk 3 0x1234 2)
+unfolding decode encode bits slice u32
+smoke_movk = refl
+
+pub smoke_add_imm : decode (encode (Inst.AddImm 31 31 16 false)) ≡ some (Inst.AddImm 31 31 16 false)
+unfolding decode encode bits slice u32
+smoke_add_imm = refl
+
+pub smoke_add_imm_word : encode (Inst.AddImm 31 31 16 false) ≡ 0x910043ff
+unfolding encode bits
+smoke_add_imm_word = refl
+
+pub smoke_sub_imm : decode (encode (Inst.SubImm 31 31 32 true)) ≡ some (Inst.SubImm 31 31 32 true)
+unfolding decode encode bits slice u32
+smoke_sub_imm = refl
+
+pub smoke_add_reg : decode (encode (Inst.AddReg 0 1 2)) ≡ some (Inst.AddReg 0 1 2)
+unfolding decode encode bits slice u32
+smoke_add_reg = refl
+
+pub smoke_sub_reg : decode (encode (Inst.SubReg 4 5 6)) ≡ some (Inst.SubReg 4 5 6)
+unfolding decode encode bits slice u32
+smoke_sub_reg = refl
+
+pub smoke_subs_reg : decode (encode (Inst.SubsReg 31 0 1)) ≡ some (Inst.SubsReg 31 0 1)
+unfolding decode encode bits slice u32
+smoke_subs_reg = refl
+
+pub smoke_subs_reg_word : encode (Inst.SubsReg 31 0 1) ≡ 0xeb01001f
+unfolding encode bits
+smoke_subs_reg_word = refl
+
+pub smoke_mul : decode (encode (Inst.Mul 7 8 9)) ≡ some (Inst.Mul 7 8 9)
+unfolding decode encode bits slice u32
+smoke_mul = refl
+
+pub smoke_and_reg : decode (encode (Inst.AndReg 0 1 2)) ≡ some (Inst.AndReg 0 1 2)
+unfolding decode encode bits slice u32
+smoke_and_reg = refl
+
+pub smoke_orr_reg : decode (encode (Inst.OrrReg 0 1 2)) ≡ some (Inst.OrrReg 0 1 2)
+unfolding decode encode bits slice u32
+smoke_orr_reg = refl
+
+pub smoke_eor_reg : decode (encode (Inst.EorReg 0 1 2)) ≡ some (Inst.EorReg 0 1 2)
+unfolding decode encode bits slice u32
+smoke_eor_reg = refl
+
+pub smoke_ldr64 : decode (encode (Inst.Ldr64 0 31 3)) ≡ some (Inst.Ldr64 0 31 3)
+unfolding decode encode bits slice u32
+smoke_ldr64 = refl
+
+pub smoke_str64 : decode (encode (Inst.Str64 1 31 5)) ≡ some (Inst.Str64 1 31 5)
+unfolding decode encode bits slice u32
+smoke_str64 = refl
+
+pub smoke_ldrb : decode (encode (Inst.Ldrb 2 3 7)) ≡ some (Inst.Ldrb 2 3 7)
+unfolding decode encode bits slice u32
+smoke_ldrb = refl
+
+pub smoke_strb : decode (encode (Inst.Strb 2 3 7)) ≡ some (Inst.Strb 2 3 7)
+unfolding decode encode bits slice u32
+smoke_strb = refl
+
+pub smoke_stp64 : decode (encode (Inst.Stp64 29 30 31 126)) ≡ some (Inst.Stp64 29 30 31 126)
+unfolding decode encode bits slice u32
+smoke_stp64 = refl
+
+pub smoke_ldp64 : decode (encode (Inst.Ldp64 29 30 31 2)) ≡ some (Inst.Ldp64 29 30 31 2)
+unfolding decode encode bits slice u32
+smoke_ldp64 = refl
+
+pub smoke_adrp : decode (encode (Inst.Adrp 1 0x12345)) ≡ some (Inst.Adrp 1 0x12345)
+unfolding decode encode bits slice u32
+smoke_adrp = refl
+
+pub smoke_adrp_zero_word : encode (Inst.Adrp 1 0) ≡ 0x90000001
+unfolding encode bits slice
+smoke_adrp_zero_word = refl
+
+pub smoke_b : decode (encode (Inst.B 0x3fffff0)) ≡ some (Inst.B 0x3fffff0)
+unfolding decode encode bits slice u32
+smoke_b = refl
+
+pub smoke_bcond : decode (encode (Inst.BCond Cond.NE 7)) ≡ some (Inst.BCond Cond.NE 7)
+unfolding decode encode bits slice u32 cond_code cond_of_nat
+smoke_bcond = refl
+
+pub smoke_cbz : decode (encode (Inst.Cbz 0 12)) ≡ some (Inst.Cbz 0 12)
+unfolding decode encode bits slice u32
+smoke_cbz = refl
+
+pub smoke_cbnz : decode (encode (Inst.Cbnz 2 15)) ≡ some (Inst.Cbnz 2 15)
+unfolding decode encode bits slice u32
+smoke_cbnz = refl
+
+pub smoke_bl : decode (encode (Inst.Bl 100)) ≡ some (Inst.Bl 100)
+unfolding decode encode bits slice u32
+smoke_bl = refl
+
+pub smoke_blr : decode (encode (Inst.Blr 16)) ≡ some (Inst.Blr 16)
+unfolding decode encode bits slice u32
+smoke_blr = refl
+
+pub smoke_blr_word : encode (Inst.Blr 16) ≡ 0xd63f0200
+unfolding encode bits
+smoke_blr_word = refl
+
+pub smoke_ret : decode (encode Inst.Ret) ≡ some Inst.Ret
+unfolding decode encode u32
+smoke_ret = refl
+
+pub smoke_ret_word : encode Inst.Ret ≡ 0xd65f03c0
+unfolding encode
+smoke_ret_word = refl
+
+pub smoke_nop : decode (encode Inst.Nop) ≡ some Inst.Nop
+unfolding decode encode u32
+smoke_nop = refl
+
+pub smoke_nop_word : encode Inst.Nop ≡ 0xd503201f
+unfolding encode
+smoke_nop_word = refl
+
+-- Smoke theorems: concrete operational semantics checks (`refl`).
+unfoldable pub smoke_init_state : MachineState
+smoke_init_state = record {
+  regs = record { gpr = λ _. 0; sp = 0x10000; pc = 0x1000; flags = flags_zero };
+  mem = λ _. 0;
+}
+
+pub smoke_exec_movz : read_gpr (step_insn (Inst.Movz 0 42 0) smoke_init_state).regs 0 ≡ 42
+unfolding step_insn smoke_init_state read_gpr write_gpr add64 bits u5 u64 flags_zero
+smoke_exec_movz = refl
+
+pub smoke_exec_movz_pc : (step_insn (Inst.Movz 0 42 0) smoke_init_state).regs.pc ≡ 0x1004
+unfolding step_insn smoke_init_state write_gpr add64 bits u5 u64 flags_zero
+smoke_exec_movz_pc = refl
+
+pub smoke_exec_xzr_discard : read_gpr (step_insn (Inst.Movz 31 99 0) smoke_init_state).regs 31 ≡ 0
+unfolding step_insn smoke_init_state read_gpr write_gpr add64 bits u5 u64 flags_zero
+smoke_exec_xzr_discard = refl
+
+pub smoke_exec_sp_sub : (step_insn (Inst.SubImm 31 31 16 false) smoke_init_state).regs.sp ≡ 0xfff0
+unfolding step_insn smoke_init_state read_gpr_sp write_gpr_sp add64 sub64 bits u5 u64 flags_zero
+smoke_exec_sp_sub = refl
+
+pub smoke_exec_str_ldr :
+    let s1 = step_insn (Inst.Movz 1 0x1234 0) smoke_init_state in
+    let s2 = step_insn (Inst.Str64 1 31 0) s1 in
+    let s3 = step_insn (Inst.Ldr64 2 31 0) s2 in read_gpr s3.regs 2 ≡ 0x1234
+unfolding step_insn smoke_init_state read_gpr write_gpr read_gpr_sp read_u64 write_u64 read_byte
+    write_byte add64 bits slice u5 u8 u64 flags_zero
+smoke_exec_str_ldr = refl
+
+pub smoke_exec_subs_zero_flag :
+    let s1 = step_insn (Inst.Movz 0 7 0) smoke_init_state in
+    let s2 = step_insn (Inst.Movz 1 7 0) s1 in
+    let s3 = step_insn (Inst.SubsReg 31 0 1) s2 in s3.regs.flags.z ≡ true
+unfolding step_insn smoke_init_state sub_flags read_gpr write_gpr add64 sub64 msb64 bits u5 u64
+    flags_zero
+smoke_exec_subs_zero_flag = refl

@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bridge from the AArch64 architectural ISA model (`Arm64.*`) to `RattleFunction.Processor.Cpu`.
+--
+-- Defines the Apple Silicon `Host`, `Registers`, `uses_x18`, `access_of`, `Permits`,
+-- `HasInst`, `HasCode`, `MayRun`, and `Step`, along with instruction-execution lemmas.
+
+from Arm64.Base use add64, bits, sign_extend, u5, u64, u8
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Semantics use step_insn
+from Arm64.State use Reg, Regs, State, X18, read_gpr_sp
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use in_range, range
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers and state conversion
+
+abbrev pub Registers : Type 0
+Registers = Regs
+
+abbrev pub to_arm64_state : Cpu Registers → State
+to_arm64_state cpu = record { regs = cpu.registers; mem = cpu.bytes }
+
+abbrev pub from_arm64_state : State → Cpu Registers
+from_arm64_state s = record { registers = s.regs; bytes = s.mem }
+
+-- ## Apple Silicon host
+
+pub record Host : Type 0 where
+  pub page_size : ℕ
+  pub page_size_16k : page_size ≡ 16384
+  pub reserves_x18 : Bool
+  pub has_x18_reserved : reserves_x18 ≡ true
+
+abbrev pub apple_silicon : Host
+apple_silicon = record {
+  page_size = 16384;
+  page_size_16k = refl;
+  reserves_x18 = true;
+  has_x18_reserved = refl;
+}
+
+-- ## Apple AAPCS64 platform register (`x18`) check
+
+abbrev pub is_x18 : Reg → Bool
+is_x18 r = eqb (u5 r) X18
+
+-- True iff `i` names Apple's reserved platform register `x18` in any register operand.
+abbrev pub uses_x18 : Insn → Bool
+uses_x18 (Insn.Movz rd _ _) = is_x18 rd
+uses_x18 (Insn.Movk rd _ _) = is_x18 rd
+uses_x18 (Insn.AddImm rd rn _ _) = is_x18 rd || is_x18 rn
+uses_x18 (Insn.SubImm rd rn _ _) = is_x18 rd || is_x18 rn
+uses_x18 (Insn.AddReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.SubReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.SubsReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.Mul rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.AndReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.OrrReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.EorReg rd rn rm) = is_x18 rd || is_x18 rn || is_x18 rm
+uses_x18 (Insn.Ldr64 rt rn _) = is_x18 rt || is_x18 rn
+uses_x18 (Insn.Str64 rt rn _) = is_x18 rt || is_x18 rn
+uses_x18 (Insn.Ldrb rt rn _) = is_x18 rt || is_x18 rn
+uses_x18 (Insn.Strb rt rn _) = is_x18 rt || is_x18 rn
+uses_x18 (Insn.Stp64 rt1 rt2 rn _) = is_x18 rt1 || is_x18 rt2 || is_x18 rn
+uses_x18 (Insn.Ldp64 rt1 rt2 rn _) = is_x18 rt1 || is_x18 rt2 || is_x18 rn
+uses_x18 (Insn.Adrp rd _) = is_x18 rd
+uses_x18 (Insn.B _) = false
+uses_x18 (Insn.BCond _ _) = false
+uses_x18 (Insn.Cbz rt _) = is_x18 rt
+uses_x18 (Insn.Cbnz rt _) = is_x18 rt
+uses_x18 (Insn.Bl _) = false
+uses_x18 (Insn.Blr rn) = is_x18 rn
+uses_x18 Insn.Ret = false
+uses_x18 Insn.Nop = false
+
+-- ## Memory accesses and rights
+
+abbrev pub access_of : Insn → Cpu Registers → Option Access
+access_of (Insn.Ldr64 _ rn imm12) cpu =
+    some (reads (range (add64 (read_gpr_sp cpu.registers rn) (bits 12 imm12 * 8)) 8))
+access_of (Insn.Str64 _ rn imm12) cpu =
+    some (writes (range (add64 (read_gpr_sp cpu.registers rn) (bits 12 imm12 * 8)) 8))
+access_of (Insn.Ldrb _ rn imm12) cpu =
+    some (reads (range (add64 (read_gpr_sp cpu.registers rn) (bits 12 imm12)) 1))
+access_of (Insn.Strb _ rn imm12) cpu =
+    some (writes (range (add64 (read_gpr_sp cpu.registers rn) (bits 12 imm12)) 1))
+access_of (Insn.Ldp64 _ _ rn imm7) cpu =
+    some (reads (range (add64 (read_gpr_sp cpu.registers rn) (u64 (sign_extend 7 imm7 * 8))) 16))
+access_of (Insn.Stp64 _ _ rn imm7) cpu =
+    some (writes (range (add64 (read_gpr_sp cpu.registers rn) (u64 (sign_extend 7 imm7 * 8))) 16))
+access_of _ _ = none
+
+abbrev pub Permits : Rights → Option Access → Type 0
+Permits (plain _ _) none = Unit
+Permits (plain readable _) (some (reads part)) =
+    (i : ℕ) → i < part.size → readable (part.start + i) ≡ true
+Permits (plain _ writable) (some (writes part)) =
+    (i : ℕ) → i < part.size → writable (part.start + i) ≡ true
+Permits (plain _ _) (some (updates _)) = ⊥
+Permits (atomic expected) actual = actual ≡ some expected
+
+-- ## 4-byte little-endian instruction fetch from `image.bytes`
+
+abbrev pub fetch_code_byte : Image → (address : ℕ) → Option ℕ
+fetch_code_byte image address = cond (in_range image.code address) (image.bytes address) none
+
+abbrev pub fetch_word32 : Image → (pc : ℕ) → Option ℕ
+fetch_word32 image pc = elim (fetch_code_byte image pc) [
+  | none ↦ none
+  | some b0 ↦ elim (fetch_code_byte image (pc + 1)) [
+    | none ↦ none
+    | some b1 ↦ elim (fetch_code_byte image (pc + 2)) [
+      | none ↦ none
+      | some b2 ↦ elim (fetch_code_byte image (pc + 3)) [
+        | none ↦ none
+        | some b3 ↦ some (u8 b0 + u8 b1 * 2 ^ 8 + u8 b2 * 2 ^ 16 + u8 b3 * 2 ^ 24)
+      ]
+    ]
+  ]
+]
+
+abbrev pub fetch_insn : Image → (pc : ℕ) → Option Insn
+fetch_insn image pc = elim (fetch_word32 image pc) [ none ↦ none | some word ↦ decode word ]
+
+-- ## `HasInst` and `HasCode`
+
+-- A single well-formed, `x18`-free AArch64 instruction placed at 4-byte aligned `pc` in `image.bytes`.
+pub record HasInst (host : Host) (image : Image) (pc : ℕ) (i : Insn) (next : ℕ) : Type 0 where
+  pub aligned : pc % 4 ≡ 0
+  pub in_u64 : pc + 4 < 2 ^ 64
+  pub next_pc : next ≡ pc + 4
+  pub well_formed : InsnWf i
+  pub no_x18 : uses_x18 i ≡ false
+  pub roundtrip : decode (encode i) ≡ some i
+  pub in_image : fetch_word32 image pc ≡ some (encode i)
+
+-- A contiguous sequence of AArch64 instructions placed in `image.bytes` starting at `pc`.
+pub data HasCode (host : Host) (image : Image) : (pc : ℕ) → List Insn → Type 0 where
+  no_code : (pc : ℕ) → HasCode host image pc []
+  cons_code : {pc next : ℕ} {i : Insn} {rest : List Insn}
+      → HasInst host image pc i next
+      → HasCode host image next rest
+      → HasCode host image pc (i ∷ rest)
+
+-- ## `MayRun` and `Step` for `RattleFunction.Processor`
+
+abbrev pub MayRun : Host → Image → Rights → Cpu Registers → Type 0
+MayRun _ image rights cpu =
+    (i : Insn) × (cpu.registers.pc % 4 ≡ 0)
+    × (fetch_insn image cpu.registers.pc ≡ some i)
+    × (uses_x18 i ≡ false)
+    × Permits rights (access_of i cpu)
+
+abbrev pub Step : Host → Image → Rights → (before after : Cpu Registers) → Type 0
+Step _ image _ before after =
+    (i : Insn) × (fetch_insn image before.registers.pc ≡ some i)
+    × (from_arm64_state (step_insn i (to_arm64_state before)) ≡ after)
+
+-- ## Core execution lemmas
+
+pub has_inst_fetch : {host : Host} {image : Image} {pc next : ℕ} {i : Insn}
+    → HasInst host image pc i next
+    → fetch_insn image pc ≡ some i
+has_inst_fetch {image} {pc} {i} has =
+    subst (λ w. elim w [ none ↦ none | some word ↦ decode word ] ≡ some i) (sym has.in_image)
+      has.roundtrip
+
+pub step_deterministic :
+    (host : Host) (image : Image) (rights : Rights) {cpu after : Cpu Registers} {i : Insn}
+    → fetch_insn image cpu.registers.pc ≡ some i
+    → Step host image rights cpu after
+    → from_arm64_state (step_insn i (to_arm64_state cpu)) ≡ after
+step_deterministic _ _ _ {cpu} {after} {i} fetched (j, j_fetched, stepped) =
+    let same_insn : i ≡ j = some-injective i j (sym fetched ∙ j_fetched) in
+    subst (λ k. from_arm64_state (step_insn k (to_arm64_state cpu)) ≡ after) (sym same_insn) stepped
+
+pub executes_pure :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {cpu : Cpu Registers} {i : Insn}
+    {next : ℕ}
+    → HasInst host image cpu.registers.pc i next
+    → access_of i cpu ≡ none
+    → MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Registers)
+          → Step host image (plain readable writable) cpu after
+          → from_arm64_state (step_insn i (to_arm64_state cpu)) ≡ after)
+executes_pure {host} {image} {readable} {writable} {cpu} {i} has no_access =
+    let fetched = has_inst_fetch has in
+    let permits : Permits (plain readable writable) (access_of i cpu) =
+      subst (λ a. Permits (plain readable writable) a) (sym no_access) tt in
+    ((i, has.aligned, fetched, has.no_x18, permits),
+      λ _ step. step_deterministic host image (plain readable writable) fetched step)

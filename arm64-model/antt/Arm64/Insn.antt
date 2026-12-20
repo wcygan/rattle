@@ -1,0 +1,75 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Core Stage-0 AArch64 instruction ADT matching `rattle/compiler/backend/arm64/src/encode.rt`.
+from Arm64.State use Cond, Reg
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from std.Bool use Bool
+
+pub data Insn : Type 0 where
+  -- Wide move immediates: `MOVZ/MOVK Xd, #imm16, LSL #(hw * 16)`
+  Movz : Reg → ℕ → ℕ → Insn
+  Movk : Reg → ℕ → ℕ → Insn
+  -- Add/subtract 12-bit immediate (with optional LSL #12): `ADD/SUB Xd|SP, Xn|SP, #imm12{, LSL #12}`
+  AddImm : Reg → Reg → ℕ → Bool → Insn
+  SubImm : Reg → Reg → ℕ → Bool → Insn
+  -- Register arithmetic (64-bit): `ADD/SUB/SUBS Xd, Xn, Xm`
+  AddReg : Reg → Reg → Reg → Insn
+  SubReg : Reg → Reg → Reg → Insn
+  SubsReg : Reg → Reg → Reg → Insn
+  -- 64-bit multiply: `MUL Xd, Xn, Xm` (`MADD Xd, Xn, Xm, XZR`)
+  Mul : Reg → Reg → Reg → Insn
+  -- 64-bit bitwise logical operations: `AND/ORR/EOR Xd, Xn, Xm`
+  AndReg : Reg → Reg → Reg → Insn
+  OrrReg : Reg → Reg → Reg → Insn
+  EorReg : Reg → Reg → Reg → Insn
+  -- Unsigned-offset loads/stores: `LDR/STR Xt, [Xn|SP, #(imm12 * 8)]`, `LDRB/STRB Wt, [Xn|SP, #imm12]`
+  Ldr64 : Reg → Reg → ℕ → Insn
+  Str64 : Reg → Reg → ℕ → Insn
+  Ldrb : Reg → Reg → ℕ → Insn
+  Strb : Reg → Reg → ℕ → Insn
+  -- Signed-offset pair loads/stores: `STP/LDP Xt1, Xt2, [Xn|SP, #(sext(imm7) * 8)]`
+  Stp64 : Reg → Reg → Reg → ℕ → Insn
+  Ldp64 : Reg → Reg → Reg → ℕ → Insn
+  -- PC-relative 4 KiB page address: `ADRP Xd, #imm21`
+  Adrp : Reg → ℕ → Insn
+  -- PC-relative and indirect control flow
+  B : ℕ → Insn
+  BCond : Cond → ℕ → Insn
+  Cbz : Reg → ℕ → Insn
+  Cbnz : Reg → ℕ → Insn
+  Bl : ℕ → Insn
+  Blr : Reg → Insn
+  -- Return via `LR` (`RET X30`)
+  Ret : Insn
+  -- Architectural no-op (`HINT #0`)
+  Nop : Insn
+
+-- Field-width well-formedness predicate: every register and immediate fits its architectural bit width.
+abbrev pub InsnWf : Insn → Type 0
+InsnWf (Insn.Movz rd imm16 hw) = (rd < 32) × (imm16 < 2 ^ 16) × (hw < 4)
+InsnWf (Insn.Movk rd imm16 hw) = (rd < 32) × (imm16 < 2 ^ 16) × (hw < 4)
+InsnWf (Insn.AddImm rd rn imm12 _) = (rd < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.SubImm rd rn imm12 _) = (rd < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.AddReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.SubReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.SubsReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.Mul rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.AndReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.OrrReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.EorReg rd rn rm) = (rd < 32) × (rn < 32) × (rm < 32)
+InsnWf (Insn.Ldr64 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.Str64 rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.Ldrb rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.Strb rt rn imm12) = (rt < 32) × (rn < 32) × (imm12 < 2 ^ 12)
+InsnWf (Insn.Stp64 rt1 rt2 rn imm7) = (rt1 < 32) × (rt2 < 32) × (rn < 32) × (imm7 < 2 ^ 7)
+InsnWf (Insn.Ldp64 rt1 rt2 rn imm7) = (rt1 < 32) × (rt2 < 32) × (rn < 32) × (imm7 < 2 ^ 7)
+InsnWf (Insn.Adrp rd imm21) = (rd < 32) × (imm21 < 2 ^ 21)
+InsnWf (Insn.B imm26) = imm26 < 2 ^ 26
+InsnWf (Insn.BCond _ imm19) = imm19 < 2 ^ 19
+InsnWf (Insn.Cbz rt imm19) = (rt < 32) × (imm19 < 2 ^ 19)
+InsnWf (Insn.Cbnz rt imm19) = (rt < 32) × (imm19 < 2 ^ 19)
+InsnWf (Insn.Bl imm26) = imm26 < 2 ^ 26
+InsnWf (Insn.Blr rn) = rn < 32
+InsnWf Insn.Ret = Unit
+InsnWf Insn.Nop = Unit

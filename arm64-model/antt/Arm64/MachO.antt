@@ -1,0 +1,238 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin ARM64 Mach-O 64-bit executable (`MH_EXECUTE`) emitter and memory loader.
+from Arm64.Base use u32, u64, u8
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.State use Mem, read_u32
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use leb, ltb
+from native.List use get_or, length, replicate
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+
+-- Exact Darwin ARM64 Mach-O 64-bit executable constants (`<mach-o/loader.h>`).
+abbrev pub MH_MAGIC_64 : ℕ
+MH_MAGIC_64 = 0xfeedfacf
+
+abbrev pub CPU_TYPE_ARM64 : ℕ
+CPU_TYPE_ARM64 = 0x0100000c
+
+abbrev pub CPU_SUBTYPE_ARM64_ALL : ℕ
+CPU_SUBTYPE_ARM64_ALL = 0
+
+abbrev pub MH_EXECUTE : ℕ
+MH_EXECUTE = 2
+
+-- `MH_NOUNDEFS | MH_PIE` (`0x00200001`).
+abbrev pub MH_EXEC_FLAGS : ℕ
+MH_EXEC_FLAGS = 0x00200001
+
+abbrev pub LC_SEGMENT_64 : ℕ
+LC_SEGMENT_64 = 0x19
+
+abbrev pub LC_MAIN : ℕ
+LC_MAIN = 0x80000028
+
+-- Apple Silicon Darwin 16 KiB VM page size.
+abbrev pub DARWIN_PAGE_SIZE : ℕ
+DARWIN_PAGE_SIZE = 16384
+
+-- Standard 64-bit Darwin `__TEXT` base virtual address (`4 GiB`).
+abbrev pub TEXT_VMADDR : ℕ
+TEXT_VMADDR = 0x100000000
+
+-- VM protection flags: `VM_PROT_NONE = 0`, `VM_PROT_READ | VM_PROT_EXECUTE = 5`.
+abbrev pub VM_PROT_NONE : ℕ
+VM_PROT_NONE = 0
+
+abbrev pub VM_PROT_RX : ℕ
+VM_PROT_RX = 5
+
+-- `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS`.
+abbrev pub TEXT_SECT_FLAGS : ℕ
+TEXT_SECT_FLAGS = 0x80000400
+
+-- Structural sizes (bytes) of the emitted Mach-O header and load commands.
+abbrev pub MACH_HEADER_64_SIZE : ℕ
+MACH_HEADER_64_SIZE = 32
+
+abbrev pub PAGEZERO_CMD_SIZE : ℕ
+PAGEZERO_CMD_SIZE = 72
+
+abbrev pub TEXT_SECT_SIZE : ℕ
+TEXT_SECT_SIZE = 80
+
+abbrev pub TEXT_SEG_CMD_SIZE : ℕ
+TEXT_SEG_CMD_SIZE = 152
+
+abbrev pub LC_MAIN_CMD_SIZE : ℕ
+LC_MAIN_CMD_SIZE = 24
+
+-- Total load command bytes: `__PAGEZERO` (72) + `__TEXT` with `__text` (152) + `LC_MAIN` (24) = 248.
+abbrev pub SIZEOF_CMDS : ℕ
+SIZEOF_CMDS = 248
+
+-- File offset of `__TEXT,__text` instructions (`32 + 248 = 280`, 8-byte aligned).
+abbrev pub CODE_OFFSET : ℕ
+CODE_OFFSET = 280
+
+-- File offset of `__TEXT` segment `filesize` field (`32 + 72 + 48 = 152`).
+abbrev pub TEXT_FILESIZE_OFFSET : ℕ
+TEXT_FILESIZE_OFFSET = 152
+
+-- Virtual address of the executable entry point (`TEXT_VMADDR + CODE_OFFSET`).
+abbrev pub ENTRY_VA : ℕ
+ENTRY_VA = TEXT_VMADDR + CODE_OFFSET
+
+-- Little-endian serialization and deserialization for 32-bit and 64-bit words.
+unfoldable pub u32_le_bytes : ℕ → List ℕ
+u32_le_bytes w = [ u8 w, u8 (w / 2 ^ 8), u8 (w / 2 ^ 16), u8 (w / 2 ^ 24) ]
+
+unfoldable pub u64_le_bytes : ℕ → List ℕ
+u64_le_bytes w = u32_le_bytes (u32 w) ++ u32_le_bytes (w / 2 ^ 32)
+
+unfoldable pub read_u32_le : List ℕ → ℕ
+read_u32_le bs =
+    u8 (get_or bs 0 0)
+    + u8 (get_or bs 1 0) * 2 ^ 8
+    + u8 (get_or bs 2 0) * 2 ^ 16
+    + u8 (get_or bs 3 0) * 2 ^ 24
+
+unfoldable pub read_u64_le : List ℕ → ℕ
+read_u64_le bs =
+    u8 (get_or bs 0 0)
+    + u8 (get_or bs 1 0) * 2 ^ 8
+    + u8 (get_or bs 2 0) * 2 ^ 16
+    + u8 (get_or bs 3 0) * 2 ^ 24
+    + u8 (get_or bs 4 0) * 2 ^ 32
+    + u8 (get_or bs 5 0) * 2 ^ 40
+    + u8 (get_or bs 6 0) * 2 ^ 48
+    + u8 (get_or bs 7 0) * 2 ^ 56
+
+-- Encode a sequence of AArch64 instructions into little-endian bytes (4 bytes per instruction).
+unfoldable pub encode_insns_bytes : List Insn → List ℕ
+encode_insns_bytes [] = []
+encode_insns_bytes (i ∷ is) = u32_le_bytes (encode i) ++ encode_insns_bytes is
+
+-- Round a byte size up to the next 16 KiB Darwin page boundary.
+unfoldable pub align_up_page : ℕ → ℕ
+align_up_page n = (n + DARWIN_PAGE_SIZE - 1) / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE
+
+-- Page-aligned `__TEXT` segment `filesize` / `vmsize` for `code_size` bytes of instructions.
+unfoldable pub text_seg_size : ℕ → ℕ
+text_seg_size code_size = align_up_page (CODE_OFFSET + code_size)
+
+-- Fixed 16-byte NUL-padded Mach-O segment and section names.
+-- `"__PAGEZERO"`
+unfoldable pub segname_pagezero : List ℕ
+segname_pagezero = [ 0x5f, 0x5f, 0x50, 0x41, 0x47, 0x45, 0x5a, 0x45, 0x52, 0x4f, 0, 0, 0, 0, 0, 0 ]
+
+-- `"__TEXT"`
+unfoldable pub segname_text : List ℕ
+segname_text = [ 0x5f, 0x5f, 0x54, 0x45, 0x58, 0x54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- `"__text"`
+unfoldable pub sectname_text : List ℕ
+sectname_text = [ 0x5f, 0x5f, 0x74, 0x65, 0x78, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- 32-byte `mach_header_64` for a 64-bit ARM64 `MH_EXECUTE` binary with 3 load commands.
+unfoldable pub mach_header_64_bytes : List ℕ
+mach_header_64_bytes =
+    u32_le_bytes MH_MAGIC_64
+    ++ u32_le_bytes CPU_TYPE_ARM64
+    ++ u32_le_bytes CPU_SUBTYPE_ARM64_ALL
+    ++ u32_le_bytes MH_EXECUTE
+    ++ u32_le_bytes 3
+    ++ u32_le_bytes SIZEOF_CMDS
+    ++ u32_le_bytes MH_EXEC_FLAGS
+    ++ u32_le_bytes 0
+
+-- 72-byte `LC_SEGMENT_64` for `__PAGEZERO` (`vmaddr = 0`, `vmsize = 4 GiB`, no file backing).
+unfoldable pub pagezero_cmd_bytes : List ℕ
+pagezero_cmd_bytes =
+    u32_le_bytes LC_SEGMENT_64
+    ++ u32_le_bytes PAGEZERO_CMD_SIZE
+    ++ segname_pagezero
+    ++ u64_le_bytes 0
+    ++ u64_le_bytes TEXT_VMADDR
+    ++ u64_le_bytes 0
+    ++ u64_le_bytes 0
+    ++ u32_le_bytes VM_PROT_NONE
+    ++ u32_le_bytes VM_PROT_NONE
+    ++ u32_le_bytes 0
+    ++ u32_le_bytes 0
+
+-- 72-byte `LC_SEGMENT_64` header for `__TEXT` (page-aligned `vmsize` and `filesize`, `r-x`).
+unfoldable pub text_seg_cmd_bytes : ℕ → List ℕ
+text_seg_cmd_bytes code_size =
+    let seg_sz = text_seg_size code_size in
+    u32_le_bytes LC_SEGMENT_64
+    ++ u32_le_bytes TEXT_SEG_CMD_SIZE
+    ++ segname_text
+    ++ u64_le_bytes TEXT_VMADDR
+    ++ u64_le_bytes seg_sz
+    ++ u64_le_bytes 0
+    ++ u64_le_bytes seg_sz
+    ++ u32_le_bytes VM_PROT_RX
+    ++ u32_le_bytes VM_PROT_RX
+    ++ u32_le_bytes 1
+    ++ u32_le_bytes 0
+
+-- 80-byte `section_64` for `__TEXT,__text` starting at `ENTRY_VA` (`fileoff = CODE_OFFSET`).
+unfoldable pub text_sect_bytes : ℕ → List ℕ
+text_sect_bytes code_size =
+    sectname_text
+    ++ segname_text
+    ++ u64_le_bytes ENTRY_VA
+    ++ u64_le_bytes code_size
+    ++ u32_le_bytes CODE_OFFSET
+    ++ u32_le_bytes 2
+    ++ u32_le_bytes 0
+    ++ u32_le_bytes 0
+    ++ u32_le_bytes TEXT_SECT_FLAGS
+    ++ u32_le_bytes 0
+    ++ u32_le_bytes 0
+    ++ u32_le_bytes 0
+
+-- 24-byte `LC_MAIN` (`entry_point_command`, `entryoff = CODE_OFFSET`).
+unfoldable pub lc_main_cmd_bytes : List ℕ
+lc_main_cmd_bytes =
+    u32_le_bytes LC_MAIN
+    ++ u32_le_bytes LC_MAIN_CMD_SIZE
+    ++ u64_le_bytes CODE_OFFSET
+    ++ u64_le_bytes 0
+
+-- Complete 280-byte Mach-O 64-bit executable header + load commands prefix.
+unfoldable pub macho_exec_header : ℕ → List ℕ
+macho_exec_header code_size =
+    mach_header_64_bytes
+    ++ pagezero_cmd_bytes
+    ++ text_seg_cmd_bytes code_size
+    ++ text_sect_bytes code_size
+    ++ lc_main_cmd_bytes
+
+-- Emit a complete 16 KiB page-aligned Darwin ARM64 Mach-O 64-bit executable (`MH_EXECUTE`).
+unfoldable pub emit_macho_exec : List Insn → List ℕ
+emit_macho_exec code =
+    let code_size = 4 * length code in
+    let pad_len = text_seg_size code_size - (CODE_OFFSET + code_size) in
+    macho_exec_header code_size ++ encode_insns_bytes code ++ replicate pad_len 0
+
+-- Map an emitted Mach-O byte image into AArch64 linear memory starting at `base` (e.g. `TEXT_VMADDR`).
+unfoldable pub load_macho_code : List ℕ → ℕ → Mem
+load_macho_code bs base = λ addr.
+    let a = u64 addr in
+    cond (leb base a && ltb (a - base) (length bs)) (u8 (get_or bs (a - base) 0)) 0
+
+-- Fetch and decode the 32-bit AArch64 instruction at virtual address `addr`.
+unfoldable pub fetch_insn : Mem → ℕ → Option Insn
+fetch_insn m addr = decode (read_u32 m addr)
+
+-- Well-formedness predicate over an entire instruction list.
+abbrev pub AllWf : List Insn → Type 0
+AllWf [] = Unit
+AllWf (i ∷ is) = InsnWf i × AllWf is

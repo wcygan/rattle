@@ -1,0 +1,70 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 32-bit AArch64 instruction decoder inverting `Arm64.Encode.encode`.
+from Arm64.Base use slice, u32
+from Arm64.Insn use Insn
+from Arm64.State use cond_of_nat
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use cond, ◌&&◌
+from std.Option use Option, map, none, some
+
+unfoldable pub decode : ℕ → Option Insn
+decode w =
+    let word = u32 w in
+    let op6 = slice word 26 6 in
+    let op8 = slice word 24 8 in
+    let op9 = slice word 23 9 in
+    let op10 = slice word 22 10 in
+    let op11 = slice word 21 11 in
+    let op22 = slice word 10 22 in
+    let mid6 = slice word 10 6 in
+    let rd = slice word 0 5 in
+    let rn = slice word 5 5 in
+    let rm = slice word 16 5 in
+    cond (eqb word 0xd65f03c0) (some Insn.Ret) (
+      cond (eqb word 0xd503201f) (some Insn.Nop) (
+        cond (eqb op22 0x358fc0 && eqb rd 0) (some (Insn.Blr rn)) (
+          cond (eqb op6 0x05) (some (Insn.B (slice word 0 26))) (
+            cond (eqb op6 0x25) (some (Insn.Bl (slice word 0 26))) (
+              cond (eqb (slice word 31 1) 1 && eqb (slice word 24 5) 0x10)
+                (some (Insn.Adrp rd (slice word 29 2 + slice word 5 19 * 4)))
+                (cond (eqb op8 0x54 && eqb (slice word 4 1) 0)
+                  (map (λ c. Insn.BCond c (slice word 5 19)) (cond_of_nat (slice word 0 4)))
+                  (cond (eqb op8 0xb4) (some (Insn.Cbz rd (slice word 5 19))) (
+                    cond (eqb op8 0xb5) (some (Insn.Cbnz rd (slice word 5 19))) (
+                      cond (eqb op9 0x1a5) (some (Insn.Movz rd (slice word 5 16) (slice word 21 2)))
+                        (cond (eqb op9 0x1e5)
+                          (some (Insn.Movk rd (slice word 5 16) (slice word 21 2)))
+                          (cond (eqb op9 0x122)
+                            (some (Insn.AddImm rd rn (slice word 10 12) (eqb (slice word 22 1) 1)))
+                            (cond (eqb op9 0x1a2)
+                              (some
+                                (Insn.SubImm rd rn (slice word 10 12) (eqb (slice word 22 1) 1)))
+                              (cond (eqb op10 0x3e5) (some (Insn.Ldr64 rd rn (slice word 10 12))) (
+                                cond (eqb op10 0x3e4) (some (Insn.Str64 rd rn (slice word 10 12))) (
+                                  cond (eqb op10 0x0e5) (some (Insn.Ldrb rd rn (slice word 10 12)))
+                                    (cond (eqb op10 0x0e4)
+                                      (some (Insn.Strb rd rn (slice word 10 12)))
+                                      (cond (eqb op10 0x2a4)
+                                        (some
+                                          (Insn.Stp64 rd (slice word 10 5) rn (slice word 15 7)))
+                                        (cond (eqb op10 0x2a5)
+                                          (some
+                                            (Insn.Ldp64 rd (slice word 10 5) rn (slice word 15 7)))
+                                          (cond (eqb op11 0x458 && eqb mid6 0)
+                                            (some (Insn.AddReg rd rn rm))
+                                            (cond (eqb op11 0x658 && eqb mid6 0)
+                                              (some (Insn.SubReg rd rn rm))
+                                              (cond (eqb op11 0x758 && eqb mid6 0)
+                                                (some (Insn.SubsReg rd rn rm))
+                                                (cond (eqb op11 0x4d8 && eqb mid6 0x1f)
+                                                  (some (Insn.Mul rd rn rm))
+                                                  (cond (eqb op11 0x450 && eqb mid6 0)
+                                                    (some (Insn.AndReg rd rn rm))
+                                                    (cond (eqb op11 0x550 && eqb mid6 0)
+                                                      (some (Insn.OrrReg rd rn rm))
+                                                      (cond (eqb op11 0x650 && eqb mid6 0)
+                                                        (some (Insn.EorReg rd rn rm))
+                                                        none)))))))))))))))))))))))))

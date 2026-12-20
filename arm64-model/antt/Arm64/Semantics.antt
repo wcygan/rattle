@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Small-step operational semantics for the core Stage-0 AArch64 ISA.
+from Arm64.Base use
+    add64, and64, bits, eor64, msb64, mul64, orr64, page_base_4k, sign_extend, sub64, u64, u8
+from Arm64.Decode use decode
+from Arm64.Insn use Insn
+from Arm64.State use
+    Flags, LR, State, eval_cond, read_byte, read_gpr, read_gpr_sp, read_u32, read_u64, write_byte,
+    write_gpr, write_gpr_sp, write_u64
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb
+from std.Bool use beq, cond, not, ◌&&◌
+from std.Option use Option, bind, map, some
+
+-- Compute NZCV condition flags for 64-bit subtraction `a - b` (`SUBS`).
+unfoldable pub sub_flags : ℕ → ℕ → ℕ → Flags
+sub_flags a b res =
+    let fl_n = msb64 res in
+    let fl_z = eqb res 0 in
+    let fl_c = leb b a in
+    let a_neg = msb64 a in
+    let b_neg = msb64 b in
+    let fl_v = not (beq a_neg b_neg) && not (beq fl_n a_neg) in
+    record { n = fl_n; z = fl_z; c = fl_c; v = fl_v }
+
+-- Execute one decoded instruction on architectural state `s`.
+unfoldable pub step_insn : Insn → State → State
+step_insn (Insn.Movz rd imm16 hw) s =
+    let shift = bits 2 hw * 16 in
+    let val = u64 (bits 16 imm16 * 2 ^ shift) in
+    let r = write_gpr s.regs rd val in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Movk rd imm16 hw) s =
+    let shift = bits 2 hw * 16 in
+    let old = read_gpr s.regs rd in
+    let lo_part = old % 2 ^ shift in
+    let mid_part = bits 16 imm16 * 2 ^ shift in
+    let hi_part = old / 2 ^ (shift + 16) * 2 ^ (shift + 16) in
+    let val = u64 (lo_part + mid_part + hi_part) in
+    let r = write_gpr s.regs rd val in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.AddImm rd rn imm12 shift12) s =
+    let imm = cond shift12 (bits 12 imm12 * 4096) (bits 12 imm12) in
+    let res = add64 (read_gpr_sp s.regs rn) imm in
+    let r = write_gpr_sp s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.SubImm rd rn imm12 shift12) s =
+    let imm = cond shift12 (bits 12 imm12 * 4096) (bits 12 imm12) in
+    let res = sub64 (read_gpr_sp s.regs rn) imm in
+    let r = write_gpr_sp s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.AddReg rd rn rm) s =
+    let res = add64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.SubReg rd rn rm) s =
+    let res = sub64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.SubsReg rd rn rm) s =
+    let a = read_gpr s.regs rn in
+    let b = read_gpr s.regs rm in
+    let res = sub64 a b in
+    let r = write_gpr s.regs rd res in
+    record s { regs = record r { flags = sub_flags a b res; pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Mul rd rn rm) s =
+    let res = mul64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.AndReg rd rn rm) s =
+    let res = and64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.OrrReg rd rn rm) s =
+    let res = orr64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.EorReg rd rn rm) s =
+    let res = eor64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+    let r = write_gpr s.regs rd res in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Ldr64 rt rn imm12) s =
+    let addr = add64 (read_gpr_sp s.regs rn) (bits 12 imm12 * 8) in
+    let val = read_u64 s.mem addr in
+    let r = write_gpr s.regs rt val in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Str64 rt rn imm12) s =
+    let addr = add64 (read_gpr_sp s.regs rn) (bits 12 imm12 * 8) in
+    let m = write_u64 s.mem addr (read_gpr s.regs rt) in
+    record s { regs = record s.regs { pc = add64 s.regs.pc 4 }; mem = m }
+step_insn (Insn.Ldrb rt rn imm12) s =
+    let addr = add64 (read_gpr_sp s.regs rn) (bits 12 imm12) in
+    let val = read_byte s.mem addr in
+    let r = write_gpr s.regs rt val in record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Strb rt rn imm12) s =
+    let addr = add64 (read_gpr_sp s.regs rn) (bits 12 imm12) in
+    let m = write_byte s.mem addr (u8 (read_gpr s.regs rt)) in
+    record s { regs = record s.regs { pc = add64 s.regs.pc 4 }; mem = m }
+step_insn (Insn.Stp64 rt1 rt2 rn imm7) s =
+    let off = u64 (sign_extend 7 imm7 * 8) in
+    let addr = add64 (read_gpr_sp s.regs rn) off in
+    let m1 = write_u64 s.mem addr (read_gpr s.regs rt1) in
+    let m2 = write_u64 m1 (add64 addr 8) (read_gpr s.regs rt2) in
+    record s { regs = record s.regs { pc = add64 s.regs.pc 4 }; mem = m2 }
+step_insn (Insn.Ldp64 rt1 rt2 rn imm7) s =
+    let off = u64 (sign_extend 7 imm7 * 8) in
+    let addr = add64 (read_gpr_sp s.regs rn) off in
+    let v1 = read_u64 s.mem addr in
+    let v2 = read_u64 s.mem (add64 addr 8) in
+    let r1 = write_gpr s.regs rt1 v1 in
+    let r2 = write_gpr r1 rt2 v2 in record s { regs = record r2 { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.Adrp rd imm21) s =
+    let base = page_base_4k s.regs.pc in
+    let off = u64 (sign_extend 21 imm21 * 4096) in
+    let r = write_gpr s.regs rd (add64 base off) in
+    record s { regs = record r { pc = add64 s.regs.pc 4 } }
+step_insn (Insn.B imm26) s =
+    let off = u64 (sign_extend 26 imm26 * 4) in
+    record s { regs = record s.regs { pc = add64 s.regs.pc off } }
+step_insn (Insn.BCond c imm19) s =
+    let off = u64 (sign_extend 19 imm19 * 4) in
+    let next_pc = cond (eval_cond c s.regs.flags) (add64 s.regs.pc off) (add64 s.regs.pc 4) in
+    record s { regs = record s.regs { pc = next_pc } }
+step_insn (Insn.Cbz rt imm19) s =
+    let off = u64 (sign_extend 19 imm19 * 4) in
+    let next_pc = cond (eqb (read_gpr s.regs rt) 0) (add64 s.regs.pc off) (add64 s.regs.pc 4) in
+    record s { regs = record s.regs { pc = next_pc } }
+step_insn (Insn.Cbnz rt imm19) s =
+    let off = u64 (sign_extend 19 imm19 * 4) in
+    let next_pc = cond (eqb (read_gpr s.regs rt) 0) (add64 s.regs.pc 4) (add64 s.regs.pc off) in
+    record s { regs = record s.regs { pc = next_pc } }
+step_insn (Insn.Bl imm26) s =
+    let off = u64 (sign_extend 26 imm26 * 4) in
+    let r = write_gpr s.regs LR (add64 s.regs.pc 4) in
+    record s { regs = record r { pc = add64 s.regs.pc off } }
+step_insn (Insn.Blr rn) s =
+    let target = read_gpr s.regs rn in
+    let r = write_gpr s.regs LR (add64 s.regs.pc 4) in record s { regs = record r { pc = target } }
+step_insn Insn.Ret s =
+    let target = read_gpr s.regs LR in record s { regs = record s.regs { pc = target } }
+step_insn Insn.Nop s = record s { regs = record s.regs { pc = add64 s.regs.pc 4 } }
+
+-- Fetch, decode, and execute one instruction at `s.regs.pc`. Returns `none` on undefined encodings.
+unfoldable pub step : State → Option State
+step s = map (λ i. step_insn i s) (decode (read_u32 s.mem s.regs.pc))
+
+-- Execute `n` sequential fetch-decode-execute steps.
+unfoldable pub run : ℕ → State → Option State
+run zero s = some s
+run (suc n) s = bind (step s) (run n)

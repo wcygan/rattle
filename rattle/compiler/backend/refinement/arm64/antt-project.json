@@ -1,0 +1,20 @@
+{
+  "name": "RattleArm64",
+  "mounts": {
+    "Arm64": "../../../../../arm64-model/antt",
+    "RattleBehavior": "../behavior",
+    "RattleDenotation": "../../../../logic/semantics/denotation",
+    "RattleFunction": "../function",
+    "RattleIeee": "../../../../logic/semantics/ieee",
+    "RattleInstances": "../instances",
+    "RattleIntegers": "../../../../logic/semantics/integers",
+    "RattleLanguage": "../../../../logic/semantics/language",
+    "RattleLinuxInputs": "../../../../logic/linux/inputs",
+    "RattleMachine": "../../../../logic/semantics/machine",
+    "RattleMemory": "../../../../logic/semantics/memory",
+    "RattleTrees": "../../../../logic/semantics/trees",
+    "native": "../../../../antt/lib/native",
+    "std": "../../../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

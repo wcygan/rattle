@@ -1,0 +1,1224 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stage-1 Verified Expression Compiler to AArch64 (`Arm64.Semantics`).
+--
+-- Defines:
+--   1. Expression language `Expr` (`Const`, `Add`, `Sub`, `Mul`, `BitAnd`, `BitOr`, `BitXor`, `IfZero`).
+--   2. Reference 64-bit wrapping evaluator `eval : Expr → ℕ`.
+--   3. Stack-machine ARM64 compiler `compile_expr : Expr → List Insn` maintaining 16-byte SP
+--      alignment at every instruction and never touching Apple's reserved register `x18`.
+--   4. Universal well-formedness & Apple AAPCS64 safety theorems:
+--      - `compile_expr_abi_safe`: unconditionally for ALL `e : Expr`, every emitted instruction
+--        satisfies `uses_x18 ≡ false` (both `Arm64.Proofs.Invariants.uses_x18` and
+--        `RattleArm64.Instruction.uses_x18`) and `sp_safe ≡ true`.
+--      - `compile_expr_wf`: for ALL `e : Expr` within AArch64's ±1 MiB `CBZ` range
+--        (`length (compile_expr e) < 2 ^ 18`), every emitted instruction satisfies `InsnWf`,
+--        `uses_x18 ≡ false`, and `sp_safe ≡ true`.
+--   5. Universal compiler correctness theorem (`compile_expr_correct`):
+--      For ALL `e : Expr`, executing `compile_expr e` under `Arm64.Semantics.run` (full
+--      fetch-decode-execute from memory) leaves `X0 ≡ eval e % 2^64`, preserves `x18`,
+--      restores `sp` (16-byte aligned), advances `pc` to `base + 4 * length (compile_expr e)`,
+--      and preserves all memory outside the expression's stack frame (zero holes, zero axioms).
+
+from Arm64.Base use add64, and64, bits, eor64, mul64, orr64, sign_extend, slice, sub64, u5, u64
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Proofs.Invariants use sp_safe, uses_x18 as arm_uses_x18
+from Arm64.Proofs.StepLemmas use step_of_encoded
+from Arm64.Semantics use run, step, step_insn
+from Arm64.State use
+    Mem, PreservesX18, Regs, SP_OR_ZR, SpAligned16, State, X0, X1, X18, read_byte, read_gpr,
+    read_gpr_sp, read_u32, read_u64, write_gpr, write_gpr_sp, write_u64
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Instruction use uses_x18 as abi_uses_x18
+from RattleArm64.Memory use read_u64_congr, read_u64_write_u64_same, write_u64_outside
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, bind, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Expression language, reference evaluator, and ARM64 stack-machine compiler
+
+pub data Expr : Type 0 where
+  Const : ℕ → Expr
+  Add : Expr → Expr → Expr
+  Sub : Expr → Expr → Expr
+  Mul : Expr → Expr → Expr
+  BitAnd : Expr → Expr → Expr
+  BitOr : Expr → Expr → Expr
+  BitXor : Expr → Expr → Expr
+  IfZero : Expr → Expr → Expr → Expr
+
+unfoldable pub eval : Expr → ℕ
+eval (Expr.Const n) = u64 n
+eval (Expr.Add e1 e2) = add64 (eval e1) (eval e2)
+eval (Expr.Sub e1 e2) = sub64 (eval e1) (eval e2)
+eval (Expr.Mul e1 e2) = mul64 (eval e1) (eval e2)
+eval (Expr.BitAnd e1 e2) = and64 (eval e1) (eval e2)
+eval (Expr.BitOr e1 e2) = orr64 (eval e1) (eval e2)
+eval (Expr.BitXor e1 e2) = eor64 (eval e1) (eval e2)
+eval (Expr.IfZero c t f) = cond (eqb (eval c) 0) (eval t) (eval f)
+
+-- Maximum number of 16-byte stack slots required to evaluate `e`.
+unfoldable pub stack_depth : Expr → ℕ
+stack_depth (Expr.Const _) = 0
+stack_depth (Expr.Add e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.Sub e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.Mul e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.BitAnd e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.BitOr e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.BitXor e1 e2) = max (stack_depth e1) (1 + stack_depth e2)
+stack_depth (Expr.IfZero c t f) = max (stack_depth c) (max (stack_depth t) (stack_depth f))
+
+-- Materialize any 64-bit constant `u64 n` into `X0` via `MOVZ` + 3×`MOVK`.
+abbrev pub compile_const : ℕ → List Insn
+compile_const n = [
+  Insn.Movz X0 (slice n 0 16) 0,
+  Insn.Movk X0 (slice n 16 16) 1,
+  Insn.Movk X0 (slice n 32 16) 2,
+  Insn.Movk X0 (slice n 48 16) 3,
+]
+
+-- Compile a binary operator using a 16-byte-aligned stack slot to preserve `eval e1`.
+abbrev pub compile_binop : Insn → List Insn → List Insn → List Insn
+compile_binop op c1 c2 =
+    c1
+    ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]
+    ++ c2
+    ++ [ Insn.Ldr64 X1 SP_OR_ZR 0, Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false, op ]
+
+unfoldable pub compile_expr : Expr → List Insn
+compile_expr (Expr.Const n) = compile_const n
+compile_expr (Expr.Add e1 e2) =
+    compile_binop (Insn.AddReg X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.Sub e1 e2) =
+    compile_binop (Insn.SubReg X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.Mul e1 e2) =
+    compile_binop (Insn.Mul X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.BitAnd e1 e2) =
+    compile_binop (Insn.AndReg X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.BitOr e1 e2) =
+    compile_binop (Insn.OrrReg X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.BitXor e1 e2) =
+    compile_binop (Insn.EorReg X0 X1 X0) (compile_expr e1) (compile_expr e2)
+compile_expr (Expr.IfZero c t f) =
+    let cc = compile_expr c in
+    let ct = compile_expr t in
+    let cf = compile_expr f in
+    cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct
+
+-- ## Evaluation range bound (`eval e < 2^64`)
+
+and64_lt : (a b : ℕ) → and64 a b < 2 ^ 64
+unfolding and64 u64
+and64_lt a b = omega (bit_and-le_left (a % 2 ^ 64) (b % 2 ^ 64))
+
+orr64_lt : (a b : ℕ) → orr64 a b < 2 ^ 64
+unfolding orr64 u64
+orr64_lt a b = bit_or-lt-two-pow 64 (a % 2 ^ 64) (b % 2 ^ 64) omega omega
+
+eor64_lt : (a b : ℕ) → eor64 a b < 2 ^ 64
+unfolding eor64 u64
+eor64_lt a b = bit_xor-lt-two-pow 64 (a % 2 ^ 64) (b % 2 ^ 64) omega omega
+
+pub eval_lt_u64 : (e : Expr) → eval e < 2 ^ 64
+unfolding eval u64 add64 sub64 mul64
+eval_lt_u64 (Expr.Const n) = omega
+eval_lt_u64 (Expr.Add e1 e2) = omega
+eval_lt_u64 (Expr.Sub e1 e2) = omega
+eval_lt_u64 (Expr.Mul e1 e2) = omega
+eval_lt_u64 (Expr.BitAnd e1 e2) = and64_lt (eval e1) (eval e2)
+eval_lt_u64 (Expr.BitOr e1 e2) = orr64_lt (eval e1) (eval e2)
+eval_lt_u64 (Expr.BitXor e1 e2) = eor64_lt (eval e1) (eval e2)
+eval_lt_u64 (Expr.IfZero c t f) = go (eqb (eval c) 0) (eval_lt_u64 t) (eval_lt_u64 f)
+  where
+    go : (b : Bool) → eval t < 2 ^ 64 → eval f < 2 ^ 64 → cond b (eval t) (eval f) < 2 ^ 64
+    go true ht _ = ht
+    go false _ hf = hf
+
+-- ## Universal instruction well-formedness & Apple AAPCS64 safety (`compile_expr_wf`)
+
+pub data AllInsn (P : Insn → Type 0) : List Insn → Type 0 where
+  all_nil : AllInsn P []
+  all_cons : {i : Insn} {rest : List Insn} → P i → AllInsn P rest → AllInsn P (i ∷ rest)
+
+pub all_append : {P : Insn → Type 0} {xs ys : List Insn}
+    → AllInsn P xs → AllInsn P ys → AllInsn P (xs ++ ys)
+all_append all_nil q = q
+all_append (all_cons p ps) q = all_cons p (all_append ps q)
+
+abbrev pub InsnAbiSafe : Insn → Type 0
+InsnAbiSafe i = (arm_uses_x18 i ≡ false) × (abi_uses_x18 i ≡ false) × (sp_safe i ≡ true)
+
+abbrev pub InsnSafe : Insn → Type 0
+InsnSafe i = InsnWf i × InsnAbiSafe i
+
+-- Unconditional Apple AAPCS64 ABI safety (`uses_x18 ≡ false`, `sp_safe ≡ true`) for ALL `e : Expr`.
+pub compile_expr_abi_safe : (e : Expr) → AllInsn InsnAbiSafe (compile_expr e)
+unfolding compile_expr arm_uses_x18 sp_safe u5
+compile_expr_abi_safe (Expr.Const n) =
+    all_cons (refl, refl, refl)
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.Add e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.Sub e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.Mul e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.BitAnd e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.BitOr e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.BitXor e1 e2) =
+    all_append
+      (all_append
+        (all_append (compile_expr_abi_safe e1)
+          (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+        (compile_expr_abi_safe e2))
+      (all_cons (refl, refl, refl)
+        (all_cons (refl, refl, refl) (all_cons (refl, refl, refl) all_nil)))
+compile_expr_abi_safe (Expr.IfZero c t f) =
+    all_append
+      (all_append
+        (all_append
+          (all_append (compile_expr_abi_safe c) (all_cons (refl, refl, refl) all_nil))
+          (compile_expr_abi_safe f))
+        (all_cons (refl, refl, refl) all_nil))
+      (compile_expr_abi_safe t)
+
+length_binop : (op : Insn) (c1 c2 : List Insn)
+    → length (compile_binop op c1 c2) ≡ length c1 + 2 + length c2 + 3
+length_binop op c1 c2 =
+    length-append (c1 ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ] ++ c2)
+      [ Insn.Ldr64 X1 SP_OR_ZR 0, Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false, op ]
+    ∙ ap (λ x. x + 3)
+        (length-append (c1 ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]) c2
+         ∙ ap (λ x. x + length c2)
+             (length-append c1 [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]))
+
+length_ifzero : (c t f : Expr)
+    → length (compile_expr (Expr.IfZero c t f))
+      ≡ length (compile_expr c) + 1 + length (compile_expr f) + 1 + length (compile_expr t)
+unfolding compile_expr
+length_ifzero c t f =
+    let cc = compile_expr c in
+    let ct = compile_expr t in
+    let cf = compile_expr f in
+    length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ]) ct
+    ∙ ap (λ x. x + length ct)
+        (length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf) [ Insn.B (length ct + 1) ]
+         ∙ ap (λ x. x + 1)
+             (length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ]) cf
+              ∙ ap (λ x. x + length cf) (length-append cc [ Insn.Cbz X0 (length cf + 2) ])))
+
+slice16_lt : (n lo : ℕ) → slice n lo 16 < 2 ^ 16
+unfolding slice
+slice16_lt n lo = omega
+
+binop_wf_helper : (op : Insn) (e1 e2 : Expr)
+    → InsnSafe op
+    → AllInsn InsnSafe (compile_expr e1)
+    → AllInsn InsnSafe (compile_expr e2)
+    → AllInsn InsnSafe (compile_binop op (compile_expr e1) (compile_expr e2))
+unfolding arm_uses_x18 sp_safe u5
+binop_wf_helper op e1 e2 hop h1 h2 =
+    all_append
+      (all_append
+        (all_append h1
+          (all_cons ((omega, omega, omega), (refl, refl, refl))
+            (all_cons ((omega, omega, omega), (refl, refl, refl)) all_nil)))
+        h2)
+      (all_cons ((omega, omega, omega), (refl, refl, refl))
+        (all_cons ((omega, omega, omega), (refl, refl, refl)) (all_cons hop all_nil)))
+
+-- Universal well-formedness & Apple AAPCS64 safety theorem for ALL `e : Expr` within ±1 MiB `CBZ` range.
+pub compile_expr_wf : (e : Expr) → length (compile_expr e) < 2 ^ 18 → AllInsn InsnSafe (compile_expr e)
+unfolding compile_expr arm_uses_x18 sp_safe u5
+compile_expr_wf (Expr.Const n) _ =
+    all_cons ((omega, slice16_lt n 0, omega), (refl, refl, refl))
+      (all_cons ((omega, slice16_lt n 16, omega), (refl, refl, refl))
+        (all_cons ((omega, slice16_lt n 32, omega), (refl, refl, refl))
+          (all_cons ((omega, slice16_lt n 48, omega), (refl, refl, refl)) all_nil)))
+compile_expr_wf (Expr.Add e1 e2) hlen =
+    let hl = length_binop (Insn.AddReg X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.AddReg X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.Sub e1 e2) hlen =
+    let hl = length_binop (Insn.SubReg X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.SubReg X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.Mul e1 e2) hlen =
+    let hl = length_binop (Insn.Mul X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.Mul X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.BitAnd e1 e2) hlen =
+    let hl = length_binop (Insn.AndReg X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.AndReg X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.BitOr e1 e2) hlen =
+    let hl = length_binop (Insn.OrrReg X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.OrrReg X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.BitXor e1 e2) hlen =
+    let hl = length_binop (Insn.EorReg X0 X1 X0) (compile_expr e1) (compile_expr e2) in
+    binop_wf_helper (Insn.EorReg X0 X1 X0) e1 e2 ((omega, omega, omega), (refl, refl, refl))
+      (compile_expr_wf e1 (omega (hl, hlen))) (compile_expr_wf e2 (omega (hl, hlen)))
+compile_expr_wf (Expr.IfZero c t f) hlen =
+    let hl : length (compile_expr c ++ [ Insn.Cbz X0 (length (compile_expr f) + 2) ]
+          ++ compile_expr f ++ [ Insn.B (length (compile_expr t) + 1) ] ++ compile_expr t)
+        ≡ length (compile_expr c) + 1 + length (compile_expr f) + 1 + length (compile_expr t) =
+      length_ifzero c t f in
+    all_append
+      (all_append
+        (all_append
+          (all_append (compile_expr_wf c (omega (hl, hlen)))
+            (all_cons ((omega, omega (hl, hlen)), (refl, refl, refl)) all_nil))
+          (compile_expr_wf f (omega (hl, hlen))))
+        (all_cons (omega (hl, hlen), (refl, refl, refl)) all_nil))
+      (compile_expr_wf t (omega (hl, hlen)))
+
+-- ## Code-in-memory & `Arm64.Semantics.run` composition lemmas
+
+pub record CodeAt (mem : Mem) (base : ℕ) (code : List Insn) : Type 0 where
+  pub at : (k : ℕ) (i : Insn) → get_elem? code k ≡ some i → read_u32 mem (base + 4 * k) ≡ encode i
+
+get_elem?-append-left : {A : Type 0} (xs ys : List A) (k : ℕ)
+    → k < length xs
+    → get_elem? (xs ++ ys) k ≡ get_elem? xs k
+get_elem?-append-left [] ys k hk = absurd omega
+get_elem?-append-left (x ∷ xs) ys zero hk = refl
+get_elem?-append-left (x ∷ xs) ys (suc k) hk = get_elem?-append-left xs ys k omega
+
+get_elem?-append-right : {A : Type 0} (xs ys : List A) (k : ℕ)
+    → get_elem? (xs ++ ys) (length xs + k) ≡ get_elem? ys k
+get_elem?-append-right [] ys k = ap (get_elem? ys) omega
+get_elem?-append-right (x ∷ xs) ys k =
+    let eq : suc (length xs) + k ≡ suc (length xs + k) = omega in
+    ap (get_elem? (x ∷ (xs ++ ys))) eq ∙ get_elem?-append-right xs ys k
+
+get_elem?-lt : {A : Type 0} (xs : List A) (k : ℕ) (a : A)
+    → get_elem? xs k ≡ some a → k < length xs
+get_elem?-lt [] k a h = absurd (grind h)
+get_elem?-lt (x ∷ xs) zero a h = omega
+get_elem?-lt (x ∷ xs) (suc k) a h = omega (get_elem?-lt xs k a h)
+
+code_at_left : {mem : Mem} {base : ℕ} {xs ys : List Insn}
+    → CodeAt mem base (xs ++ ys) → CodeAt mem base xs
+code_at_left {xs} {ys} h = record {
+  at = λ k i hk.
+      let klt = get_elem?-lt xs k i hk in
+      h.at k i (get_elem?-append-left xs ys k klt ∙ hk);
+}
+
+code_at_right : {mem : Mem} {base : ℕ} {xs ys : List Insn}
+    → CodeAt mem base (xs ++ ys) → CodeAt mem (base + 4 * length xs) ys
+code_at_right {mem} {base} {xs} {ys} h = record {
+  at = λ k i hk.
+      let eq : base + 4 * (length xs + k) ≡ base + 4 * length xs + 4 * k = omega in
+      subst (λ a. read_u32 mem a ≡ encode i) eq
+        (h.at (length xs + k) i (get_elem?-append-right xs ys k ∙ hk));
+}
+
+code_at_0 : {mem : Mem} {base : ℕ} {code : List Insn} {i : Insn}
+    → CodeAt mem base code → get_elem? code 0 ≡ some i → read_u32 mem base ≡ encode i
+code_at_0 {mem} {base} {i = i} h hk =
+    let eq : base + 4 * 0 ≡ base = omega in
+    subst (λ a. read_u32 mem a ≡ encode i) eq (h.at 0 i hk)
+
+code_at_1 : {mem : Mem} {base : ℕ} {code : List Insn} {i : Insn}
+    → CodeAt mem base code → get_elem? code 1 ≡ some i → read_u32 mem (base + 4) ≡ encode i
+code_at_1 {mem} {base} {i = i} h hk =
+    let eq : base + 4 * 1 ≡ base + 4 = omega in
+    subst (λ a. read_u32 mem a ≡ encode i) eq (h.at 1 i hk)
+
+code_at_2 : {mem : Mem} {base : ℕ} {code : List Insn} {i : Insn}
+    → CodeAt mem base code → get_elem? code 2 ≡ some i → read_u32 mem (base + 8) ≡ encode i
+code_at_2 {mem} {base} {i = i} h hk =
+    let eq : base + 4 * 2 ≡ base + 8 = omega in
+    subst (λ a. read_u32 mem a ≡ encode i) eq (h.at 2 i hk)
+
+code_at_3 : {mem : Mem} {base : ℕ} {code : List Insn} {i : Insn}
+    → CodeAt mem base code → get_elem? code 3 ≡ some i → read_u32 mem (base + 12) ≡ encode i
+code_at_3 {mem} {base} {i = i} h hk =
+    let eq : base + 4 * 3 ≡ base + 12 = omega in
+    subst (λ a. read_u32 mem a ≡ encode i) eq (h.at 3 i hk)
+
+read_u32_congr : (m1 m2 : Mem) (a : ℕ)
+    → a + 4 < 2 ^ 64
+    → ((i : ℕ) → i < 4 → m1 (a + i) ≡ m2 (a + i))
+    → read_u32 m1 a ≡ read_u32 m2 a
+unfolding read_u32 read_byte
+read_u32_congr m1 m2 a ha h =
+    let at_k : (k : ℕ) → k < 4 → m1 (u64 (add64 a k)) ≡ m2 (u64 (add64 a k)) =
+      λ k hk.
+        let eqk : u64 (add64 a k) ≡ a + k = unfold add64 u64 in omega (ha, hk) in
+        subst⁻¹ (λ p. m1 p ≡ m2 p) eqk (h k hk) in
+    let eq0 : u64 a ≡ a = unfold u64 in omega ha in
+    let a0 : a + 0 ≡ a = omega in
+    let e0 : m1 (u64 a) ≡ m2 (u64 a) =
+      subst⁻¹ (λ p. m1 p ≡ m2 p) eq0 (subst (λ p. m1 p ≡ m2 p) a0 (h 0 omega)) in
+    let e1 = at_k 1 omega in
+    let e2 = at_k 2 omega in
+    let e3 = at_k 3 omega in
+    rw (e0, e1, e2, e3) refl
+
+code_at_congr : {m1 m2 : Mem} {base : ℕ} {code : List Insn}
+    → CodeAt m1 base code
+    → base + 4 * length code < 2 ^ 64
+    → ((a : ℕ) → base ≤ a → a < base + 4 * length code → m2 a ≡ m1 a)
+    → CodeAt m2 base code
+code_at_congr {m1} {m2} {base} {code} hc hbound hmem = record {
+  at = λ k i hk.
+      let klt = get_elem?-lt code k i hk in
+      read_u32_congr m2 m1 (base + 4 * k) (omega (klt, hbound))
+        (λ j hj. hmem (base + 4 * k + j) omega (omega (klt, hj)))
+      ∙ hc.at k i hk;
+}
+
+run_one : {i : Insn} {s : State}
+    → InsnWf i
+    → read_u32 s.mem s.regs.pc ≡ encode i
+    → run 1 s ≡ some (step_insn i s)
+unfolding run bind
+run_one {i} {s} wf hfetch = rw (step_of_encoded i s wf hfetch) refl
+
+run_add : {s s1 s2 : State} (n1 n2 : ℕ)
+    → run n1 s ≡ some s1
+    → run n2 s1 ≡ some s2
+    → run (n1 + n2) s ≡ some s2
+unfolding run bind
+run_add {s} {s1} {s2} zero n2 h1 h2 =
+    let eq_s : s ≡ s1 = some-injective s s1 h1 in
+    let eq_n : 0 + n2 ≡ n2 = omega in
+    subst⁻¹ (λ n. run n s ≡ some s2) eq_n (subst⁻¹ (λ st. run n2 st ≡ some s2) eq_s h2)
+run_add {s} {s1} {s2} (suc n1) n2 h1 h2 =
+    let eq_n : suc n1 + n2 ≡ suc (n1 + n2) = omega in
+    subst⁻¹ (λ n. run n s ≡ some s2) eq_n
+      (go (step s) refl h1 λ s_mid hrest. run_add n1 n2 hrest h2)
+  where
+    go : (os : Option State)
+        → step s ≡ os
+        → bind os (run n1) ≡ some s1
+        → ((s_mid : State) → run n1 s_mid ≡ some s1 → run (n1 + n2) s_mid ≡ some s2)
+        → bind (step s) (run (n1 + n2)) ≡ some s2
+    go none hstep hbad _ = absurd (grind hbad)
+    go (some s_mid) hstep hrest ih = rw hstep (ih s_mid hrest)
+
+-- ## Instruction-block execution lemmas
+
+-- Constant materialization: `MOVZ` + 3×`MOVK` computes `u64 n` in `X0` in 4 steps.
+const_word_reconstruct : (n : ℕ)
+    → let w0 = u64 (bits 16 (slice n 0 16) * 2 ^ 0) in
+      let w1 = u64 (w0 % 2 ^ 16 + bits 16 (slice n 16 16) * 2 ^ 16 + w0 / 2 ^ 32 * 2 ^ 32) in
+      let w2 = u64 (w1 % 2 ^ 32 + bits 16 (slice n 32 16) * 2 ^ 32 + w1 / 2 ^ 48 * 2 ^ 48) in
+      let w3 = u64 (w2 % 2 ^ 48 + bits 16 (slice n 48 16) * 2 ^ 48 + w2 / 2 ^ 64 * 2 ^ 64) in
+      w3 ≡ u64 n
+unfolding slice bits u64
+const_word_reconstruct n = omega
+
+const_4_steps_effect : (r : Regs) (mem : Mem) (n base : ℕ)
+    → r.pc ≡ base
+    → base + 16 < 2 ^ 64
+    → let s0 : State = record { regs = r; mem = mem } in
+      let s1 = step_insn (Insn.Movz X0 (slice n 0 16) 0) s0 in
+      let s2 = step_insn (Insn.Movk X0 (slice n 16 16) 1) s1 in
+      let s3 = step_insn (Insn.Movk X0 (slice n 32 16) 2) s2 in
+      let s4 = step_insn (Insn.Movk X0 (slice n 48 16) 3) s3 in
+      (s1.regs.pc ≡ base + 4)
+      × (s2.regs.pc ≡ base + 8)
+      × (s3.regs.pc ≡ base + 12)
+      × (s4.regs.pc ≡ base + 16)
+      × (read_gpr s4.regs X0 ≡ u64 n)
+      × (s4.regs.sp ≡ r.sp)
+      × (read_gpr s4.regs X18 ≡ read_gpr r X18)
+      × (s1.mem ≡ mem)
+      × (s2.mem ≡ mem)
+      × (s3.mem ≡ mem)
+      × (s4.mem ≡ mem)
+unfolding step_insn read_gpr write_gpr add64 bits slice u5 u64
+const_4_steps_effect r mem n base hpc hroom =
+    (rw hpc (omega hroom), rw hpc (omega hroom), rw hpc (omega hroom), rw hpc (omega hroom),
+      omega, refl, grind, refl, refl, refl, refl)
+
+-- Push `X0` onto 16-byte stack frame: `SubImm SP SP 16 false`, `Str64 X0 SP 0` (2 steps).
+push_2_steps_effect : (r : Regs) (mem : Mem) (base v : ℕ)
+    → r.pc ≡ base
+    → base + 8 < 2 ^ 64
+    → 16 ≤ r.sp
+    → r.sp < 2 ^ 64
+    → read_gpr r X0 ≡ v
+    → let s0 : State = record { regs = r; mem = mem } in
+      let s1 = step_insn (Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false) s0 in
+      let s2 = step_insn (Insn.Str64 X0 SP_OR_ZR 0) s1 in
+      (s1.regs.pc ≡ base + 4)
+      × (s2.regs.pc ≡ base + 8)
+      × (s2.regs.sp ≡ r.sp - 16)
+      × (read_gpr s2.regs X18 ≡ read_gpr r X18)
+      × (s1.mem ≡ mem)
+      × (s2.mem ≡ write_u64 mem (r.sp - 16) v)
+unfolding step_insn read_gpr_sp write_gpr_sp read_gpr sub64 add64 bits u5 u64
+push_2_steps_effect r mem base v hpc hroom hlo hhi hv =
+    (rw hpc (omega hroom), rw hpc (omega hroom), omega, refl, refl,
+      ap₂ (write_u64 mem) omega hv)
+
+-- Pop saved operand into `X1` and restore `SP`: `Ldr64 X1 SP 0`, `AddImm SP SP 16 false` (2 steps).
+pop_2_steps_effect : (r : Regs) (mem : Mem) (base sp0 v1 : ℕ)
+    → r.pc ≡ base
+    → base + 8 < 2 ^ 64
+    → 16 ≤ sp0
+    → sp0 < 2 ^ 64
+    → r.sp ≡ sp0 - 16
+    → read_u64 mem (sp0 - 16) ≡ u64 v1
+    → let s0 : State = record { regs = r; mem = mem } in
+      let s1 = step_insn (Insn.Ldr64 X1 SP_OR_ZR 0) s0 in
+      let s2 = step_insn (Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false) s1 in
+      (s1.regs.pc ≡ base + 4)
+      × (s2.regs.pc ≡ base + 8)
+      × (s2.regs.sp ≡ sp0)
+      × (read_gpr s2.regs X0 ≡ read_gpr r X0)
+      × (read_gpr s2.regs X1 ≡ u64 v1)
+      × (read_gpr s2.regs X18 ≡ read_gpr r X18)
+      × (s1.mem ≡ mem)
+      × (s2.mem ≡ mem)
+unfolding step_insn read_gpr_sp write_gpr_sp read_gpr write_gpr add64 bits u5 u64
+pop_2_steps_effect r mem base sp0 v1 hpc hroom hlo hhi hsp hread =
+    let haddr : (r.sp % 2 ^ 64 + 0) % 2 ^ 64 ≡ sp0 - 16 = rw hsp omega in
+    let hx1 : read_u64 mem ((r.sp % 2 ^ 64 + 0) % 2 ^ 64) % 2 ^ 64 % 2 ^ 64 ≡ v1 % 2 ^ 64 =
+      ap (λ x. x % 2 ^ 64 % 2 ^ 64) (ap (read_u64 mem) haddr ∙ hread) ∙ omega in
+    (rw hpc (omega hroom), rw hpc (omega hroom), rw hsp omega, grind, hx1, grind, refl, refl)
+
+-- Single-instruction specification for ALU binary ops (`AddReg`, `SubReg`, `Mul`, `AndReg`, `OrrReg`, `EorReg`).
+record BinOpSpec (op : Insn) (sem : ℕ → ℕ → ℕ) : Type 0 where
+  wf : InsnWf op
+  pc_ok : (r : Regs) (m : Mem) (base : ℕ)
+      → r.pc ≡ base → base + 4 < 2 ^ 64
+      → (step_insn op (record { regs = r; mem = m })).regs.pc ≡ base + 4
+  x0_ok : (r : Regs) (m : Mem) (v1 v0 : ℕ)
+      → read_gpr r X1 ≡ v1 → read_gpr r X0 ≡ v0
+      → read_gpr (step_insn op (record { regs = r; mem = m })).regs X0 ≡ sem v1 v0
+  sp_ok : (r : Regs) (m : Mem) → (step_insn op (record { regs = r; mem = m })).regs.sp ≡ r.sp
+  x18_ok : (r : Regs) (m : Mem)
+      → read_gpr (step_insn op (record { regs = r; mem = m })).regs X18 ≡ read_gpr r X18
+  mem_ok : (r : Regs) (m : Mem) → (step_insn op (record { regs = r; mem = m })).mem ≡ m
+
+add_spec : BinOpSpec (Insn.AddReg X0 X1 X0) add64
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+add_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0. grind;
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+sub_spec : BinOpSpec (Insn.SubReg X0 X1 X0) sub64
+unfolding step_insn read_gpr write_gpr add64 sub64 u5 u64
+sub_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0. grind;
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+mul_spec : BinOpSpec (Insn.Mul X0 X1 X0) mul64
+unfolding step_insn read_gpr write_gpr add64 mul64 u5 u64
+mul_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0. grind;
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+and_spec : BinOpSpec (Insn.AndReg X0 X1 X0) and64
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+and_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0.
+      rw (h1, h0) (omega (and64_lt v1 v0));
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+orr_spec : BinOpSpec (Insn.OrrReg X0 X1 X0) orr64
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+orr_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0.
+      rw (h1, h0) (omega (orr64_lt v1 v0));
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+eor_spec : BinOpSpec (Insn.EorReg X0 X1 X0) eor64
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+eor_spec = record {
+  wf = (omega, omega, omega);
+  pc_ok = λ r m base hpc hr. rw hpc (omega hr);
+  x0_ok = λ r m v1 v0 h1 h0.
+      rw (h1, h0) (omega (eor64_lt v1 v0));
+  sp_ok = λ r m. refl;
+  x18_ok = λ r m. grind;
+  mem_ok = λ r m. refl;
+}
+
+cbz_taken_pc : (r : Regs) (m : Mem) (base off : ℕ)
+    → r.pc ≡ base
+    → read_gpr r X0 ≡ 0
+    → off < 2 ^ 18
+    → base + 4 * off < 2 ^ 64
+    → (step_insn (Insn.Cbz X0 off) (record { regs = r; mem = m })).regs.pc ≡ base + 4 * off
+unfolding step_insn sign_extend add64 u64
+cbz_taken_pc r m base off hpc hx0 hoff hroom = grind
+
+cbz_not_taken_pc : (r : Regs) (m : Mem) (base off v : ℕ)
+    → r.pc ≡ base
+    → read_gpr r X0 ≡ v
+    → eqb v 0 ≡ false
+    → base + 4 < 2 ^ 64
+    → (step_insn (Insn.Cbz X0 off) (record { regs = r; mem = m })).regs.pc ≡ base + 4
+unfolding step_insn add64 u64
+cbz_not_taken_pc r m base off v hpc hx0 hne hroom = grind
+
+b_forward_pc : (r : Regs) (m : Mem) (base off : ℕ)
+    → r.pc ≡ base
+    → off < 2 ^ 25
+    → base + 4 * off < 2 ^ 64
+    → (step_insn (Insn.B off) (record { regs = r; mem = m })).regs.pc ≡ base + 4 * off
+unfolding step_insn sign_extend add64 u64
+b_forward_pc r m base off hpc hoff hroom = grind
+
+cbz_preserves_sp : (rt off : ℕ) (s : State) → (step_insn (Insn.Cbz rt off) s).regs.sp ≡ s.regs.sp
+unfolding step_insn
+cbz_preserves_sp rt off s = refl
+
+cbz_preserves_gpr : (rt off reg : ℕ) (s : State)
+    → read_gpr (step_insn (Insn.Cbz rt off) s).regs reg ≡ read_gpr s.regs reg
+unfolding step_insn read_gpr
+cbz_preserves_gpr rt off reg s = refl
+
+cbz_preserves_mem : (rt off : ℕ) (s : State) → (step_insn (Insn.Cbz rt off) s).mem ≡ s.mem
+unfolding step_insn
+cbz_preserves_mem rt off s = refl
+
+b_preserves_sp : (off : ℕ) (s : State) → (step_insn (Insn.B off) s).regs.sp ≡ s.regs.sp
+unfolding step_insn
+b_preserves_sp off s = refl
+
+b_preserves_gpr : (off reg : ℕ) (s : State)
+    → read_gpr (step_insn (Insn.B off) s).regs reg ≡ read_gpr s.regs reg
+unfolding step_insn read_gpr
+b_preserves_gpr off reg s = refl
+
+b_preserves_mem : (off : ℕ) (s : State) → (step_insn (Insn.B off) s).mem ≡ s.mem
+unfolding step_insn
+b_preserves_mem off s = refl
+
+-- ## Universal compiler correctness theorem (`compile_expr_correct`)
+
+-- Result bundle for evaluating `compile_expr e` starting from state `s` at `base`.
+pub record EvalResult (e : Expr) (s : State) (base : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub final : State
+  pub ran : run steps s ≡ some final
+  pub x0_val : read_gpr final.regs X0 ≡ eval e % 2 ^ 64
+  pub pc_end : final.regs.pc ≡ base + 4 * length (compile_expr e)
+  pub sp_same : final.regs.sp ≡ s.regs.sp
+  pub sp_aligned : SpAligned16 final
+  pub x18_same : PreservesX18 s final
+  pub mem_outside : (a : ℕ)
+      → a < 2 ^ 64
+      → (a < s.regs.sp - stack_depth e * 16) ⊎ (s.regs.sp ≤ a)
+      → final.mem a ≡ s.mem a
+
+-- Generic binary-operator correctness combinator (used for all 6 binary operators).
+binop_correct :
+    (e1 e2 : Expr) (op : Insn) (sem : ℕ → ℕ → ℕ) (spec : BinOpSpec op sem)
+    (e_whole : Expr)
+    → compile_expr e_whole ≡ compile_binop op (compile_expr e1) (compile_expr e2)
+    → eval e_whole ≡ sem (eval e1) (eval e2)
+    → stack_depth e_whole ≡ max (stack_depth e1) (1 + stack_depth e2)
+    → ((s : State) (base : ℕ)
+        → CodeAt s.mem base (compile_expr e1)
+        → length (compile_expr e1) < 2 ^ 18
+        → s.regs.pc ≡ base
+        → SpAligned16 s
+        → stack_depth e1 * 16 ≤ s.regs.sp
+        → s.regs.sp < 2 ^ 64
+        → base + 4 * length (compile_expr e1) < 2 ^ 64
+        → (base + 4 * length (compile_expr e1) ≤ s.regs.sp - stack_depth e1 * 16)
+          ⊎ (s.regs.sp ≤ base)
+        → EvalResult e1 s base)
+    → ((s : State) (base : ℕ)
+        → CodeAt s.mem base (compile_expr e2)
+        → length (compile_expr e2) < 2 ^ 18
+        → s.regs.pc ≡ base
+        → SpAligned16 s
+        → stack_depth e2 * 16 ≤ s.regs.sp
+        → s.regs.sp < 2 ^ 64
+        → base + 4 * length (compile_expr e2) < 2 ^ 64
+        → (base + 4 * length (compile_expr e2) ≤ s.regs.sp - stack_depth e2 * 16)
+          ⊎ (s.regs.sp ≤ base)
+        → EvalResult e2 s base)
+    → (s : State) (base : ℕ)
+    → CodeAt s.mem base (compile_expr e_whole)
+    → length (compile_expr e_whole) < 2 ^ 18
+    → s.regs.pc ≡ base
+    → SpAligned16 s
+    → stack_depth e_whole * 16 ≤ s.regs.sp
+    → s.regs.sp < 2 ^ 64
+    → base + 4 * length (compile_expr e_whole) < 2 ^ 64
+    → (base + 4 * length (compile_expr e_whole) ≤ s.regs.sp - stack_depth e_whole * 16)
+      ⊎ (s.regs.sp ≤ base)
+    → EvalResult e_whole s base
+binop_correct e1 e2 op sem spec e_whole hcomp heval hdepth ih1 ih2 s base hcode hlen hpc hsp hroom
+      hsplt hbase hdisj =
+    let c1 = compile_expr e1 in
+    let c2 = compile_expr e2 in
+    let hcode_b : CodeAt s.mem base (compile_binop op c1 c2) =
+      subst (CodeAt s.mem base) hcomp hcode in
+    let hlen_b : length (compile_binop op c1 c2) ≡ length c1 + 2 + length c2 + 3 =
+      length_binop op c1 c2 in
+    let hlen_eq : length (compile_expr e_whole) ≡ length c1 + 2 + length c2 + 3 =
+      ap length hcomp ∙ hlen_b in
+    let d_le1 : stack_depth e1 ≤ stack_depth e_whole = omega hdepth in
+    let d_le2 : 1 + stack_depth e2 ≤ stack_depth e_whole = omega hdepth in
+    let sp0 = s.regs.sp in
+    -- Step 1: Execute `compile_expr e1` at `base`.
+    let code_prefix = code_at_left hcode_b in
+    let code_c1_push = code_at_left code_prefix in
+    let code_c1 = code_at_left code_c1_push in
+    let r1 =
+      ih1 s base code_c1 (omega (hlen_eq, hlen)) hpc hsp (omega (d_le1, hroom)) hsplt
+        (omega (hlen_eq, hbase))
+        (elim hdisj [ inl h ↦ inl (omega (hlen_eq, d_le1, h)) | inr h ↦ inr h ]) in
+    let s1 = r1.final in
+    let base_push = base + 4 * length c1 in
+    let code_s1 : CodeAt s1.mem base (compile_binop op c1 c2) =
+      code_at_congr hcode_b (omega (hlen_b, hlen_eq, hbase))
+        (λ a alo ahi.
+          r1.mem_outside a (omega (ahi, hlen_b, hlen_eq, hbase))
+            (elim hdisj [
+              | inl h ↦ inl (omega (ahi, hlen_b, hlen_eq, d_le1, h))
+              | inr h ↦ inr (omega (alo, h))
+            ])) in
+    -- Step 2: Execute `SubImm SP SP 16 false` and `Str64 X0 SP 0` at `base_push`.
+    let code_push : CodeAt s1.mem base_push
+        [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ] =
+      code_at_right (code_at_left (code_at_left code_s1)) in
+    let s2a = step_insn (Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false) s1 in
+    let s2 = step_insn (Insn.Str64 X0 SP_OR_ZR 0) s2a in
+    let v1 = eval e1 in
+    let x0_is_v1 : read_gpr s1.regs X0 ≡ v1 = r1.x0_val ∙ omega (eval_lt_u64 e1) in
+    let (hpc2a, hpc2, hsp2, hx18_2, hmem2a, hmem2) =
+      push_2_steps_effect s1.regs s1.mem base_push v1 r1.pc_end (omega (hlen_eq, hbase))
+        (rw r1.sp_same (omega (d_le2, hroom))) (rw r1.sp_same hsplt) x0_is_v1 in
+    let run_2a : run 1 s1 ≡ some s2a =
+      run_one (omega, omega, omega)
+        (subst⁻¹ (λ p. read_u32 s1.mem p ≡ encode (Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false))
+          r1.pc_end (code_at_0 code_push refl)) in
+    let run_2b : run 1 s2a ≡ some s2 =
+      run_one (omega, omega, omega)
+        (subst⁻¹ (λ p. read_u32 s2a.mem p ≡ encode (Insn.Str64 X0 SP_OR_ZR 0)) hpc2a
+          (subst⁻¹ (λ m. read_u32 m (base_push + 4) ≡ encode (Insn.Str64 X0 SP_OR_ZR 0)) hmem2a
+            (code_at_1 code_push refl))) in
+    let run_push : run 2 s1 ≡ some s2 = run_add 1 1 run_2a run_2b in
+    let s2_sp_eq : s2.regs.sp ≡ sp0 - 16 = hsp2 ∙ ap (λ x. x - 16) r1.sp_same in
+    let s2_mem_eq : s2.mem ≡ write_u64 s1.mem (sp0 - 16) v1 =
+      hmem2 ∙ ap (λ x. write_u64 s1.mem (x - 16) v1) r1.sp_same in
+    let base_c2 = base_push + 8 in
+    let code_s2 : CodeAt s2.mem base (compile_binop op c1 c2) =
+      code_at_congr code_s1 (omega (hlen_b, hlen_eq, hbase))
+        (λ a alo ahi.
+          ap (λ m. m a) s2_mem_eq
+          ∙ write_u64_outside s1.mem (sp0 - 16) v1 a (omega hsplt) (omega (ahi, hlen_b, hlen_eq, hbase))
+              (elim hdisj [
+                | inl h ↦ inl (omega (ahi, hlen_b, hlen_eq, d_le2, hroom, h))
+                | inr h ↦ inr (omega (alo, h))
+              ])) in
+    -- Step 3: Execute `compile_expr e2` at `base_c2`.
+    let code_c2_raw = code_at_right (code_at_left code_s2) in
+    let base_c2_eq : base + 4 * length (c1 ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]) ≡ base_c2 =
+      ap (λ n. base + 4 * n)
+        (length-append c1 [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ])
+      ∙ omega in
+    let code_c2 : CodeAt s2.mem base_c2 c2 =
+      subst (λ b. CodeAt s2.mem b c2) base_c2_eq code_c2_raw in
+    let s2_sp_aligned : SpAligned16 s2 = rw s2_sp_eq (omega (hsp, d_le2, hroom)) in
+    let r2 =
+      ih2 s2 base_c2 code_c2 (omega (hlen_eq, hlen)) hpc2 s2_sp_aligned
+        (rw s2_sp_eq (omega (d_le2, hroom))) (rw s2_sp_eq (omega hsplt))
+        (omega (hlen_eq, hbase))
+        (elim hdisj [
+          | inl h ↦ inl (rw s2_sp_eq (omega (hlen_eq, d_le2, hroom, h)))
+          | inr h ↦ inr (rw s2_sp_eq (omega (d_le2, hroom, h)))
+        ]) in
+    let s3 = r2.final in
+    let base_pop = base_c2 + 4 * length c2 in
+    let code_s3 : CodeAt s3.mem base (compile_binop op c1 c2) =
+      code_at_congr code_s2 (omega (hlen_b, hlen_eq, hbase))
+        (λ a alo ahi.
+          r2.mem_outside a (omega (ahi, hlen_b, hlen_eq, hbase))
+            (elim hdisj [
+              | inl h ↦ inl (rw s2_sp_eq (omega (ahi, hlen_b, hlen_eq, d_le2, hroom, h)))
+              | inr h ↦ inr (rw s2_sp_eq (omega (alo, d_le2, hroom, h)))
+            ])) in
+    -- Step 4: Pop saved `v1` from `[sp0 - 16]` into `X1`, restore `SP` to `sp0`, execute `op`.
+    let code_pop_raw = code_at_right code_s3 in
+    let base_pop_eq : base + 4 * length (c1 ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ] ++ c2) ≡ base_pop =
+      ap (λ n. base + 4 * n)
+        (length-append (c1 ++ [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]) c2
+         ∙ ap (λ m. m + length c2)
+             (length-append c1 [ Insn.SubImm SP_OR_ZR SP_OR_ZR 16 false, Insn.Str64 X0 SP_OR_ZR 0 ]))
+      ∙ omega in
+    let code_pop : CodeAt s3.mem base_pop
+        [ Insn.Ldr64 X1 SP_OR_ZR 0, Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false, op ] =
+      subst
+        (λ b. CodeAt s3.mem b
+            [ Insn.Ldr64 X1 SP_OR_ZR 0, Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false, op ])
+        base_pop_eq code_pop_raw in
+    let s3_sp_eq : s3.regs.sp ≡ sp0 - 16 = r2.sp_same ∙ s2_sp_eq in
+    let s3_reads_v1 : read_u64 s3.mem (sp0 - 16) ≡ u64 v1 =
+      read_u64_congr s3.mem s2.mem (sp0 - 16) (omega hsplt)
+        (λ j hj.
+          r2.mem_outside (sp0 - 16 + j) (omega (hj, hsplt))
+            (inr (rw s2_sp_eq (omega (d_le2, hroom)))))
+      ∙ ap (λ m. read_u64 m (sp0 - 16)) s2_mem_eq
+      ∙ read_u64_write_u64_same s1.mem (sp0 - 16) v1 (omega hsplt) in
+    let s4a = step_insn (Insn.Ldr64 X1 SP_OR_ZR 0) s3 in
+    let s4 = step_insn (Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false) s4a in
+    let (hpc4a, hpc4, hsp4, hx0_4, hx1_4, hx18_4, hmem4a, hmem4) =
+      pop_2_steps_effect s3.regs s3.mem base_pop sp0 v1 r2.pc_end (omega (hlen_eq, hbase))
+        (omega (d_le2, hroom)) hsplt s3_sp_eq s3_reads_v1 in
+    let run_4a : run 1 s3 ≡ some s4a =
+      run_one (omega, omega, omega)
+        (subst⁻¹ (λ p. read_u32 s3.mem p ≡ encode (Insn.Ldr64 X1 SP_OR_ZR 0)) r2.pc_end
+          (code_at_0 code_pop refl)) in
+    let run_4b : run 1 s4a ≡ some s4 =
+      run_one (omega, omega, omega)
+        (subst⁻¹ (λ p. read_u32 s4a.mem p ≡ encode (Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false)) hpc4a
+          (subst⁻¹ (λ m. read_u32 m (base_pop + 4) ≡ encode (Insn.AddImm SP_OR_ZR SP_OR_ZR 16 false))
+            hmem4a (code_at_1 code_pop refl))) in
+    let run_pop : run 2 s3 ≡ some s4 = run_add 1 1 run_4a run_4b in
+    let s5 = step_insn op s4 in
+    let run_op : run 1 s4 ≡ some s5 =
+      run_one spec.wf
+        (subst⁻¹ (λ p. read_u32 s4.mem p ≡ encode op) hpc4
+          (subst⁻¹ (λ m. read_u32 m (base_pop + 8) ≡ encode op) hmem4
+            (code_at_2 code_pop refl))) in
+    let run_all : run (r1.steps + 2 + r2.steps + 2 + 1) s ≡ some s5 =
+      run_add (r1.steps + 2 + r2.steps + 2) 1
+        (run_add (r1.steps + 2 + r2.steps) 2
+          (run_add (r1.steps + 2) r2.steps (run_add r1.steps 2 r1.ran run_push) r2.ran)
+          run_pop)
+        run_op in
+    let x1_is_v1 : read_gpr s4.regs X1 ≡ eval e1 =
+      hx1_4 ∙ unfold u64 in omega (eval_lt_u64 e1) in
+    let x0_is_v2 : read_gpr s4.regs X0 ≡ eval e2 =
+      hx0_4 ∙ r2.x0_val ∙ omega (eval_lt_u64 e2) in
+    let x0_final : read_gpr s5.regs X0 ≡ eval e_whole % 2 ^ 64 =
+      spec.x0_ok s4.regs s4.mem (eval e1) (eval e2) x1_is_v1 x0_is_v2
+      ∙ sym heval
+      ∙ omega (eval_lt_u64 e_whole) in
+    let pc_final : s5.regs.pc ≡ base + 4 * length (compile_expr e_whole) =
+      spec.pc_ok s4.regs s4.mem (base_pop + 8) hpc4 (omega (hlen_eq, hbase))
+      ∙ omega hlen_eq in
+    let sp_final : s5.regs.sp ≡ sp0 = spec.sp_ok s4.regs s4.mem ∙ hsp4 in
+    let x18_final : read_gpr s5.regs X18 ≡ read_gpr s.regs X18 =
+      spec.x18_ok s4.regs s4.mem ∙ hx18_4 ∙ r2.x18_same ∙ hx18_2 ∙ r1.x18_same in
+    record {
+      steps = r1.steps + 2 + r2.steps + 2 + 1;
+      final = s5;
+      ran = run_all;
+      x0_val = x0_final;
+      pc_end = pc_final;
+      sp_same = sp_final;
+      sp_aligned = rw sp_final hsp;
+      x18_same = x18_final;
+      mem_outside = λ a ha hout.
+          let m54 : s5.mem a ≡ s3.mem a = ap (λ m. m a) (spec.mem_ok s4.regs s4.mem ∙ hmem4) in
+          let m32 : s3.mem a ≡ s2.mem a =
+            r2.mem_outside a ha
+              (elim hout [
+                | inl h ↦ inl (rw s2_sp_eq (omega (d_le2, hroom, h)))
+                | inr h ↦ inr (rw s2_sp_eq (omega (d_le2, hroom, h)))
+              ]) in
+          let m21 : s2.mem a ≡ s1.mem a =
+            ap (λ m. m a) s2_mem_eq
+            ∙ write_u64_outside s1.mem (sp0 - 16) v1 a (omega hsplt) ha
+                (elim hout [
+                  | inl h ↦ inl (omega (d_le2, hroom, h))
+                  | inr h ↦ inr (omega h)
+                ]) in
+          let m10 : s1.mem a ≡ s.mem a =
+            r1.mem_outside a ha
+              (elim hout [ | inl h ↦ inl (omega (d_le1, h)) | inr h ↦ inr h ]) in
+          m54 ∙ m32 ∙ m21 ∙ m10;
+    }
+
+-- Universal compiler correctness theorem for ALL `e : Expr`.
+pub compile_expr_correct : (e : Expr) (s : State) (base : ℕ)
+    → CodeAt s.mem base (compile_expr e)
+    → length (compile_expr e) < 2 ^ 18
+    → s.regs.pc ≡ base
+    → SpAligned16 s
+    → stack_depth e * 16 ≤ s.regs.sp
+    → s.regs.sp < 2 ^ 64
+    → base + 4 * length (compile_expr e) < 2 ^ 64
+    → (base + 4 * length (compile_expr e) ≤ s.regs.sp - stack_depth e * 16) ⊎ (s.regs.sp ≤ base)
+    → EvalResult e s base
+compile_expr_correct (Expr.Const n) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    let c0 : CodeAt s.mem base (compile_const n) = unfold compile_expr in hcode in
+    let s1 = step_insn (Insn.Movz X0 (slice n 0 16) 0) s in
+    let s2 = step_insn (Insn.Movk X0 (slice n 16 16) 1) s1 in
+    let s3 = step_insn (Insn.Movk X0 (slice n 32 16) 2) s2 in
+    let s4 = step_insn (Insn.Movk X0 (slice n 48 16) 3) s3 in
+    let hroom16 : base + 16 < 2 ^ 64 = unfold compile_expr in omega hbase in
+    let (hpc1, hpc2, hpc3, hpc4, hx0, hsp4, hx18, hm1, hm2, hm3, hm4) =
+      const_4_steps_effect s.regs s.mem n base hpc hroom16 in
+    let r1 : run 1 s ≡ some s1 =
+      run_one (omega, slice16_lt n 0, omega)
+        (subst⁻¹ (λ p. read_u32 s.mem p ≡ encode (Insn.Movz X0 (slice n 0 16) 0)) hpc
+          (code_at_0 c0 refl)) in
+    let r2 : run 1 s1 ≡ some s2 =
+      run_one (omega, slice16_lt n 16, omega)
+        (subst⁻¹ (λ p. read_u32 s1.mem p ≡ encode (Insn.Movk X0 (slice n 16 16) 1)) hpc1
+          (subst⁻¹ (λ m. read_u32 m (base + 4) ≡ encode (Insn.Movk X0 (slice n 16 16) 1)) hm1
+            (code_at_1 c0 refl))) in
+    let r3 : run 1 s2 ≡ some s3 =
+      run_one (omega, slice16_lt n 32, omega)
+        (subst⁻¹ (λ p. read_u32 s2.mem p ≡ encode (Insn.Movk X0 (slice n 32 16) 2)) hpc2
+          (subst⁻¹ (λ m. read_u32 m (base + 8) ≡ encode (Insn.Movk X0 (slice n 32 16) 2)) hm2
+            (code_at_2 c0 refl))) in
+    let r4 : run 1 s3 ≡ some s4 =
+      run_one (omega, slice16_lt n 48, omega)
+        (subst⁻¹ (λ p. read_u32 s3.mem p ≡ encode (Insn.Movk X0 (slice n 48 16) 3)) hpc3
+          (subst⁻¹ (λ m. read_u32 m (base + 12) ≡ encode (Insn.Movk X0 (slice n 48 16) 3)) hm3
+            (code_at_3 c0 refl))) in
+    record {
+      steps = 4;
+      final = s4;
+      ran = run_add 3 1 (run_add 2 1 (run_add 1 1 r1 r2) r3) r4;
+      x0_val = hx0 ∙ unfold eval u64 in omega;
+      pc_end = hpc4 ∙ unfold compile_expr in refl;
+      sp_same = hsp4;
+      sp_aligned = rw hsp4 hsp;
+      x18_same = hx18;
+      mem_outside = λ a _ _. ap (λ m. m a) hm4;
+    }
+compile_expr_correct (Expr.Add e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.AddReg X0 X1 X0) add64 add_spec (Expr.Add e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.Sub e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.SubReg X0 X1 X0) sub64 sub_spec (Expr.Sub e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.Mul e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.Mul X0 X1 X0) mul64 mul_spec (Expr.Mul e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.BitAnd e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.AndReg X0 X1 X0) and64 and_spec (Expr.BitAnd e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.BitOr e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.OrrReg X0 X1 X0) orr64 orr_spec (Expr.BitOr e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.BitXor e1 e2) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    binop_correct e1 e2 (Insn.EorReg X0 X1 X0) eor64 eor_spec (Expr.BitXor e1 e2)
+      (unfold compile_expr in refl) (unfold eval in refl) (unfold stack_depth in refl)
+      (compile_expr_correct e1) (compile_expr_correct e2) s base hcode hlen hpc hsp hroom hsplt
+      hbase hdisj
+compile_expr_correct (Expr.IfZero c t f) s base hcode hlen hpc hsp hroom hsplt hbase hdisj =
+    let cc = compile_expr c in
+    let ct = compile_expr t in
+    let cf = compile_expr f in
+    let hlen_eq : length (compile_expr (Expr.IfZero c t f))
+        ≡ length cc + 1 + length cf + 1 + length ct =
+      length_ifzero c t f in
+    let hcode_if : CodeAt s.mem base
+        (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct) =
+      unfold compile_expr in hcode in
+    let d_lec : stack_depth c ≤ stack_depth (Expr.IfZero c t f) = unfold stack_depth in omega in
+    let d_let : stack_depth t ≤ stack_depth (Expr.IfZero c t f) = unfold stack_depth in omega in
+    let d_lef : stack_depth f ≤ stack_depth (Expr.IfZero c t f) = unfold stack_depth in omega in
+    -- 1. Evaluate condition `c`.
+    let code_c = code_at_left (code_at_left (code_at_left (code_at_left hcode_if))) in
+    let rc =
+      compile_expr_correct c s base code_c (omega (hlen_eq, hlen)) hpc hsp
+        (omega (d_lec, hroom)) hsplt (omega (hlen_eq, hbase))
+        (elim hdisj [ inl h ↦ inl (omega (hlen_eq, d_lec, h)) | inr h ↦ inr h ]) in
+    let s1 = rc.final in
+    let code_s1 : CodeAt s1.mem base
+        (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct) =
+      code_at_congr hcode_if (omega (hlen_if, hlen_eq, hbase))
+        (λ a alo ahi.
+          rc.mem_outside a (omega (ahi, hlen_if, hlen_eq, hbase))
+            (elim hdisj [
+              | inl h ↦ inl (omega (ahi, hlen_if, hlen_eq, d_lec, h))
+              | inr h ↦ inr (omega (alo, h))
+            ])) in
+    let base_cbz = base + 4 * length cc in
+    let code_cbz : CodeAt s1.mem base_cbz [ Insn.Cbz X0 (length cf + 2) ] =
+      code_at_right (code_at_left (code_at_left (code_at_left code_s1))) in
+    let x0_c : read_gpr s1.regs X0 ≡ eval c = rc.x0_val ∙ omega (eval_lt_u64 c) in
+    let s2 = step_insn (Insn.Cbz X0 (length cf + 2)) s1 in
+    let run_cbz : run 1 s1 ≡ some s2 =
+      run_one (omega, omega (hlen_eq, hlen))
+        (subst⁻¹ (λ p. read_u32 s1.mem p ≡ encode (Insn.Cbz X0 (length cf + 2))) rc.pc_end
+          (code_at_0 code_cbz refl)) in
+    let s2_sp : s2.regs.sp ≡ s.regs.sp = cbz_preserves_sp X0 (length cf + 2) s1 ∙ rc.sp_same in
+    let s2_x18 : read_gpr s2.regs X18 ≡ read_gpr s.regs X18 =
+      cbz_preserves_gpr X0 (length cf + 2) X18 s1 ∙ rc.x18_same in
+    let s2_mem : s2.mem ≡ s1.mem = cbz_preserves_mem X0 (length cf + 2) s1 in
+    go (eqb (eval c) 0) refl rc s2_sp s2_x18 s2_mem run_cbz code_s1 x0_c
+      (compile_expr_correct t) (compile_expr_correct f)
+  where
+    cc : List Insn
+    cc = compile_expr c
+
+    ct : List Insn
+    ct = compile_expr t
+
+    cf : List Insn
+    cf = compile_expr f
+
+    hlen_eq : length (compile_expr (Expr.IfZero c t f))
+        ≡ length cc + 1 + length cf + 1 + length ct
+    hlen_eq = length_ifzero c t f
+
+    hlen_if : length (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct)
+        ≡ length cc + 1 + length cf + 1 + length ct
+    hlen_if = unfold compile_expr in length_ifzero c t f
+
+    d_lec : stack_depth c ≤ stack_depth (Expr.IfZero c t f)
+    d_lec = unfold stack_depth in omega
+
+    d_let : stack_depth t ≤ stack_depth (Expr.IfZero c t f)
+    d_let = unfold stack_depth in omega
+
+    d_lef : stack_depth f ≤ stack_depth (Expr.IfZero c t f)
+    d_lef = unfold stack_depth in omega
+
+    go : (is_zero : Bool) → eqb (eval c) 0 ≡ is_zero
+        → (rc : EvalResult c s base)
+        → let s1 = rc.final in
+          let s2 = step_insn (Insn.Cbz X0 (length cf + 2)) s1 in
+          s2.regs.sp ≡ s.regs.sp
+          → read_gpr s2.regs X18 ≡ read_gpr s.regs X18
+          → s2.mem ≡ s1.mem
+          → run 1 s1 ≡ some s2
+          → CodeAt s1.mem base
+              (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct)
+          → read_gpr s1.regs X0 ≡ eval c
+          → ((st : State) (b : ℕ)
+              → CodeAt st.mem b ct
+              → length ct < 2 ^ 18
+              → st.regs.pc ≡ b
+              → SpAligned16 st
+              → stack_depth t * 16 ≤ st.regs.sp
+              → st.regs.sp < 2 ^ 64
+              → b + 4 * length ct < 2 ^ 64
+              → (b + 4 * length ct ≤ st.regs.sp - stack_depth t * 16) ⊎ (st.regs.sp ≤ b)
+              → EvalResult t st b)
+          → ((st : State) (b : ℕ)
+              → CodeAt st.mem b cf
+              → length cf < 2 ^ 18
+              → st.regs.pc ≡ b
+              → SpAligned16 st
+              → stack_depth f * 16 ≤ st.regs.sp
+              → st.regs.sp < 2 ^ 64
+              → b + 4 * length cf < 2 ^ 64
+              → (b + 4 * length cf ≤ st.regs.sp - stack_depth f * 16) ⊎ (st.regs.sp ≤ b)
+              → EvalResult f st b)
+          → EvalResult (Expr.IfZero c t f) s base
+    go true hzero rc s2_sp s2_x18 s2_mem run_cbz code_s1 x0_c iht _ =
+        let s1 = rc.final in
+        let s2 = step_insn (Insn.Cbz X0 (length cf + 2)) s1 in
+        let base_cbz = base + 4 * length cc in
+        let base_t = base_cbz + 4 * (length cf + 2) in
+        let c_is_0 : eval c ≡ 0 = grind hzero in
+        let s2_pc : s2.regs.pc ≡ base_t =
+          cbz_taken_pc s1.regs s1.mem base_cbz (length cf + 2) rc.pc_end (x0_c ∙ c_is_0)
+            (omega (hlen_eq, hlen)) (omega (hlen_eq, hbase)) in
+        let code_s2 : CodeAt s2.mem base
+            (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct) =
+          subst⁻¹
+            (λ m. CodeAt m base
+                (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct))
+            s2_mem code_s1 in
+        let code_t_raw = code_at_right code_s2 in
+        let base_t_eq : base + 4 * length (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ]) ≡ base_t =
+          ap (λ n. base + 4 * n)
+            (length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf) [ Insn.B (length ct + 1) ]
+             ∙ ap (λ m. m + 1)
+                 (length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ]) cf
+                  ∙ ap (λ m. m + length cf) (length-append cc [ Insn.Cbz X0 (length cf + 2) ])))
+          ∙ omega in
+        let code_t : CodeAt s2.mem base_t ct = subst (λ b. CodeAt s2.mem b ct) base_t_eq code_t_raw in
+        let rt =
+          iht s2 base_t code_t (omega (hlen_eq, hlen)) s2_pc
+            (rw s2_sp hsp) (rw s2_sp (omega (d_let, hroom))) (rw s2_sp hsplt)
+            (omega (hlen_eq, hbase))
+            (elim hdisj [
+              | inl h ↦ inl (rw s2_sp (omega (hlen_eq, d_let, h)))
+              | inr h ↦ inr (rw s2_sp (omega h))
+            ]) in
+        let eval_eq : eval (Expr.IfZero c t f) ≡ eval t =
+          unfold eval in ap (λ b. cond b (eval t) (eval f)) hzero in
+        record {
+          steps = rc.steps + 1 + rt.steps;
+          final = rt.final;
+          ran = run_add (rc.steps + 1) rt.steps (run_add rc.steps 1 rc.ran run_cbz) rt.ran;
+          x0_val = rt.x0_val ∙ ap (λ x. x % 2 ^ 64) (sym eval_eq);
+          pc_end = rt.pc_end ∙ omega hlen_eq;
+          sp_same = rt.sp_same ∙ s2_sp;
+          sp_aligned = rt.sp_aligned;
+          x18_same = rt.x18_same ∙ s2_x18;
+          mem_outside = λ a ha hout.
+              rt.mem_outside a ha
+                (elim hout [
+                  | inl h ↦ inl (rw s2_sp (omega (d_let, h)))
+                  | inr h ↦ inr (rw s2_sp h)
+                ])
+              ∙ ap (λ m. m a) s2_mem
+              ∙ rc.mem_outside a ha
+                  (elim hout [ | inl h ↦ inl (omega (d_lec, h)) | inr h ↦ inr h ]);
+        }
+    go false hnz rc s2_sp s2_x18 s2_mem run_cbz code_s1 x0_c _ ihf =
+        let s1 = rc.final in
+        let s2 = step_insn (Insn.Cbz X0 (length cf + 2)) s1 in
+        let base_cbz = base + 4 * length cc in
+        let base_f = base_cbz + 4 in
+        let s2_pc : s2.regs.pc ≡ base_f =
+          cbz_not_taken_pc s1.regs s1.mem base_cbz (length cf + 2) (eval c) rc.pc_end x0_c hnz
+            (omega (hlen_eq, hbase)) in
+        let code_s2 : CodeAt s2.mem base
+            (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct) =
+          subst⁻¹
+            (λ m. CodeAt m base
+                (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct))
+            s2_mem code_s1 in
+        let code_f_raw = code_at_right (code_at_left (code_at_left code_s2)) in
+        let base_f_eq : base + 4 * length (cc ++ [ Insn.Cbz X0 (length cf + 2) ]) ≡ base_f =
+          ap (λ n. base + 4 * n) (length-append cc [ Insn.Cbz X0 (length cf + 2) ]) ∙ omega in
+        let code_f : CodeAt s2.mem base_f cf = subst (λ b. CodeAt s2.mem b cf) base_f_eq code_f_raw in
+        let rf =
+          ihf s2 base_f code_f (omega (hlen_eq, hlen)) s2_pc
+            (rw s2_sp hsp) (rw s2_sp (omega (d_lef, hroom))) (rw s2_sp hsplt)
+            (omega (hlen_eq, hbase))
+            (elim hdisj [
+              | inl h ↦ inl (rw s2_sp (omega (hlen_eq, d_lef, h)))
+              | inr h ↦ inr (rw s2_sp (omega h))
+            ]) in
+        let s3 = rf.final in
+        let base_b = base_f + 4 * length cf in
+        let code_s3 : CodeAt s3.mem base
+            (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf ++ [ Insn.B (length ct + 1) ] ++ ct) =
+          code_at_congr code_s2 (omega (hlen_if, hlen_eq, hbase))
+            (λ a alo ahi.
+              rf.mem_outside a (omega (ahi, hlen_if, hlen_eq, hbase))
+                (elim hdisj [
+                  | inl h ↦ inl (rw s2_sp (omega (ahi, hlen_if, hlen_eq, d_lef, h)))
+                  | inr h ↦ inr (rw s2_sp (omega (alo, h)))
+                ])) in
+        let code_b_raw = code_at_right (code_at_left code_s3) in
+        let base_b_eq : base + 4 * length (cc ++ [ Insn.Cbz X0 (length cf + 2) ] ++ cf) ≡ base_b =
+          ap (λ n. base + 4 * n)
+            (length-append (cc ++ [ Insn.Cbz X0 (length cf + 2) ]) cf
+             ∙ ap (λ m. m + length cf) (length-append cc [ Insn.Cbz X0 (length cf + 2) ]))
+          ∙ omega in
+        let code_b : CodeAt s3.mem base_b [ Insn.B (length ct + 1) ] =
+          subst (λ b. CodeAt s3.mem b [ Insn.B (length ct + 1) ]) base_b_eq code_b_raw in
+        let s4 = step_insn (Insn.B (length ct + 1)) s3 in
+        let run_b : run 1 s3 ≡ some s4 =
+          run_one (omega (hlen_eq, hlen))
+            (subst⁻¹ (λ p. read_u32 s3.mem p ≡ encode (Insn.B (length ct + 1))) rf.pc_end
+              (code_at_0 code_b refl)) in
+        let s4_pc : s4.regs.pc ≡ base + 4 * length (compile_expr (Expr.IfZero c t f)) =
+          b_forward_pc s3.regs s3.mem base_b (length ct + 1) rf.pc_end (omega (hlen_eq, hlen))
+            (omega (hlen_eq, hbase))
+          ∙ omega hlen_eq in
+        let s4_sp : s4.regs.sp ≡ s.regs.sp =
+          b_preserves_sp (length ct + 1) s3 ∙ rf.sp_same ∙ s2_sp in
+        let s4_x18 : read_gpr s4.regs X18 ≡ read_gpr s.regs X18 =
+          b_preserves_gpr (length ct + 1) X18 s3 ∙ rf.x18_same ∙ s2_x18 in
+        let s4_mem : s4.mem ≡ s3.mem = b_preserves_mem (length ct + 1) s3 in
+        let eval_eq : eval (Expr.IfZero c t f) ≡ eval f =
+          unfold eval in ap (λ b. cond b (eval t) (eval f)) hnz in
+        record {
+          steps = rc.steps + 1 + rf.steps + 1;
+          final = s4;
+          ran =
+              run_add (rc.steps + 1 + rf.steps) 1
+                (run_add (rc.steps + 1) rf.steps (run_add rc.steps 1 rc.ran run_cbz) rf.ran)
+                run_b;
+          x0_val =
+              b_preserves_gpr (length ct + 1) X0 s3 ∙ rf.x0_val
+              ∙ ap (λ x. x % 2 ^ 64) (sym eval_eq);
+          pc_end = s4_pc;
+          sp_same = s4_sp;
+          sp_aligned = rw s4_sp hsp;
+          x18_same = s4_x18;
+          mem_outside = λ a ha hout.
+              ap (λ m. m a) s4_mem
+              ∙ rf.mem_outside a ha
+                  (elim hout [
+                    | inl h ↦ inl (rw s2_sp (omega (d_lef, h)))
+                    | inr h ↦ inr (rw s2_sp h)
+                  ])
+              ∙ ap (λ m. m a) s2_mem
+              ∙ rc.mem_outside a ha
+                  (elim hout [ | inl h ↦ inl (omega (d_lec, h)) | inr h ↦ inr h ]);
+        }

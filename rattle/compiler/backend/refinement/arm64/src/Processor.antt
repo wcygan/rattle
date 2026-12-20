@@ -1,0 +1,51 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 as a `RattleFunction.Processor.Processor`. The backend supplies the `Abi`.
+-- Mirrors `rattle/compiler/backend/refinement/x86/specs/Processor.antt`.
+
+from Arm64.State use Reg, read_gpr
+from Prim.Native.Nat use ℕ
+from RattleArm64.Instruction use Host, MayRun, Registers, Step
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Cpu, Encoding, Image, Processor, Routine, Setting
+from RattleLanguage.Value use Value
+from std.Bool use Bool
+from std.List use List
+
+-- Calling convention and witness-table cache interface supplied by the target ABI.
+pub record Abi : Type 1 where
+  pub Tables : Type 0
+  pub Passes :
+      Setting
+      → Tables
+      → Encoding
+      → (is_private : ℕ → Bool) → Routine
+      → List Value
+      → Cpu Registers
+      → Type 0
+  pub Returns :
+      Setting → Encoding → Routine → List Value → Cpu Registers → Value → Cpu Registers → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu Registers → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu Registers → ℕ → Bool
+  pub cache : Program → Image → Cache Tables
+
+-- Instantiate `RattleFunction.Processor.Processor` for an AArch64 `Host` and `Abi`.
+abbrev pub arm64 : Host → Abi → Processor
+arm64 host abi = record {
+  Registers = Registers;
+  program_counter = λ registers. registers.pc;
+  MayRun = MayRun host;
+  Step = Step host;
+  Passes = abi.Passes;
+  Returns = abi.Returns;
+  frame_top = abi.frame_top;
+  is_lent = abi.is_lent;
+  Tables = abi.Tables;
+  cache = abi.cache;
+}
+
+-- A general-purpose register (`X0..X30`; `31` reads `0` as `XZR`).
+abbrev pub register : Cpu Registers → Reg → ℕ
+register cpu reg = read_gpr cpu.registers reg

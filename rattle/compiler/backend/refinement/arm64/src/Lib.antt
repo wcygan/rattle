@@ -1,0 +1,13 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Root module for Stage-0 and Stage-1 ARM64 refinement against `RattleFunction`, `RattleBehavior`, and `Arm64.Semantics`.
+
+pub mod Calls
+pub mod ControlFlow
+pub mod DarwinAbi
+pub mod ExprCompiler
+pub mod Instruction
+pub mod Memory
+pub mod Processor
+pub mod Stage0

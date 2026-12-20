@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Abstract operational transition lemmas for core Stage-0 AArch64 instructions.
+from Arm64.Base use add64, bits, sign_extend, sub64, u5, u64
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Proofs.Roundtrip use decode_encode
+from Arm64.Semantics use step, step_insn
+from Arm64.State use
+    LR, Regs, State, read_gpr, read_gpr_sp, read_u32, read_u64, write_gpr, write_gpr_sp, write_u64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from std.Bool use Bool, cond
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- Register-file read-after-write lemmas.
+pub read_gpr_write_gpr_eq : (r : Regs) (rd v : ℕ) → rd < 31 → read_gpr (write_gpr r rd v) rd ≡ u64 v
+unfolding read_gpr write_gpr u5 u64
+read_gpr_write_gpr_eq r rd v hrd = grind
+
+pub read_gpr_write_gpr_ne : (r : Regs) (rd r2 v : ℕ)
+    → rd < 32
+    → r2 < 32
+    → r2 ≢ rd
+    → read_gpr (write_gpr r rd v) r2 ≡ read_gpr r r2
+unfolding read_gpr write_gpr u5
+read_gpr_write_gpr_ne r rd r2 v hrd hr2 hne = grind
+
+pub read_gpr_xzr : (r : Regs) → read_gpr r 31 ≡ 0
+unfolding read_gpr u5
+read_gpr_xzr r = refl
+
+pub write_gpr_xzr : (r : Regs) (v : ℕ) → write_gpr r 31 v ≡ r
+unfolding write_gpr u5
+write_gpr_xzr r v = refl
+
+pub read_gpr_sp_sp : (r : Regs) → read_gpr_sp r 31 ≡ u64 r.sp
+unfolding read_gpr_sp u5
+read_gpr_sp_sp r = refl
+
+pub read_gpr_sp_gpr : (r : Regs) (rd : ℕ) → rd < 31 → read_gpr_sp r rd ≡ read_gpr r rd
+unfolding read_gpr_sp u5
+read_gpr_sp_gpr r rd hrd = grind
+
+pub write_gpr_sp_sp : (r : Regs) (v : ℕ) → write_gpr_sp r 31 v ≡ record r { sp = u64 v }
+unfolding write_gpr_sp u5
+write_gpr_sp_sp r v = refl
+
+pub write_gpr_sp_gpr : (r : Regs) (rd v : ℕ) → rd < 31 → write_gpr_sp r rd v ≡ write_gpr r rd v
+unfolding write_gpr_sp u5
+write_gpr_sp_gpr r rd v hrd = grind
+
+-- Fetch-decode-execute bridge: if memory at `pc` holds `encode i` for well-formed `i`,
+-- then `step s` deterministically evaluates to `some (step_insn i s)`.
+pub step_of_encoded : (i : Insn) (s : State)
+    → InsnWf i
+    → read_u32 s.mem s.regs.pc ≡ encode i
+    → step s ≡ some (step_insn i s)
+unfolding step
+step_of_encoded i s wf hfetch = rw (hfetch, decode_encode i wf) refl
+
+-- Core Stage-0 instruction transition lemmas (eliminating `bits` via `InsnWf`).
+pub step_movz : (rd imm16 hw : ℕ) (s : State)
+    → InsnWf (Insn.Movz rd imm16 hw)
+    → step_insn (Insn.Movz rd imm16 hw) s ≡ record s {
+      regs = record (write_gpr s.regs rd (u64 (imm16 * 2 ^ (hw * 16)))) { pc = add64 s.regs.pc 4 };
+    }
+unfolding step_insn bits
+step_movz rd imm16 hw s wf =
+    let h1 : hw % 4 ≡ hw = omega in let h2 : imm16 % 2 ^ 16 ≡ imm16 = omega in rw (h1, h2) refl
+
+pub step_movz_rd : (rd imm16 hw : ℕ) (s : State)
+    → InsnWf (Insn.Movz rd imm16 hw)
+    → rd < 31
+    → read_gpr (step_insn (Insn.Movz rd imm16 hw) s).regs rd ≡ u64 (imm16 * 2 ^ (hw * 16))
+unfolding read_gpr write_gpr u5 u64
+step_movz_rd rd imm16 hw s wf hrd = rw (step_movz rd imm16 hw s wf) grind
+
+pub step_movz_pc : (rd imm16 hw : ℕ) (s : State)
+    → (step_insn (Insn.Movz rd imm16 hw) s).regs.pc ≡ add64 s.regs.pc 4
+unfolding step_insn
+step_movz_pc rd imm16 hw s = refl
+
+pub step_movk : (rd imm16 hw : ℕ) (s : State)
+    → InsnWf (Insn.Movk rd imm16 hw)
+    → step_insn (Insn.Movk rd imm16 hw) s
+      ≡ let shift = hw * 16 in
+        let old = read_gpr s.regs rd in
+        let lo_part = old % 2 ^ shift in
+        let mid_part = imm16 * 2 ^ shift in
+        let hi_part = old / 2 ^ (shift + 16) * 2 ^ (shift + 16) in
+        let val = u64 (lo_part + mid_part + hi_part) in
+        record s { regs = record (write_gpr s.regs rd val) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn bits
+step_movk rd imm16 hw s wf =
+    let h1 : hw % 4 ≡ hw = omega in let h2 : imm16 % 2 ^ 16 ≡ imm16 = omega in rw (h1, h2) refl
+
+pub step_add_imm : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.AddImm rd rn imm12 shift12)
+    → step_insn (Insn.AddImm rd rn imm12 shift12) s
+      ≡ let imm = cond shift12 (imm12 * 4096) imm12 in
+        let res = add64 (read_gpr_sp s.regs rn) imm in
+        record s { regs = record (write_gpr_sp s.regs rd res) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn bits
+step_add_imm rd rn imm12 shift12 s wf = let h : imm12 % 2 ^ 12 ≡ imm12 = omega in rw h refl
+
+pub step_add_imm_rd : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.AddImm rd rn imm12 shift12)
+    → rd < 31
+    → read_gpr (step_insn (Insn.AddImm rd rn imm12 shift12) s).regs rd
+      ≡ add64 (read_gpr_sp s.regs rn) (cond shift12 (imm12 * 4096) imm12)
+unfolding read_gpr write_gpr_sp write_gpr add64 u5 u64
+step_add_imm_rd rd rn imm12 shift12 s wf hrd = rw (step_add_imm rd rn imm12 shift12 s wf) grind
+
+pub step_add_imm_sp : (rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.AddImm 31 rn imm12 shift12)
+    → (step_insn (Insn.AddImm 31 rn imm12 shift12) s).regs.sp
+      ≡ add64 (read_gpr_sp s.regs rn) (cond shift12 (imm12 * 4096) imm12)
+unfolding write_gpr_sp add64 u5 u64
+step_add_imm_sp rn imm12 shift12 s wf = rw (step_add_imm 31 rn imm12 shift12 s wf) grind
+
+pub step_sub_imm : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.SubImm rd rn imm12 shift12)
+    → step_insn (Insn.SubImm rd rn imm12 shift12) s
+      ≡ let imm = cond shift12 (imm12 * 4096) imm12 in
+        let res = sub64 (read_gpr_sp s.regs rn) imm in
+        record s { regs = record (write_gpr_sp s.regs rd res) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn bits
+step_sub_imm rd rn imm12 shift12 s wf = let h : imm12 % 2 ^ 12 ≡ imm12 = omega in rw h refl
+
+pub step_sub_imm_rd : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.SubImm rd rn imm12 shift12)
+    → rd < 31
+    → read_gpr (step_insn (Insn.SubImm rd rn imm12 shift12) s).regs rd
+      ≡ sub64 (read_gpr_sp s.regs rn) (cond shift12 (imm12 * 4096) imm12)
+unfolding read_gpr write_gpr_sp write_gpr sub64 u5 u64
+step_sub_imm_rd rd rn imm12 shift12 s wf hrd = rw (step_sub_imm rd rn imm12 shift12 s wf) grind
+
+pub step_sub_imm_sp : (rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.SubImm 31 rn imm12 shift12)
+    → (step_insn (Insn.SubImm 31 rn imm12 shift12) s).regs.sp
+      ≡ sub64 (read_gpr_sp s.regs rn) (cond shift12 (imm12 * 4096) imm12)
+unfolding write_gpr_sp sub64 u5 u64
+step_sub_imm_sp rn imm12 shift12 s wf = rw (step_sub_imm 31 rn imm12 shift12 s wf) grind
+
+pub step_add_reg : (rd rn rm : ℕ) (s : State)
+    → step_insn (Insn.AddReg rd rn rm) s
+      ≡ let res = add64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+        record s { regs = record (write_gpr s.regs rd res) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn
+step_add_reg rd rn rm s = refl
+
+pub step_add_reg_rd : (rd rn rm : ℕ) (s : State)
+    → rd < 31
+    → read_gpr (step_insn (Insn.AddReg rd rn rm) s).regs rd
+      ≡ add64 (read_gpr s.regs rn) (read_gpr s.regs rm)
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+step_add_reg_rd rd rn rm s hrd = grind
+
+pub step_sub_reg : (rd rn rm : ℕ) (s : State)
+    → step_insn (Insn.SubReg rd rn rm) s
+      ≡ let res = sub64 (read_gpr s.regs rn) (read_gpr s.regs rm) in
+        record s { regs = record (write_gpr s.regs rd res) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn
+step_sub_reg rd rn rm s = refl
+
+pub step_sub_reg_rd : (rd rn rm : ℕ) (s : State)
+    → rd < 31
+    → read_gpr (step_insn (Insn.SubReg rd rn rm) s).regs rd
+      ≡ sub64 (read_gpr s.regs rn) (read_gpr s.regs rm)
+unfolding step_insn read_gpr write_gpr sub64 u5 u64
+step_sub_reg_rd rd rn rm s hrd = grind
+
+pub step_ldr64 : (rt rn imm12 : ℕ) (s : State)
+    → InsnWf (Insn.Ldr64 rt rn imm12)
+    → step_insn (Insn.Ldr64 rt rn imm12) s
+      ≡ let addr = add64 (read_gpr_sp s.regs rn) (imm12 * 8) in
+        let val = read_u64 s.mem addr in
+        record s { regs = record (write_gpr s.regs rt val) { pc = add64 s.regs.pc 4 } }
+unfolding step_insn bits
+step_ldr64 rt rn imm12 s wf = let h : imm12 % 2 ^ 12 ≡ imm12 = omega in rw h refl
+
+pub step_ldr64_rt : (rt rn imm12 : ℕ) (s : State)
+    → InsnWf (Insn.Ldr64 rt rn imm12)
+    → rt < 31
+    → read_gpr (step_insn (Insn.Ldr64 rt rn imm12) s).regs rt
+      ≡ u64 (read_u64 s.mem (add64 (read_gpr_sp s.regs rn) (imm12 * 8)))
+unfolding read_gpr write_gpr u5 u64
+step_ldr64_rt rt rn imm12 s wf hrt = rw (step_ldr64 rt rn imm12 s wf) grind
+
+pub step_str64 : (rt rn imm12 : ℕ) (s : State)
+    → InsnWf (Insn.Str64 rt rn imm12)
+    → step_insn (Insn.Str64 rt rn imm12) s
+      ≡ let addr = add64 (read_gpr_sp s.regs rn) (imm12 * 8) in
+        let m = write_u64 s.mem addr (read_gpr s.regs rt) in
+        record s { regs = record s.regs { pc = add64 s.regs.pc 4 }; mem = m }
+unfolding step_insn bits
+step_str64 rt rn imm12 s wf = let h : imm12 % 2 ^ 12 ≡ imm12 = omega in rw h refl
+
+pub step_str64_mem : (rt rn imm12 : ℕ) (s : State)
+    → InsnWf (Insn.Str64 rt rn imm12)
+    → (step_insn (Insn.Str64 rt rn imm12) s).mem
+      ≡ write_u64 s.mem (add64 (read_gpr_sp s.regs rn) (imm12 * 8)) (read_gpr s.regs rt)
+step_str64_mem rt rn imm12 s wf = rw (step_str64 rt rn imm12 s wf) refl
+
+pub step_b : (imm26 : ℕ) (s : State)
+    → step_insn (Insn.B imm26) s
+      ≡ let off = u64 (sign_extend 26 imm26 * 4) in
+        record s { regs = record s.regs { pc = add64 s.regs.pc off } }
+unfolding step_insn
+step_b imm26 s = refl
+
+pub step_b_pc : (imm26 : ℕ) (s : State)
+    → (step_insn (Insn.B imm26) s).regs.pc ≡ add64 s.regs.pc (u64 (sign_extend 26 imm26 * 4))
+unfolding step_insn
+step_b_pc imm26 s = refl
+
+pub step_bl : (imm26 : ℕ) (s : State)
+    → step_insn (Insn.Bl imm26) s
+      ≡ let off = u64 (sign_extend 26 imm26 * 4) in
+        let r = write_gpr s.regs LR (add64 s.regs.pc 4) in
+        record s { regs = record r { pc = add64 s.regs.pc off } }
+unfolding step_insn
+step_bl imm26 s = refl
+
+pub step_bl_lr :
+    (imm26 : ℕ) (s : State) → read_gpr (step_insn (Insn.Bl imm26) s).regs LR ≡ add64 s.regs.pc 4
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+step_bl_lr imm26 s = grind
+
+pub step_bl_pc : (imm26 : ℕ) (s : State)
+    → (step_insn (Insn.Bl imm26) s).regs.pc ≡ add64 s.regs.pc (u64 (sign_extend 26 imm26 * 4))
+unfolding step_insn
+step_bl_pc imm26 s = refl
+
+pub step_ret : (s : State)
+    → step_insn Insn.Ret s ≡ record s { regs = record s.regs { pc = read_gpr s.regs LR } }
+unfolding step_insn
+step_ret s = refl
+
+pub step_ret_pc : (s : State) → (step_insn Insn.Ret s).regs.pc ≡ read_gpr s.regs LR
+unfolding step_insn
+step_ret_pc s = refl
+
+pub step_nop : (s : State)
+    → step_insn Insn.Nop s ≡ record s { regs = record s.regs { pc = add64 s.regs.pc 4 } }
+unfolding step_insn
+step_nop s = refl
+
+pub step_nop_pc : (s : State) → (step_insn Insn.Nop s).regs.pc ≡ add64 s.regs.pc 4
+unfolding step_insn
+step_nop_pc s = refl

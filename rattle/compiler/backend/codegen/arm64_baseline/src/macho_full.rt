@@ -191,10 +191,65 @@ pub struct FullMachoObject {
 
 impl FullMachoObject {
     pub fn build(&self) -> Result<Vec<u8>, String> {
-        let has_cstring = !self.cstring.is_empty();
-        let has_const = !self.rodata.is_empty();
-        let has_data = !self.data.is_empty();
-        let has_bss = self.bss_size > 0;
+        let mut cstring_len = self.cstring.len();
+        let mut rodata_len = self.rodata.len();
+        let mut data_len = self.data.len();
+        let mut bss_size = self.bss_size;
+
+        // Under `MH_SUBSECTIONS_VIA_SYMBOLS`, Apple `ld` requires every defined `N_SECT`
+        // symbol to have a non-zero `n_sect` and `addr <= n_value < addr + size`.
+        // Zero-sized statics (e.g. a ZST in an otherwise empty or trailing section)
+        // can leave `sect_offset == section.len()`, so extend the section size by 1 byte
+        // (zero-padded on emit) whenever a symbol lands at or past the payload end.
+        let mut si = 0usize;
+        while si < self.symbols.len() {
+            let sym = &self.symbols[si];
+            match sym.section {
+                SectionKind::Undef | SectionKind::Text => {}
+                SectionKind::Cstring => {
+                    if sym.sect_offset >= u32::MAX as u64 {
+                        return Err("Mach-O symbol offset exceeds 32-bit limits".to_string());
+                    }
+                    let min_len = sym.sect_offset.wrapping_add(1);
+                    if (cstring_len as u64) < min_len {
+                        cstring_len = min_len as usize;
+                    }
+                }
+                SectionKind::Const => {
+                    if sym.sect_offset >= u32::MAX as u64 {
+                        return Err("Mach-O symbol offset exceeds 32-bit limits".to_string());
+                    }
+                    let min_len = sym.sect_offset.wrapping_add(1);
+                    if (rodata_len as u64) < min_len {
+                        rodata_len = min_len as usize;
+                    }
+                }
+                SectionKind::Data => {
+                    if sym.sect_offset >= u32::MAX as u64 {
+                        return Err("Mach-O symbol offset exceeds 32-bit limits".to_string());
+                    }
+                    let min_len = sym.sect_offset.wrapping_add(1);
+                    if (data_len as u64) < min_len {
+                        data_len = min_len as usize;
+                    }
+                }
+                SectionKind::Bss => {
+                    if sym.sect_offset == u64::MAX {
+                        return Err("Mach-O BSS symbol offset overflow".to_string());
+                    }
+                    let min_len = sym.sect_offset.wrapping_add(1);
+                    if bss_size < min_len {
+                        bss_size = min_len;
+                    }
+                }
+            }
+            si += 1;
+        }
+
+        let has_cstring = cstring_len > 0;
+        let has_const = rodata_len > 0;
+        let has_data = data_len > 0;
+        let has_bss = bss_size > 0;
 
         let mut next_sect: u8 = 1;
         let text_sect = next_sect;
@@ -243,12 +298,12 @@ impl FullMachoObject {
         let cstring_offset = file_cursor;
         let cstring_addr = (cstring_offset.wrapping_sub(text_offset)) as u64;
         if has_cstring {
-            file_cursor = cstring_offset.wrapping_add(self.cstring.len());
+            file_cursor = cstring_offset.wrapping_add(cstring_len);
         }
 
         let const_offset = if has_const {
             let aligned = align_up(file_cursor, 8);
-            file_cursor = aligned.wrapping_add(self.rodata.len());
+            file_cursor = aligned.wrapping_add(rodata_len);
             aligned
         } else {
             file_cursor
@@ -257,7 +312,7 @@ impl FullMachoObject {
 
         let data_offset = if has_data {
             let aligned = align_up(file_cursor, 8);
-            file_cursor = aligned.wrapping_add(self.data.len());
+            file_cursor = aligned.wrapping_add(data_len);
             aligned
         } else {
             file_cursor
@@ -268,7 +323,7 @@ impl FullMachoObject {
         let filesize = file_seg_end.wrapping_sub(text_offset) as u64;
         let bss_addr = align_up(filesize as usize, 8) as u64;
         let vmsize = if has_bss {
-            bss_addr.wrapping_add(self.bss_size)
+            bss_addr.wrapping_add(bss_size)
         } else {
             filesize
         };
@@ -360,7 +415,7 @@ impl FullMachoObject {
                 b"__cstring",
                 b"__TEXT",
                 cstring_addr,
-                self.cstring.len() as u64,
+                cstring_len as u64,
                 try_u32(cstring_offset)?,
                 0, // align = 1 byte
                 0,
@@ -376,7 +431,7 @@ impl FullMachoObject {
                 b"__const",
                 b"__TEXT",
                 const_addr,
-                self.rodata.len() as u64,
+                rodata_len as u64,
                 try_u32(const_offset)?,
                 3, // align = 8 bytes
                 try_u32(const_reloff)?,
@@ -392,7 +447,7 @@ impl FullMachoObject {
                 b"__data",
                 b"__DATA",
                 data_addr,
-                self.data.len() as u64,
+                data_len as u64,
                 try_u32(data_offset)?,
                 3, // align = 8 bytes
                 try_u32(data_reloff)?,
@@ -408,7 +463,7 @@ impl FullMachoObject {
                 b"__bss",
                 b"__DATA",
                 bss_addr,
-                self.bss_size,
+                bss_size,
                 0, // fileoff = 0 for S_ZEROFILL
                 3, // align = 8 bytes
                 0,
@@ -439,14 +494,17 @@ impl FullMachoObject {
         if has_cstring {
             pad_to(&mut out, cstring_offset);
             out.extend_from_slice(&self.cstring);
+            pad_to(&mut out, cstring_offset.wrapping_add(cstring_len));
         }
         if has_const {
             pad_to(&mut out, const_offset);
             out.extend_from_slice(&self.rodata);
+            pad_to(&mut out, const_offset.wrapping_add(rodata_len));
         }
         if has_data {
             pad_to(&mut out, data_offset);
             out.extend_from_slice(&self.data);
+            pad_to(&mut out, data_offset.wrapping_add(data_len));
         }
 
         // Relocation tables (reverse order per Apple ld convention)

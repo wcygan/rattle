@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Architectural AArch64 machine state, registers, condition codes, NZCV flags, memory, and Darwin ABI predicates.
+from Arm64.Base use add64, slice, u5, u64, u8
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- 5-bit register index (`0..30` = `X0..X30`, `31` = `SP` or `XZR` depending on instruction).
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+-- Named architectural register indices.
+abbrev pub X0 : Reg
+X0 = 0
+
+abbrev pub X1 : Reg
+X1 = 1
+
+abbrev pub X2 : Reg
+X2 = 2
+
+abbrev pub X3 : Reg
+X3 = 3
+
+abbrev pub X4 : Reg
+X4 = 4
+
+abbrev pub X5 : Reg
+X5 = 5
+
+abbrev pub X6 : Reg
+X6 = 6
+
+abbrev pub X7 : Reg
+X7 = 7
+
+abbrev pub X8 : Reg
+X8 = 8
+
+abbrev pub X16 : Reg
+X16 = 16
+
+abbrev pub X17 : Reg
+X17 = 17
+
+-- Apple AAPCS64 reserved platform register (`x18`): must never be clobbered.
+abbrev pub X18 : Reg
+X18 = 18
+
+-- Callee-saved TLS base register in Rattle's Darwin ABI (`x28`).
+abbrev pub X28 : Reg
+X28 = 28
+
+-- Frame pointer (`x29`).
+abbrev pub FP : Reg
+FP = 29
+
+-- Link register (`x30`).
+abbrev pub LR : Reg
+LR = 30
+
+-- Register encoding `31`: denotes `SP` or `XZR` depending on instruction context.
+abbrev pub SP_OR_ZR : Reg
+SP_OR_ZR = 31
+
+-- AArch64 4-bit condition codes (`0x0..0xe`; `0xf` / NV is omitted).
+pub data Cond : Type 0 where
+  EQ NE CS CC MI PL VS VC HI LS GE LT GT LE AL : Cond
+
+unfoldable pub cond_code : Cond → ℕ
+cond_code Cond.EQ = 0
+cond_code Cond.NE = 1
+cond_code Cond.CS = 2
+cond_code Cond.CC = 3
+cond_code Cond.MI = 4
+cond_code Cond.PL = 5
+cond_code Cond.VS = 6
+cond_code Cond.VC = 7
+cond_code Cond.HI = 8
+cond_code Cond.LS = 9
+cond_code Cond.GE = 10
+cond_code Cond.LT = 11
+cond_code Cond.GT = 12
+cond_code Cond.LE = 13
+cond_code Cond.AL = 14
+
+unfoldable pub cond_of_nat : ℕ → Option Cond
+cond_of_nat zero = some Cond.EQ
+cond_of_nat (suc zero) = some Cond.NE
+cond_of_nat (suc (suc zero)) = some Cond.CS
+cond_of_nat (suc (suc (suc zero))) = some Cond.CC
+cond_of_nat (suc (suc (suc (suc zero)))) = some Cond.MI
+cond_of_nat (suc (suc (suc (suc (suc zero))))) = some Cond.PL
+cond_of_nat (suc (suc (suc (suc (suc (suc zero)))))) = some Cond.VS
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc zero))))))) = some Cond.VC
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = some Cond.HI
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) = some Cond.LS
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) = some Cond.GE
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) = some Cond.LT
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) =
+    some Cond.GT
+cond_of_nat (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) =
+    some Cond.LE
+cond_of_nat
+      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) =
+    some Cond.AL
+cond_of_nat _ = none
+
+-- Processor condition flags (PSTATE.NZCV).
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+unfoldable pub flags_zero : Flags
+flags_zero = record { n = false; z = false; c = false; v = false }
+
+-- Evaluate an AArch64 condition code against PSTATE.NZCV.
+unfoldable pub eval_cond : Cond → Flags → Bool
+eval_cond Cond.EQ f = f.z
+eval_cond Cond.NE f = not f.z
+eval_cond Cond.CS f = f.c
+eval_cond Cond.CC f = not f.c
+eval_cond Cond.MI f = f.n
+eval_cond Cond.PL f = not f.n
+eval_cond Cond.VS f = f.v
+eval_cond Cond.VC f = not f.v
+eval_cond Cond.HI f = f.c && not f.z
+eval_cond Cond.LS f = not (f.c && not f.z)
+eval_cond Cond.GE f = beq f.n f.v
+eval_cond Cond.LT f = not (beq f.n f.v)
+eval_cond Cond.GT f = not f.z && beq f.n f.v
+eval_cond Cond.LE f = not (not f.z && beq f.n f.v)
+eval_cond Cond.AL f = true
+
+-- Architectural register file (`X0..X30`, dedicated `SP`, `PC`, and `NZCV`).
+pub record Regs : Type 0 where
+  pub gpr : ℕ → ℕ
+  pub sp : ℕ
+  pub pc : ℕ
+  pub flags : Flags
+
+-- Byte-addressed linear memory (values normalized modulo 256 on access).
+abbrev pub Mem : Type 0
+Mem = ℕ → ℕ
+
+-- Complete user-mode AArch64 architectural state.
+pub record State : Type 0 where
+  pub regs : Regs
+  pub mem : Mem
+
+-- Read a general-purpose register (`31 => 0`, i.e. `XZR`).
+unfoldable pub read_gpr : Regs → Reg → ℕ
+read_gpr r reg = cond (ltb (u5 reg) 31) (u64 (r.gpr (u5 reg))) 0
+
+-- Write a general-purpose register (`31 => unchanged`, i.e. writes to `XZR` are discarded).
+unfoldable pub write_gpr : Regs → Reg → ℕ → Regs
+write_gpr r reg v =
+    let idx = u5 reg in
+    cond (ltb idx 31) (record r { gpr = λ i. cond (eqb i idx) (u64 v) (r.gpr i) }) r
+
+-- Read a register where index `31` denotes `SP` (e.g. `ADD`/`SUB` imm, load/store base).
+unfoldable pub read_gpr_sp : Regs → Reg → ℕ
+read_gpr_sp r reg = cond (eqb (u5 reg) 31) (u64 r.sp) (read_gpr r reg)
+
+-- Write a register where index `31` denotes `SP` (e.g. `ADD`/`SUB` imm destination).
+unfoldable pub write_gpr_sp : Regs → Reg → ℕ → Regs
+write_gpr_sp r reg v = cond (eqb (u5 reg) 31) (record r { sp = u64 v }) (write_gpr r reg v)
+
+-- Little-endian byte, 32-bit, and 64-bit memory accessors.
+unfoldable pub read_byte : Mem → ℕ → ℕ
+read_byte m a = u8 (m (u64 a))
+
+unfoldable pub write_byte : Mem → ℕ → ℕ → Mem
+write_byte m a b = λ x. cond (eqb (u64 x) (u64 a)) (u8 b) (m x)
+
+unfoldable pub read_u32 : Mem → ℕ → ℕ
+read_u32 m a =
+    read_byte m a
+    + read_byte m (add64 a 1) * 2 ^ 8
+    + read_byte m (add64 a 2) * 2 ^ 16
+    + read_byte m (add64 a 3) * 2 ^ 24
+
+unfoldable pub read_u64 : Mem → ℕ → ℕ
+read_u64 m a =
+    read_byte m a
+    + read_byte m (add64 a 1) * 2 ^ 8
+    + read_byte m (add64 a 2) * 2 ^ 16
+    + read_byte m (add64 a 3) * 2 ^ 24
+    + read_byte m (add64 a 4) * 2 ^ 32
+    + read_byte m (add64 a 5) * 2 ^ 40
+    + read_byte m (add64 a 6) * 2 ^ 48
+    + read_byte m (add64 a 7) * 2 ^ 56
+
+unfoldable pub write_u64 : Mem → ℕ → ℕ → Mem
+write_u64 m a v =
+    let m0 = write_byte m a (slice v 0 8) in
+    let m1 = write_byte m0 (add64 a 1) (slice v 8 8) in
+    let m2 = write_byte m1 (add64 a 2) (slice v 16 8) in
+    let m3 = write_byte m2 (add64 a 3) (slice v 24 8) in
+    let m4 = write_byte m3 (add64 a 4) (slice v 32 8) in
+    let m5 = write_byte m4 (add64 a 5) (slice v 40 8) in
+    let m6 = write_byte m5 (add64 a 6) (slice v 48 8) in write_byte m6 (add64 a 7) (slice v 56 8)
+
+-- Apple AAPCS64 platform invariant: reserved register `x18` is preserved across execution.
+abbrev pub PreservesX18 : State → State → Type 0
+PreservesX18 s0 s1 = read_gpr s1.regs X18 ≡ read_gpr s0.regs X18
+
+-- Apple AAPCS64 stack invariant: stack pointer `sp` is 16-byte aligned.
+abbrev pub SpAligned16 : State → Type 0
+SpAligned16 s = s.regs.sp % 16 ≡ 0

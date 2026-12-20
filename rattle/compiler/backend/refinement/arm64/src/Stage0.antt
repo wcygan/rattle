@@ -1,0 +1,1221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stage-0 End-to-End ARM64 Refinement Proofs against `RattleFunction.Function.Implements`
+-- and `RattleBehavior.Behavior.Allows` (zero holes, zero axioms).
+--
+-- Proved theorems:
+--   1. `main_42_implements`: `[Insn.Movz X0 42 0, Insn.Ret]` implements MIR `fn main() -> u8 { 42 }`
+--      in `RattleFunction.Function.Implements (arm64 host darwin_stage0_abi) setting 0`.
+--   2. `add_u64_implements`: `[Insn.AddReg X0 X0 X1, Insn.Ret]` implements MIR
+--      `fn add_u64(a: u64, b: u64) -> u64 { a.wrapping_add(b) }` for ALL 64-bit inputs `a, b`
+--      in `RattleFunction.Function.Implements (arm64 host darwin_stage0_abi) setting 1`.
+--   3. `main_42_allows`: end-to-end `RattleBehavior.Behavior.Allows` theorem connecting a real
+--      ARM64 Stage-0 run executing `[Insn.Movz X0 42 0, Insn.Ret]` to MIR's `exited 42` with
+--      `trace = []`.
+
+from Arm64.Base use add64, bits, u5, u64
+from Arm64.Insn use Insn
+from Arm64.Semantics use step_insn
+from Arm64.State use LR, Regs, X0, X1, X18, read_gpr, write_gpr
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.DarwinAbi use
+    DARWIN_PAGE_SIZE, DarwinReturns, PointsToCode, Represents, aarch64_darwin_target,
+    darwin_stage0_abi, integer
+from RattleArm64.Instruction use
+    HasCode, HasInst, Host, Registers, Step, cons_code, executes_pure, from_arm64_state,
+    has_inst_fetch, step_deterministic, to_arm64_state
+from RattleArm64.Processor use arm64
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, Ledger, Snapshot, Source, Status, has_returned, is_running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Denotation use denotation
+from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleFunction.Agreement use MayBecome
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use CallSite, Implements, IsEntry, IsExit
+from RattleFunction.Operations use is_readable, is_writable, resumed
+from RattleFunction.Processor use
+    Cpu, Image, Processor, Setting, function, in_cache, plain, program_in
+from RattleFunction.Simulation use
+    IsReturn, Reaches, State, after_instruction, after_step, arrives, by_instruction, by_step,
+    faults, the_cache
+from RattleInstances.Program use as_callee, enter, no_instances
+from RattleInstances.Thread use reserves
+from RattleIntegers.Integer use negsuc, pos, ◌+ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Mode, Operand, Rvalue, Statement, Ty, u64 as u64_ty, u8 as u8_ty, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, compare_concrete, same_type, scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Fairness use IsFair, Run
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use
+    State as MachineState, Step as MachineStep, halted, halts, moves, pauses, returned, running,
+    schedules
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use ThreadStep, at_node, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Common MIR declarations and Stage-0 program
+
+abbrev pub stage0_declarations : Declarations
+stage0_declarations = record {
+  target = aarch64_darwin_target;
+  limits = record { max_type_depth = 16 };
+  types = λ _. none;
+  impls = λ _. none;
+  any_trait = 0;
+  thread_locals = λ _. none;
+}
+
+-- MIR for `fn main() -> u8 { 42 }`.
+abbrev pub main_42_fn : Function
+main_42_fn = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = Ty.int u8_ty;
+  variables = [];
+  body = Statement.return (Operand.constant (Ty.int u8_ty) 42) ⨾ Body.skip;
+}
+
+-- MIR for `fn add_u64(a: u64, b: u64) -> u64 { a.wrapping_add(b) }`.
+abbrev pub add_u64_fn : Function
+add_u64_fn = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ Ty.int u64_ty, Ty.int u64_ty ];
+  result = Ty.int u64_ty;
+  variables = [ Ty.int u64_ty ];
+  body =
+      Statement.assign 2 (
+        Rvalue.binary (BinaryOp.add Mode.wrapping) (Ty.int u64_ty) (Operand.copy 0)
+          (Operand.copy 1))
+      ⨾ Statement.return (Operand.copy 2)
+      ⨾ Body.skip;
+}
+
+abbrev pub stage0_functions : ℕ → Option Function
+stage0_functions zero = some main_42_fn
+stage0_functions (suc zero) = some add_u64_fn
+stage0_functions _ = none
+
+-- Real `RattleDenotation.Program` containing `main_42_fn` (id 0) and `add_u64_fn` (id 1).
+abbrev pub stage0_program : Program
+stage0_program = record {
+  declarations = stage0_declarations;
+  functions = stage0_functions;
+  statics = [];
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
+
+-- ## Shared refinement helpers
+
+may_become_refl : (setting : Setting) (is_kept : ℕ → Bool) (memory : Memory) (bytes : ℕ → ℕ)
+    → MayBecome setting is_kept memory bytes memory bytes
+may_become_refl _ _ _ _ = record {
+  same_addresses = λ _ block has _. (block, has, refl, refl);
+  same_stack_blocks = λ _. refl;
+  same_private_bytes = λ _ _ _. refl;
+}
+
+-- `same_type a b ≡ false` when `a ≢ b`.
+same_type_false : (a b : Concrete) → (a ≡ b → ⊥) → same_type a b ≡ false
+same_type_false a b neq = go (compare_concrete a b) refl
+  where
+    go : (d : Dec (a ≡ b)) → compare_concrete a b ≡ d → same_type a b ≡ false
+    go (yes eq) _ = absurd (neq eq)
+    go (no _) eq = ap (elim [ yes _ ↦ true | no _ ↦ false ]) eq
+
+-- Rewriting `setting.program`, `setting.image.instance`, and `site.callee.id` into `enter`.
+enter_stage0 : (setting : Setting) (site : CallSite) (id : ℕ)
+    → setting.program ≡ stage0_program
+    → setting.image.instance ≡ no_instances
+    → site.callee.id ≡ id
+    → enter (program_in setting) (call site.callee site.arguments site.result_type)
+      ≡ RattleDenotation.Program.tree_for stage0_program
+          (stage0_functions id)
+          (call site.callee site.arguments site.result_type)
+enter_stage0 setting site id is_prog is_no_inst is_id =
+    let p1 : enter (program_in setting) (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.enter setting.program
+            (call site.callee site.arguments site.result_type) =
+      ap
+        (λ inst.
+          RattleInstances.Program.or_instance
+            (RattleInstances.Program.with_instances setting.program inst) (inst site.callee)
+            (call site.callee site.arguments site.result_type))
+        is_no_inst in
+    let p2 : RattleDenotation.Program.enter setting.program
+          (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.enter stage0_program
+            (call site.callee site.arguments site.result_type) =
+      ap
+        (λ prog.
+          RattleDenotation.Program.enter prog (call site.callee site.arguments site.result_type))
+        is_prog in
+    let p3 : RattleDenotation.Program.enter stage0_program
+          (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.tree_for stage0_program (stage0_functions id)
+            (call site.callee site.arguments site.result_type) =
+      ap
+        (λ i.
+          RattleDenotation.Program.tree_for stage0_program (stage0_functions i)
+            (call site.callee site.arguments site.result_type))
+        is_id in
+    p1 ∙ p2 ∙ p3
+
+-- Step through `reserve for_frame` and immediately fault when the body is `node fault`.
+reaches_reserve_fault :
+    {host : Host} {setting : Setting} {Goal : State (arm64 host darwin_stage0_abi) → Type 0}
+    {start : State (arm64 host darwin_stage0_abi)} {callers : List (Value → Tree (Op ⊕ Call) Value)}
+    (k : Unit {0} → Tree (Op ⊕ Call) Value)
+    → start.thread ≡ at_node (op (inl (reserve for_frame)) k) callers
+    → k tt ≡ node fault
+    → Reaches (arm64 host darwin_stage0_abi) setting Goal start
+reaches_reserve_fault {host} {setting} {Goal} {start} {callers} k at_res body_fault =
+    let start_eq : start ≡ record start {
+      thread = at_node (op (inl (reserve for_frame)) k) callers;
+    } =
+      ap (λ th. record start { thread = th }) at_res in
+    let step_node : Reaches (arm64 host darwin_stage0_abi) setting Goal
+        (record start { thread = at_node (op (inl (reserve for_frame)) k) callers }) =
+      by_step (reserves for_frame k callers)
+        let th_eq : root (k tt) ≡ fault = ap root body_fault ∙ root-node fault in
+          subst⁻¹
+            (λ n. Reaches (arm64 host darwin_stage0_abi) setting Goal (
+              after_step (arm64 host darwin_stage0_abi) setting
+                (record start { thread = at_node (op (inl (reserve for_frame)) k) callers })
+                (at_node n callers) start.memory))
+            th_eq (faults tt) in
+    subst⁻¹ (Reaches (arm64 host darwin_stage0_abi) setting Goal) start_eq step_node
+
+-- Exact two-instruction ARM64 effect for `[Insn.Movz X0 42 0, Insn.Ret]`.
+movz_ret_cpu : (r : Regs) (mem : ℕ → ℕ)
+    → let s1 = step_insn (Insn.Movz X0 42 0) (record { regs = r; mem = mem }) in
+      let s2 = step_insn Insn.Ret s1 in
+      (read_gpr s2.regs X0 ≡ 42)
+      × (s2.regs.pc ≡ read_gpr r LR)
+      × (s2.regs.sp ≡ r.sp)
+      × (read_gpr s2.regs X18 ≡ read_gpr r X18)
+      × ((k : ℕ) → 19 ≤ k → k ≤ 29 → read_gpr s2.regs k ≡ read_gpr r k)
+      × (s2.mem ≡ mem)
+unfolding step_insn read_gpr write_gpr bits u5 u64
+movz_ret_cpu r mem = (refl, grind, refl, grind, λ k lo hi. grind, refl)
+
+-- Exact two-instruction ARM64 effect for `[Insn.AddReg X0 X0 X1, Insn.Ret]`.
+add_reg_ret_cpu : (r : Regs) (mem : ℕ → ℕ) (a b : ℕ)
+    → read_gpr r X0 ≡ a
+    → read_gpr r X1 ≡ b
+    → let s1 = step_insn (Insn.AddReg X0 X0 X1) (record { regs = r; mem = mem }) in
+      let s2 = step_insn Insn.Ret s1 in
+      (read_gpr s2.regs X0 ≡ add64 a b)
+      × (s2.regs.pc ≡ read_gpr r LR)
+      × (s2.regs.sp ≡ r.sp)
+      × (read_gpr s2.regs X18 ≡ read_gpr r X18)
+      × ((k : ℕ) → 19 ≤ k → k ≤ 29 → read_gpr s2.regs k ≡ read_gpr r k)
+      × (s2.mem ≡ mem)
+unfolding step_insn read_gpr write_gpr add64 u5 u64
+add_reg_ret_cpu r mem a b ha hb = (grind, grind, refl, grind, λ k lo hi. grind, refl)
+
+-- Next PC after a non-branch instruction when `pc + 4 < 2^64`.
+step_movz_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 4 < 2 ^ 64
+    → (step_insn (Insn.Movz X0 42 0) (record { regs = r; mem = mem })).regs.pc ≡ pc + 4
+unfolding step_insn add64
+step_movz_pc r mem pc same small = rw same (omega small)
+
+step_add_reg_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 4 < 2 ^ 64
+    → (step_insn (Insn.AddReg X0 X0 X1) (record { regs = r; mem = mem })).regs.pc ≡ pc + 4
+unfolding step_insn add64
+step_add_reg_pc r mem pc same small = rw same (omega small)
+
+-- ## Denotation reduction lemmas for `main_42_fn`
+
+-- Well-typed call to `main_42_fn` reduces to `reserve for_frame` then `pure (int u8 (pos 42))`.
+main_42_denotation_ok :
+    denotation stage0_declarations main_42_fn [] [] (scalar (Ty.int u8_ty))
+    ≡ node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42)))
+main_42_denotation_ok = ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp pure-bind)
+
+eqb_suc_zero : (n : ℕ) → eqb (suc n) 0 ≡ false
+eqb_suc_zero n = grind
+
+-- Non-empty generic arguments to `main_42_fn` fault immediately after `reserve for_frame`.
+main_42_denotation_bad_generics :
+    (g : Concrete) (gs : List Concrete) (args : List Value) (rtype : Concrete)
+    → denotation stage0_declarations main_42_fn (g ∷ gs) args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+main_42_denotation_bad_generics g gs args rtype =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw (eqb_suc_zero (length gs)) (fault-bind _))
+
+-- Wrong result type for `main_42_fn` faults immediately after `reserve for_frame`.
+main_42_denotation_bad_result : (args : List Value) (rtype : Concrete)
+    → (scalar (Ty.int u8_ty) ≡ rtype → ⊥)
+    → denotation stage0_declarations main_42_fn [] args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+main_42_denotation_bad_result args rtype neq =
+    let st_false : same_type (scalar (Ty.int u8_ty)) rtype ≡ false =
+      same_type_false (scalar (Ty.int u8_ty)) rtype neq in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw st_false (simp (pure-bind, fault-bind)))
+
+-- Non-empty arguments to `main_42_fn` fault immediately after `reserve for_frame`.
+main_42_denotation_bad_args : (a : Value) (rest : List Value)
+    → denotation stage0_declarations main_42_fn [] (a ∷ rest) (scalar (Ty.int u8_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+main_42_denotation_bad_args a rest =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, fault-bind))
+
+-- ## Theorem 1: `main_42_implements`
+
+main_42_reaches_ok : (host : Host) (setting : Setting) (main_addr : ℕ)
+    → setting.program ≡ stage0_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image main_addr [ Insn.Movz X0 42 0, Insn.Ret ]
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 0) (scalar (Ty.int u8_ty)) way) ≡ some main_addr)
+    → (site : CallSite) (start : State (arm64 host darwin_stage0_abi)) → site.callee.id ≡ 0
+    → site.callee.generic_args ≡ []
+    → site.result_type ≡ scalar (Ty.int u8_ty)
+    → site.arguments ≡ []
+    → IsEntry (arm64 host darwin_stage0_abi) setting site start
+    → Reaches
+        (arm64 host darwin_stage0_abi)
+        setting
+        (λ next. IsExit (arm64 host darwin_stage0_abi) setting site start next ⊎ ⊥)
+        start
+main_42_reaches_ok host setting main_addr is_prog is_no_inst
+      (cons_code {next = addr1} has_movz (cons_code has_ret _)) has_entry site start id_zero g_eq
+      r_eq a_eq entry =
+    let P = arm64 host darwin_stage0_abi in
+    -- 1. Identify `start.thread` as `reserve for_frame` followed by `pure (int u8 (pos 42))`.
+    let tree_eq : enter (program_in setting) (call site.callee site.arguments site.result_type)
+        ≡ node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42))) =
+      enter_stage0 setting site 0 is_prog is_no_inst id_zero
+      ∙ ap₂ (λ ga rt. denotation stage0_declarations main_42_fn ga site.arguments rt) g_eq r_eq
+      ∙ ap (λ args. denotation stage0_declarations main_42_fn [] args (scalar (Ty.int u8_ty))) a_eq
+      ∙ main_42_denotation_ok in
+    let th_eq : start.thread ≡ at_node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42)))
+          site.callers =
+      entry.has_entered
+      ∙ ap (λ t. resumed t site.callers) tree_eq
+      ∙ ap (λ n. at_node n site.callers) (root-node _) in
+    -- 2. Determine `start.cpu.registers.pc ≡ main_addr`.
+    let callee_eq : site.callee ≡ as_callee 0 =
+      ap₂ (λ i ga. record { id = i; generic_args = ga }) id_zero g_eq in
+    let at_entry : some main_addr ≡ some start.cpu.registers.pc =
+      sym (has_entry site.way)
+      ∙ ap₂ (λ c rt. setting.image.entry (function c rt site.way)) (sym callee_eq) (sym r_eq)
+      ∙ entry.is_call.is_at in
+    let pc0_eq : start.cpu.registers.pc ≡ main_addr = sym (some-injective main_addr _ at_entry) in
+    -- 3. Execute MIR `reserve for_frame`, then ARM64 `Movz X0 42 0`, then ARM64 `Ret`, then arrive.
+    let s0 = record start {
+      thread = at_node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42))) site.callers;
+    } in
+    let start_is_s0 : start ≡ s0 = ap (λ th. record start { thread = th }) th_eq in
+    let rd_rights : ℕ → Bool = λ a.
+      is_readable setting start.memory start.touched a
+      || in_cache setting.image a && (the_cache P setting).is_fixed start.tables a in
+    let wr_rights : ℕ → Bool = is_writable setting start.memory start.touched in
+    let has_movz_at : HasInst host setting.image s0.cpu.registers.pc (Insn.Movz X0 42 0) addr1 =
+      subst⁻¹ (λ p. HasInst host setting.image p (Insn.Movz X0 42 0) addr1) pc0_eq has_movz in
+    let (may_movz, det_movz) =
+      executes_pure {readable = rd_rights} {writable = wr_rights} has_movz_at refl in
+    let reaches_s0 : Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) s0 =
+      by_step (reserves for_frame (λ _. pure (int u8_ty (pos 42))) site.callers) (
+        by_instruction may_movz λ cpu1 step1.
+          let cpu1_eq : from_arm64_state (step_insn (Insn.Movz X0 42 0) (to_arm64_state start.cpu))
+              ≡ cpu1 =
+            det_movz cpu1 step1 in
+          let pc1_eq : cpu1.registers.pc ≡ addr1 =
+            ap (λ c. c.registers.pc) (sym cpu1_eq)
+            ∙ step_movz_pc start.cpu.registers start.cpu.bytes main_addr pc0_eq has_movz.in_u64
+            ∙ sym has_movz.next_pc in
+          let has_ret_at : HasInst host setting.image cpu1.registers.pc Insn.Ret _ =
+            subst⁻¹ (λ p. HasInst host setting.image p Insn.Ret _) pc1_eq has_ret in
+          let (may_ret, det_ret) =
+            executes_pure {readable = rd_rights} {writable = wr_rights} has_ret_at refl in
+          by_instruction may_ret λ cpu2 step2.
+            let cpu2_eq : from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu1)) ≡ cpu2 =
+              det_ret cpu2 step2 in
+            let s2_eq : from_arm64_state
+                  (step_insn Insn.Ret (step_insn (Insn.Movz X0 42 0) (to_arm64_state start.cpu)))
+                ≡ cpu2 =
+              ap (λ c. from_arm64_state (step_insn Insn.Ret (to_arm64_state c))) cpu1_eq
+              ∙ cpu2_eq in
+            let (hx0, hpc, hsp, hx18, hcs, hmem) =
+              movz_ret_cpu start.cpu.registers start.cpu.bytes in
+            let x0_is_42 : read_gpr cpu2.registers X0 ≡ 42 =
+              ap (λ c. read_gpr c.registers X0) (sym s2_eq) ∙ hx0 in
+            let pc_is_lr : cpu2.registers.pc ≡ read_gpr start.cpu.registers LR =
+              ap (λ c. c.registers.pc) (sym s2_eq) ∙ hpc in
+            let sp_eq : cpu2.registers.sp ≡ start.cpu.registers.sp =
+              ap (λ c. c.registers.sp) (sym s2_eq) ∙ hsp in
+            let x18_eq : read_gpr cpu2.registers X18 ≡ read_gpr start.cpu.registers X18 =
+              ap (λ c. read_gpr c.registers X18) (sym s2_eq) ∙ hx18 in
+            let cs_eq : (k : ℕ)
+                → 19 ≤ k
+                → k ≤ 29
+                → read_gpr cpu2.registers k ≡ read_gpr start.cpu.registers k =
+              λ k lo hi. ap (λ c. read_gpr c.registers k) (sym s2_eq) ∙ hcs k lo hi in
+            let bytes_eq : cpu2.bytes ≡ start.cpu.bytes = ap (λ c. c.bytes) (sym s2_eq) ∙ hmem in
+            let final_state =
+              after_instruction P setting
+                (after_instruction P setting
+                  (after_step P setting s0 (at_node (root (pure (int u8_ty (pos 42)))) site.callers)
+                    start.memory)
+                  cpu1)
+                cpu2 in
+            let ret_rep : Represents (RattleFunction.Simulation.encoding P setting final_state)
+                (int u8_ty (pos 42)) (read_gpr cpu2.registers X0) =
+              subst⁻¹
+                (Represents (RattleFunction.Simulation.encoding P setting final_state)
+                  (int u8_ty (pos 42)))
+                (x0_is_42 ∙ sym unfold u64 in refl) (integer {ty = u8_ty} (pos 42)) in
+            let darwin_ret : DarwinReturns
+                (RattleFunction.Simulation.encoding P setting final_state) start.cpu
+                (int u8_ty (pos 42)) cpu2 =
+              record {
+                returns_in_x0 = ret_rep;
+                returns_to_lr = pc_is_lr;
+                preserves = record {
+                  same_sp = sp_eq;
+                  preserves_x18 = x18_eq;
+                  preserves_callee_saved = cs_eq;
+                };
+              } in
+            let is_ret : IsReturn P setting (RattleFunction.Function.routine_of site) site.arguments
+                start (int u8_ty (pos 42)) final_state =
+              record {
+                in_sync =
+                    subst⁻¹
+                      (RattleFunction.Agreement.Agree (PointsToCode setting.image) start.memory)
+                      bytes_eq entry.is_call.in_sync;
+                returns = darwin_ret;
+                memory =
+                    subst⁻¹ (MayBecome setting _ start.memory start.cpu.bytes start.memory) bytes_eq
+                      (may_become_refl setting _ start.memory start.cpu.bytes);
+                tables = no_updates;
+              } in
+            let exit : IsExit P setting site start final_state = record {
+              result = int u8_ty (pos 42);
+              is_returning =
+                  ap (λ n. at_node n site.callers) (root-node (ret (int u8_ty (pos 42))));
+              is_return = is_ret;
+              same_frames = refl;
+            } in
+            arrives (inl exit)) in
+    subst⁻¹ (Reaches P setting λ next. IsExit P setting site start next ⊎ ⊥) start_is_s0 reaches_s0
+
+pub main_42_implements : (host : Host) (setting : Setting) (main_addr : ℕ)
+    → setting.program ≡ stage0_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image main_addr [ Insn.Movz X0 42 0, Insn.Ret ]
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 0) (scalar (Ty.int u8_ty)) way) ≡ some main_addr)
+    → Implements (arm64 host darwin_stage0_abi) setting 0
+main_42_implements host setting main_addr is_prog is_no_inst has_code has_entry site start id_zero
+      entry =
+    record {
+      Invariant = λ now. now ≡ start;
+      at_start = refl;
+      is_kept = λ now same.
+          subst⁻¹
+            (λ cur.
+              Reaches (arm64 host darwin_stage0_abi) setting
+                (λ next.
+                  IsExit (arm64 host darwin_stage0_abi) setting site start next
+                  ⊎ (RattleFunction.Function.BothMoved (arm64 host darwin_stage0_abi) setting cur
+                        next
+                      × ((next ≡ start)
+                          ⊎ RattleFunction.Function.CallsThen (arm64 host darwin_stage0_abi) setting
+                              (λ s. s ≡ start) next)))
+                cur)
+            same (go_generics site.callee.generic_args refl);
+    }
+  where
+    P : Processor
+    P = arm64 host darwin_stage0_abi
+
+    Goal : State P → Type 0
+    Goal next =
+        IsExit P setting site start next
+        ⊎ (RattleFunction.Function.BothMoved P setting start next
+            × ((next ≡ start) ⊎ RattleFunction.Function.CallsThen P setting (λ s. s ≡ start) next))
+
+    lift_exit :
+        Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) start
+        → Reaches P setting Goal start
+    lift_exit r =
+        RattleFunction.Proofs.Compose.reaches_then 0 0
+          (λ _ _ _ h. arrives (elim h [ inl e ↦ inl e | inr b ↦ absurd b ])) r omega omega
+
+    go_args :
+        site.callee.generic_args ≡ []
+        → site.result_type ≡ scalar (Ty.int u8_ty)
+        → (args : List Value) → site.arguments ≡ args
+        → Reaches P setting Goal start
+    go_args g_eq r_eq [] a_eq = lift_exit (
+        main_42_reaches_ok host setting main_addr is_prog is_no_inst has_code has_entry site start
+          id_zero g_eq r_eq a_eq entry)
+    go_args g_eq r_eq (a ∷ rest) a_eq =
+        let tree_eq =
+          enter_stage0 setting site 0 is_prog is_no_inst id_zero
+          ∙ ap₂ (λ ga rt. denotation stage0_declarations main_42_fn ga site.arguments rt) g_eq r_eq
+          ∙ ap (λ xs. denotation stage0_declarations main_42_fn [] xs (scalar (Ty.int u8_ty))) a_eq
+          ∙ main_42_denotation_bad_args a rest in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+    go_result :
+        site.callee.generic_args ≡ []
+        → (d : Dec (scalar (Ty.int u8_ty) ≡ site.result_type))
+        → compare_concrete (scalar (Ty.int u8_ty)) site.result_type ≡ d
+        → Reaches P setting Goal start
+    go_result g_eq (yes eq) _ = go_args g_eq (sym eq) site.arguments refl
+    go_result g_eq (no neq) _ =
+        let tree_eq =
+          enter_stage0 setting site 0 is_prog is_no_inst id_zero
+          ∙ ap (λ ga. denotation stage0_declarations main_42_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ main_42_denotation_bad_result site.arguments site.result_type neq in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+    go_generics :
+        (gargs : List Concrete) → site.callee.generic_args ≡ gargs → Reaches P setting Goal start
+    go_generics [] g_eq =
+        go_result g_eq (compare_concrete (scalar (Ty.int u8_ty)) site.result_type) refl
+    go_generics (g ∷ gs) g_eq =
+        let tree_eq =
+          enter_stage0 setting site 0 is_prog is_no_inst id_zero
+          ∙ ap (λ ga. denotation stage0_declarations main_42_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ main_42_denotation_bad_generics g gs site.arguments site.result_type in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+-- ## Denotation reduction lemmas for `add_u64_fn`
+
+add_u64_denotation_bad_generics :
+    (g : Concrete) (gs : List Concrete) (args : List Value) (rtype : Concrete)
+    → denotation stage0_declarations add_u64_fn (g ∷ gs) args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+add_u64_denotation_bad_generics g gs args rtype =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw (eqb_suc_zero (length gs)) (fault-bind _))
+
+add_u64_denotation_bad_result : (args : List Value) (rtype : Concrete)
+    → (scalar (Ty.int u64_ty) ≡ rtype → ⊥)
+    → denotation stage0_declarations add_u64_fn [] args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+add_u64_denotation_bad_result args rtype neq =
+    let st_false : same_type (scalar (Ty.int u64_ty)) rtype ≡ false =
+      same_type_false (scalar (Ty.int u64_ty)) rtype neq in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw st_false (simp (pure-bind, fault-bind)))
+
+has_type_u64_of_lt : (n : ℕ)
+    → ltb n (2 ^ 64) ≡ true
+    → RattleDenotation.Context.has_type
+        (record { declarations = stage0_declarations; environment = [] })
+        (int u64_ty (pos n))
+        (Ty.int u64_ty)
+      ≡ true
+has_type_u64_of_lt n h = grind h
+
+wrap_u64_add : (a b : ℕ) → wrap u64_ty (pos a +ℤ pos b) ≡ pos ((a + b) % 2 ^ 64)
+wrap_u64_add a b = grind
+
+-- For any `a, b < 2^64`, `add_u64_fn` evaluates to `reserve for_frame` then `pure (int u64 (pos ((a + b) % 2^64)))`.
+add_u64_denotation_ok : (a b : ℕ)
+    → ltb a (2 ^ 64) ≡ true
+    → ltb b (2 ^ 64) ≡ true
+    → denotation stage0_declarations add_u64_fn []
+        [ int u64_ty (pos a), int u64_ty (pos b) ]
+        (scalar (Ty.int u64_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. pure (int u64_ty (pos ((a + b) % 2 ^ 64))))
+add_u64_denotation_ok a b ha hb =
+    let hsum : ltb ((a + b) % 2 ^ 64) (2 ^ 64) ≡ true =
+      (ltb-eq-true_iff ((a + b) % 2 ^ 64) (2 ^ 64)).1 omega in
+    let hta = has_type_u64_of_lt a ha in
+    let htb = has_type_u64_of_lt b hb in
+    let hts = has_type_u64_of_lt ((a + b) % 2 ^ 64) hsum in
+    let hwrap = wrap_u64_add a b in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, hta, htb, hwrap, hts))
+
+-- If `have_types` returns `false`, `add_u64_fn` faults immediately after `reserve for_frame`.
+add_u64_denotation_ill_typed_args : (args : List Value)
+    → RattleDenotation.Context.have_types
+        (record { declarations = stage0_declarations; environment = [] })
+        args
+        [ Ty.int u64_ty, Ty.int u64_ty ]
+      ≡ false
+    → denotation stage0_declarations add_u64_fn [] args (scalar (Ty.int u64_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+add_u64_denotation_ill_typed_args args bad =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, bad, fault-bind))
+
+-- Extract `(a, b, a < 2^64, b < 2^64)` whenever `have_types ... args [u64, u64] ≡ true`.
+extract_u64_val : (v : Value)
+    → RattleDenotation.Context.has_type
+        (record { declarations = stage0_declarations; environment = [] })
+        v
+        (Ty.int u64_ty)
+      ≡ true
+    → (n : ℕ) × (ltb n (2 ^ 64) ≡ true) × (v ≡ int u64_ty (pos n))
+extract_u64_val (int u64_ty (pos n)) h = (n, grind h, refl)
+extract_u64_val (int u64_ty (negsuc _)) h = absurd (grind h)
+extract_u64_val (int u8_ty _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u16 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u32 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u128 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i8 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i16 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i32 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i64 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i128 _) h = absurd (grind h)
+extract_u64_val RattleLanguage.Value.unit h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.bool _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.float _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.maybe_nan _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.ptr _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.aggregate _ _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.any_bytes _ _) h = absurd (grind h)
+
+extract_two_u64 : (args : List Value)
+    → RattleDenotation.Context.have_types
+        (record { declarations = stage0_declarations; environment = [] })
+        args
+        [ Ty.int u64_ty, Ty.int u64_ty ]
+      ≡ true
+    → (a b : ℕ) × (ltb a (2 ^ 64) ≡ true)
+      × (ltb b (2 ^ 64) ≡ true)
+      × (args ≡ [ int u64_ty (pos a), int u64_ty (pos b) ])
+extract_two_u64 [] h = absurd (grind h)
+extract_two_u64 [ _ ] h = absurd (grind h)
+extract_two_u64 (_ ∷ _ ∷ _ ∷ _) h = absurd (grind h)
+extract_two_u64 [ v0, v1 ] h =
+    let h0 : RattleDenotation.Context.has_type
+          (record { declarations = stage0_declarations; environment = [] }) v0 (Ty.int u64_ty)
+        ≡ true =
+      grind_qf only h in
+    let h1 : RattleDenotation.Context.has_type
+          (record { declarations = stage0_declarations; environment = [] }) v1 (Ty.int u64_ty)
+        ≡ true =
+      grind_qf only h in
+    let (a, ha, ea) = extract_u64_val v0 h0 in
+    let (b, hb, eb) = extract_u64_val v1 h1 in (a, b, ha, hb, ap₂ (λ x y. [ x, y ]) ea eb)
+
+-- Extract `word ≡ u64 n` from `Represents encoding (int u64 (pos n)) word`.
+rep_u64_word : {encoding : RattleFunction.Processor.Encoding} {n word : ℕ}
+    → Represents encoding (int u64_ty (pos n)) word
+    → word ≡ u64 n
+rep_u64_word (integer _) = refl
+
+-- ## Theorem 2: `add_u64_implements`
+
+add_u64_reaches_ok : (host : Host) (setting : Setting) (add_addr : ℕ)
+    → setting.program ≡ stage0_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image add_addr [ Insn.AddReg X0 X0 X1, Insn.Ret ]
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 1) (scalar (Ty.int u64_ty)) way) ≡ some add_addr)
+    → (site : CallSite) (start : State (arm64 host darwin_stage0_abi)) (a b : ℕ)
+    → site.callee.id ≡ 1
+    → site.callee.generic_args ≡ []
+    → site.result_type ≡ scalar (Ty.int u64_ty)
+    → site.arguments ≡ [ int u64_ty (pos a), int u64_ty (pos b) ]
+    → ltb a (2 ^ 64) ≡ true
+    → ltb b (2 ^ 64) ≡ true
+    → IsEntry (arm64 host darwin_stage0_abi) setting site start
+    → Reaches
+        (arm64 host darwin_stage0_abi)
+        setting
+        (λ next. IsExit (arm64 host darwin_stage0_abi) setting site start next ⊎ ⊥)
+        start
+add_u64_reaches_ok host setting add_addr is_prog is_no_inst
+      (cons_code {next = addr1} has_add (cons_code has_ret _)) has_entry site start a b id_one g_eq
+      r_eq a_eq ha hb entry =
+    let P = arm64 host darwin_stage0_abi in
+    let res_val : Value = int u64_ty (pos ((a + b) % 2 ^ 64)) in
+    -- 1. Identify `start.thread` as `reserve for_frame` followed by `pure (int u64 (pos ((a+b) % 2^64)))`.
+    let tree_eq : enter (program_in setting) (call site.callee site.arguments site.result_type)
+        ≡ node (op (inl (reserve for_frame)) λ _. pure res_val) =
+      enter_stage0 setting site 1 is_prog is_no_inst id_one
+      ∙ ap₂ (λ ga rt. denotation stage0_declarations add_u64_fn ga site.arguments rt) g_eq r_eq
+      ∙ ap (λ args. denotation stage0_declarations add_u64_fn [] args (scalar (Ty.int u64_ty))) a_eq
+      ∙ add_u64_denotation_ok a b ha hb in
+    let th_eq : start.thread ≡ at_node (op (inl (reserve for_frame)) λ _. pure res_val)
+          site.callers =
+      entry.has_entered
+      ∙ ap (λ t. resumed t site.callers) tree_eq
+      ∙ ap (λ n. at_node n site.callers) (root-node _) in
+    -- 2. Extract register values `X0 ≡ a` and `X1 ≡ b` from `DarwinAbi.Passes`.
+    let args_rep =
+      subst (λ xs. RattleArm64.DarwinAbi.ArgsInRegs _ start.cpu.registers 0 xs) a_eq
+        entry.is_call.passes.args in
+    let a_lt : a < 2 ^ 64 = (ltb-eq-true_iff a (2 ^ 64)).0 ha in
+    let b_lt : b < 2 ^ 64 = (ltb-eq-true_iff b (2 ^ 64)).0 hb in
+    let x0_eq : read_gpr start.cpu.registers X0 ≡ a =
+      rep_u64_word args_rep.1 ∙ unfold u64 in omega a_lt in
+    let x1_eq : read_gpr start.cpu.registers X1 ≡ b =
+      rep_u64_word args_rep.2.1 ∙ unfold u64 in omega b_lt in
+    -- 3. Determine `start.cpu.registers.pc ≡ add_addr`.
+    let callee_eq : site.callee ≡ as_callee 1 =
+      ap₂ (λ i ga. record { id = i; generic_args = ga }) id_one g_eq in
+    let at_entry : some add_addr ≡ some start.cpu.registers.pc =
+      sym (has_entry site.way)
+      ∙ ap₂ (λ c rt. setting.image.entry (function c rt site.way)) (sym callee_eq) (sym r_eq)
+      ∙ entry.is_call.is_at in
+    let pc0_eq : start.cpu.registers.pc ≡ add_addr = sym (some-injective add_addr _ at_entry) in
+    -- 4. Step MIR `reserve for_frame`, then ARM64 `AddReg X0 X0 X1`, then ARM64 `Ret`, then arrive.
+    let s0 = record start {
+      thread = at_node (op (inl (reserve for_frame)) λ _. pure res_val) site.callers;
+    } in
+    let start_is_s0 : start ≡ s0 = ap (λ th. record start { thread = th }) th_eq in
+    let rd_rights : ℕ → Bool = λ a.
+      is_readable setting start.memory start.touched a
+      || in_cache setting.image a && (the_cache P setting).is_fixed start.tables a in
+    let wr_rights : ℕ → Bool = is_writable setting start.memory start.touched in
+    let has_add_at : HasInst host setting.image s0.cpu.registers.pc (Insn.AddReg X0 X0 X1) addr1 =
+      subst⁻¹ (λ p. HasInst host setting.image p (Insn.AddReg X0 X0 X1) addr1) pc0_eq has_add in
+    let (may_add, det_add) =
+      executes_pure {readable = rd_rights} {writable = wr_rights} has_add_at refl in
+    let reaches_s0 : Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) s0 =
+      by_step (reserves for_frame (λ _. pure res_val) site.callers) (
+        by_instruction may_add λ cpu1 step1.
+          let cpu1_eq : from_arm64_state
+                (step_insn (Insn.AddReg X0 X0 X1) (to_arm64_state start.cpu))
+              ≡ cpu1 =
+            det_add cpu1 step1 in
+          let pc1_eq : cpu1.registers.pc ≡ addr1 =
+            ap (λ c. c.registers.pc) (sym cpu1_eq)
+            ∙ step_add_reg_pc start.cpu.registers start.cpu.bytes add_addr pc0_eq has_add.in_u64
+            ∙ sym has_add.next_pc in
+          let has_ret_at : HasInst host setting.image cpu1.registers.pc Insn.Ret _ =
+            subst⁻¹ (λ p. HasInst host setting.image p Insn.Ret _) pc1_eq has_ret in
+          let (may_ret, det_ret) =
+            executes_pure {readable = rd_rights} {writable = wr_rights} has_ret_at refl in
+          by_instruction may_ret λ cpu2 step2.
+            let cpu2_eq : from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu1)) ≡ cpu2 =
+              det_ret cpu2 step2 in
+            let s2_eq : from_arm64_state
+                  (step_insn Insn.Ret (step_insn (Insn.AddReg X0 X0 X1) (to_arm64_state start.cpu)))
+                ≡ cpu2 =
+              ap (λ c. from_arm64_state (step_insn Insn.Ret (to_arm64_state c))) cpu1_eq
+              ∙ cpu2_eq in
+            let (hx0, hpc, hsp, hx18, hcs, hmem) =
+              add_reg_ret_cpu start.cpu.registers start.cpu.bytes a b x0_eq x1_eq in
+            let x0_is_sum : read_gpr cpu2.registers X0 ≡ u64 ((a + b) % 2 ^ 64) =
+              ap (λ c. read_gpr c.registers X0) (sym s2_eq) ∙ hx0 ∙ unfold add64 u64 in omega in
+            let pc_is_lr : cpu2.registers.pc ≡ read_gpr start.cpu.registers LR =
+              ap (λ c. c.registers.pc) (sym s2_eq) ∙ hpc in
+            let sp_eq : cpu2.registers.sp ≡ start.cpu.registers.sp =
+              ap (λ c. c.registers.sp) (sym s2_eq) ∙ hsp in
+            let x18_eq : read_gpr cpu2.registers X18 ≡ read_gpr start.cpu.registers X18 =
+              ap (λ c. read_gpr c.registers X18) (sym s2_eq) ∙ hx18 in
+            let cs_eq : (k : ℕ)
+                → 19 ≤ k
+                → k ≤ 29
+                → read_gpr cpu2.registers k ≡ read_gpr start.cpu.registers k =
+              λ k lo hi. ap (λ c. read_gpr c.registers k) (sym s2_eq) ∙ hcs k lo hi in
+            let bytes_eq : cpu2.bytes ≡ start.cpu.bytes = ap (λ c. c.bytes) (sym s2_eq) ∙ hmem in
+            let final_state =
+              after_instruction P setting
+                (after_instruction P setting
+                  (after_step P setting s0 (at_node (root (pure res_val)) site.callers)
+                    start.memory)
+                  cpu1)
+                cpu2 in
+            let ret_rep : Represents (RattleFunction.Simulation.encoding P setting final_state)
+                res_val (read_gpr cpu2.registers X0) =
+              subst⁻¹
+                (Represents (RattleFunction.Simulation.encoding P setting final_state) res_val)
+                x0_is_sum (integer {ty = u64_ty} (pos ((a + b) % 2 ^ 64))) in
+            let darwin_ret : DarwinReturns
+                (RattleFunction.Simulation.encoding P setting final_state) start.cpu res_val cpu2 =
+              record {
+                returns_in_x0 = ret_rep;
+                returns_to_lr = pc_is_lr;
+                preserves = record {
+                  same_sp = sp_eq;
+                  preserves_x18 = x18_eq;
+                  preserves_callee_saved = cs_eq;
+                };
+              } in
+            let is_ret : IsReturn P setting (RattleFunction.Function.routine_of site) site.arguments
+                start res_val final_state =
+              record {
+                in_sync =
+                    subst⁻¹
+                      (RattleFunction.Agreement.Agree (PointsToCode setting.image) start.memory)
+                      bytes_eq entry.is_call.in_sync;
+                returns = darwin_ret;
+                memory =
+                    subst⁻¹ (MayBecome setting _ start.memory start.cpu.bytes start.memory) bytes_eq
+                      (may_become_refl setting _ start.memory start.cpu.bytes);
+                tables = no_updates;
+              } in
+            let exit : IsExit P setting site start final_state = record {
+              result = res_val;
+              is_returning = ap (λ n. at_node n site.callers) (root-node (ret res_val));
+              is_return = is_ret;
+              same_frames = refl;
+            } in
+            arrives (inl exit)) in
+    subst⁻¹ (Reaches P setting λ next. IsExit P setting site start next ⊎ ⊥) start_is_s0 reaches_s0
+
+pub add_u64_implements : (host : Host) (setting : Setting) (add_addr : ℕ)
+    → setting.program ≡ stage0_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image add_addr [ Insn.AddReg X0 X0 X1, Insn.Ret ]
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 1) (scalar (Ty.int u64_ty)) way) ≡ some add_addr)
+    → Implements (arm64 host darwin_stage0_abi) setting 1
+add_u64_implements host setting add_addr is_prog is_no_inst has_code has_entry site start id_one
+      entry =
+    record {
+      Invariant = λ now. now ≡ start;
+      at_start = refl;
+      is_kept = λ now same.
+          subst⁻¹
+            (λ cur.
+              Reaches (arm64 host darwin_stage0_abi) setting
+                (λ next.
+                  IsExit (arm64 host darwin_stage0_abi) setting site start next
+                  ⊎ (RattleFunction.Function.BothMoved (arm64 host darwin_stage0_abi) setting cur
+                        next
+                      × ((next ≡ start)
+                          ⊎ RattleFunction.Function.CallsThen (arm64 host darwin_stage0_abi) setting
+                              (λ s. s ≡ start) next)))
+                cur)
+            same (go_generics site.callee.generic_args refl);
+    }
+  where
+    P : Processor
+    P = arm64 host darwin_stage0_abi
+
+    Goal : State P → Type 0
+    Goal next =
+        IsExit P setting site start next
+        ⊎ (RattleFunction.Function.BothMoved P setting start next
+            × ((next ≡ start) ⊎ RattleFunction.Function.CallsThen P setting (λ s. s ≡ start) next))
+
+    lift_exit :
+        Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) start
+        → Reaches P setting Goal start
+    lift_exit r =
+        RattleFunction.Proofs.Compose.reaches_then 0 0
+          (λ _ _ _ h. arrives (elim h [ inl e ↦ inl e | inr b ↦ absurd b ])) r omega omega
+
+    go_args :
+        site.callee.generic_args ≡ []
+        → site.result_type ≡ scalar (Ty.int u64_ty)
+        → (ok : Bool)
+        → RattleDenotation.Context.have_types
+            (record { declarations = stage0_declarations; environment = [] })
+            site.arguments
+            [ Ty.int u64_ty, Ty.int u64_ty ]
+          ≡ ok
+        → Reaches P setting Goal start
+    go_args g_eq r_eq true ht =
+        let (a, b, ha, hb, a_eq) = extract_two_u64 site.arguments ht in
+        lift_exit (
+          add_u64_reaches_ok host setting add_addr is_prog is_no_inst has_code has_entry site start
+            a b id_one g_eq r_eq a_eq ha hb entry)
+    go_args g_eq r_eq false ht =
+        let tree_eq =
+          enter_stage0 setting site 1 is_prog is_no_inst id_one
+          ∙ ap₂ (λ ga rt. denotation stage0_declarations add_u64_fn ga site.arguments rt) g_eq r_eq
+          ∙ add_u64_denotation_ill_typed_args site.arguments ht in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+    go_result :
+        site.callee.generic_args ≡ []
+        → (d : Dec (scalar (Ty.int u64_ty) ≡ site.result_type))
+        → compare_concrete (scalar (Ty.int u64_ty)) site.result_type ≡ d
+        → Reaches P setting Goal start
+    go_result g_eq (yes eq) _ =
+        go_args g_eq (sym eq)
+          (RattleDenotation.Context.have_types
+            (record { declarations = stage0_declarations; environment = [] }) site.arguments
+            [ Ty.int u64_ty, Ty.int u64_ty ])
+          refl
+    go_result g_eq (no neq) _ =
+        let tree_eq =
+          enter_stage0 setting site 1 is_prog is_no_inst id_one
+          ∙ ap (λ ga. denotation stage0_declarations add_u64_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ add_u64_denotation_bad_result site.arguments site.result_type neq in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+    go_generics :
+        (gargs : List Concrete) → site.callee.generic_args ≡ gargs → Reaches P setting Goal start
+    go_generics [] g_eq =
+        go_result g_eq (compare_concrete (scalar (Ty.int u64_ty)) site.result_type) refl
+    go_generics (g ∷ gs) g_eq =
+        let tree_eq =
+          enter_stage0 setting site 1 is_prog is_no_inst id_one
+          ∙ ap (λ ga. denotation stage0_declarations add_u64_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ add_u64_denotation_bad_generics g gs site.arguments site.result_type in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault {host = host} (λ _. node fault) th_eq refl
+
+-- ## Theorem 3: End-to-end `RattleBehavior.Behavior.Allows` (`main_42_allows`)
+
+abbrev pub main_42_invocation : Invocation
+main_42_invocation = call (as_callee 0) [] (scalar (Ty.int u8_ty))
+
+abbrev pub darwin_stage0_config : RuntimeConfig
+darwin_stage0_config = record {
+  stack_size = 8 * 1024 * 1024;
+  thread_overhead = DARWIN_PAGE_SIZE;
+  table_space = 0;
+  uses_avx512 = false;
+  inputs = none;
+}
+
+abbrev pub main_42_source : Source
+main_42_source = record {
+  program = stage0_program;
+  main = main_42_invocation;
+  config = darwin_stage0_config;
+}
+
+abbrev pub zero_ledger : Ledger
+zero_ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 }
+
+-- Single-thread Stage-0 ARM64 process executing instructions from `image.bytes` until `return_addr`.
+pub data Stage0ProcessState : Type 0 where
+  stage0_running : Cpu Registers → Stage0ProcessState
+  stage0_exited : (code : ℕ) → Stage0ProcessState
+
+pub data Stage0Step (host : Host) (image : Image) (return_addr : ℕ)
+    : Stage0ProcessState → Stage0ProcessState → Type 0 where
+  exec_step : {before after : Cpu Registers}
+      → before.registers.pc ≢ return_addr
+      → Step host image (plain (λ _. true) λ _. false) before after
+      → Stage0Step host image return_addr (stage0_running before) (stage0_running after)
+  exit_step : {cpu : Cpu Registers}
+      → cpu.registers.pc ≡ return_addr
+      → Stage0Step host image return_addr
+          (stage0_running cpu)
+          (stage0_exited (read_gpr cpu.registers X0 % 256))
+  stayed_exited :
+      {code : ℕ} → Stage0Step host image return_addr (stage0_exited code) (stage0_exited code)
+
+pub record Stage0Run (host : Host) (image : Image) (return_addr : ℕ) (start : Stage0ProcessState)
+    : Type 0 where
+  pub state : (time : ℕ) → Stage0ProcessState
+  pub at_zero : state 0 ≡ start
+  pub steps : (time : ℕ) → Stage0Step host image return_addr (state time) (state (suc time))
+
+abbrev pub stage0_snapshot : Stage0ProcessState → Snapshot
+stage0_snapshot (stage0_running _) = record {
+  status = Status.running;
+  trace = [];
+  ledger = zero_ledger;
+}
+stage0_snapshot (stage0_exited code) = record {
+  status = Status.exited code;
+  trace = [];
+  ledger = zero_ledger;
+}
+
+pub record StartsMain42 (main_addr return_addr : ℕ) (cpu : Cpu Registers) : Type 0 where
+  pub at_main : cpu.registers.pc ≡ main_addr
+  pub has_lr : read_gpr cpu.registers LR ≡ return_addr
+  pub main_not_ret : main_addr ≢ return_addr
+  pub next_not_ret : main_addr + 4 ≢ return_addr
+
+-- Exact MIR machine run for `main_42_source` (4 steps to `halted (returned (int u8 (pos 42))) []`).
+abbrev empty_world : World
+empty_world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev mir_main_42_state : ℕ → MachineState
+mir_main_42_state zero = running [ new_thread main_42_invocation ] empty_world
+mir_main_42_state (suc zero) =
+    running [ at_node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42))) [ pure ] ]
+      empty_world
+mir_main_42_state (suc (suc zero)) =
+    running [ at_node (ret (int u8_ty (pos 42))) [ pure ] ] empty_world
+mir_main_42_state (suc (suc (suc zero))) =
+    running [ at_node (ret (int u8_ty (pos 42))) [] ] empty_world
+mir_main_42_state (suc (suc (suc (suc _)))) = halted (returned (int u8_ty (pos 42))) []
+
+mir_main_42_step :
+    (t : ℕ) → MachineStep stage0_program (mir_main_42_state t) (mir_main_42_state (suc t))
+mir_main_42_step zero =
+    let step0 =
+      schedules [ new_thread main_42_invocation ] empty_world 0 (new_thread main_42_invocation) refl
+        refl (moves (ThreadStep.calls main_42_invocation pure [])) in
+    let entered_eq : root (RattleDenotation.Program.enter stage0_program main_42_invocation)
+        ≡ op (inl (reserve for_frame)) (λ _. pure (int u8_ty (pos 42))) =
+      ap root main_42_denotation_ok ∙ root-node _ in
+    subst
+      (λ n.
+        MachineStep stage0_program (mir_main_42_state 0)
+          (running [ at_node n [ pure ] ] empty_world))
+      entered_eq step0
+mir_main_42_step (suc zero) =
+    let step1 =
+      schedules [ at_node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42))) [ pure ] ]
+        empty_world 0
+        (at_node (op (inl (reserve for_frame)) λ _. pure (int u8_ty (pos 42))) [ pure ]) refl refl
+        (moves (ThreadStep.reserves for_frame (λ _. pure (int u8_ty (pos 42))) [ pure ])) in
+    subst
+      (λ n.
+        MachineStep stage0_program (mir_main_42_state 1)
+          (running [ at_node n [ pure ] ] empty_world))
+      (root-node (ret (int u8_ty (pos 42)))) step1
+mir_main_42_step (suc (suc zero)) =
+    let step2 =
+      schedules [ at_node (ret (int u8_ty (pos 42))) [ pure ] ] empty_world 0
+        (at_node (ret (int u8_ty (pos 42))) [ pure ]) refl refl
+        (moves (ThreadStep.returns (int u8_ty (pos 42)) pure [])) in
+    subst
+      (λ n. MachineStep stage0_program (mir_main_42_state 2) (running [ at_node n [] ] empty_world))
+      (root-node (ret (int u8_ty (pos 42)))) step2
+mir_main_42_step (suc (suc (suc zero))) =
+    schedules [ at_node (ret (int u8_ty (pos 42))) [] ] empty_world 0
+      (at_node (ret (int u8_ty (pos 42))) []) refl refl
+      (halts (at_node (ret (int u8_ty (pos 42))) []) (returned (int u8_ty (pos 42))) refl)
+mir_main_42_step (suc (suc (suc (suc _)))) = pauses (halted (returned (int u8_ty (pos 42))) [])
+
+abbrev mir_main_42_run : Run stage0_program
+mir_main_42_run = record { state = mir_main_42_state; step = mir_main_42_step }
+
+dummy_placement : Placement aarch64_darwin_target
+dummy_placement = record {
+  of_static = λ _. 0;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+mir_main_42_fair :
+    (may_hang : HangingCalls) → IsFair (RattleMachine.Fairness.in_calls may_hang) mir_main_42_run
+unfolding mir_main_42_step
+mir_main_42_fair may_hang = record {
+  to_threads = λ id now. to_threads_go id now;
+  to_writes = λ now. (0, λ time _. ap (RattleLanguage.Options.all _) (no_missed time));
+}
+  where
+    to_threads_go : (id now : ℕ)
+        → (later : ℕ) × now ≤ later
+          × RattleMachine.Fairness.HasTurn
+              (RattleMachine.Fairness.in_calls may_hang)
+              mir_main_42_run id later
+    to_threads_go id zero = (4, omega, λ h. absurd (grind h))
+    to_threads_go id (suc zero) = (4, omega, λ h. absurd (grind h))
+    to_threads_go id (suc (suc zero)) = (4, omega, λ h. absurd (grind h))
+    to_threads_go id (suc (suc (suc zero))) = (4, omega, λ h. absurd (grind h))
+    to_threads_go id (suc (suc (suc (suc n)))) =
+        (suc (suc (suc (suc n))), omega, λ h. absurd (grind h))
+
+    no_missed : (t : ℕ) → RattleMachine.Fairness.missed_writes (mir_main_42_step t) ≡ []
+    no_missed zero = refl
+    no_missed (suc zero) = refl
+    no_missed (suc (suc zero)) = refl
+    no_missed (suc (suc (suc zero))) = refl
+    no_missed (suc (suc (suc (suc _)))) = refl
+
+-- Deterministic ARM64 Stage-0 trace for `[Insn.Movz X0 42 0, Insn.Ret]`.
+stage0_main_42_trace :
+    (host : Host) (image : Image) (main_addr return_addr : ℕ) (start_cpu : Cpu Registers)
+    → HasCode host image main_addr [ Insn.Movz X0 42 0, Insn.Ret ]
+    → StartsMain42 main_addr return_addr start_cpu
+    → (run : Stage0Run host image return_addr (stage0_running start_cpu))
+    → let cpu1 = from_arm64_state (step_insn (Insn.Movz X0 42 0) (to_arm64_state start_cpu)) in
+      let cpu2 = from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu1)) in
+      (run.state 0 ≡ stage0_running start_cpu)
+      × (run.state 1 ≡ stage0_running cpu1)
+      × (run.state 2 ≡ stage0_running cpu2)
+      × ((k : ℕ) → run.state (suc (suc (suc k))) ≡ stage0_exited 42)
+stage0_main_42_trace host image main_addr return_addr start_cpu
+      (cons_code {next = addr1} has_movz (cons_code has_ret _)) starts run =
+    let cpu1 = from_arm64_state (step_insn (Insn.Movz X0 42 0) (to_arm64_state start_cpu)) in
+    let cpu2 = from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu1)) in
+    let s0 : run.state 0 ≡ stage0_running start_cpu = run.at_zero in
+    let step0 : Stage0Step host image return_addr (stage0_running start_cpu) (run.state 1) =
+      subst (λ st. Stage0Step host image return_addr st (run.state 1)) s0 (run.steps 0) in
+    let s1 : run.state 1 ≡ stage0_running cpu1 = go_step0 step0 in
+    let step1 : Stage0Step host image return_addr (stage0_running cpu1) (run.state 2) =
+      subst (λ st. Stage0Step host image return_addr st (run.state 2)) s1 (run.steps 1) in
+    let s2 : run.state 2 ≡ stage0_running cpu2 = go_step1 step1 in
+    let step2 : Stage0Step host image return_addr (stage0_running cpu2) (run.state 3) =
+      subst (λ st. Stage0Step host image return_addr st (run.state 3)) s2 (run.steps 2) in
+    let s3 : run.state 3 ≡ stage0_exited 42 = go_step2 step2 in (s0, s1, s2, stay_exited s3)
+  where
+    cpu1 : Cpu Registers
+    cpu1 = from_arm64_state (step_insn (Insn.Movz X0 42 0) (to_arm64_state start_cpu))
+
+    cpu2 : Cpu Registers
+    cpu2 = from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu1))
+
+    go_step0 : {after : Stage0ProcessState}
+        → Stage0Step host image return_addr (stage0_running start_cpu) after
+        → after ≡ stage0_running cpu1
+    go_step0 (exec_step _ st) =
+        let fetched : RattleArm64.Instruction.fetch_insn image start_cpu.registers.pc
+            ≡ some (Insn.Movz X0 42 0) =
+          subst⁻¹ (λ p. RattleArm64.Instruction.fetch_insn image p ≡ some (Insn.Movz X0 42 0))
+            starts.at_main (has_inst_fetch has_movz) in
+        ap stage0_running
+          (sym (step_deterministic host image (plain (λ _. true) λ _. false) fetched st))
+    go_step0 (exit_step at_ret) = absurd (starts.main_not_ret (sym starts.at_main ∙ at_ret))
+
+    pc1_is_next : cpu1.registers.pc ≡ main_addr + 4
+    pc1_is_next =
+        step_movz_pc start_cpu.registers start_cpu.bytes main_addr starts.at_main has_movz.in_u64
+
+    go_step1 : {after : Stage0ProcessState}
+        → Stage0Step host image return_addr (stage0_running cpu1) after
+        → after ≡ stage0_running cpu2
+    go_step1 (exec_step _ st) =
+        let pc1_addr1 : cpu1.registers.pc ≡ addr1 = pc1_is_next ∙ sym has_movz.next_pc in
+        let fetched : RattleArm64.Instruction.fetch_insn image cpu1.registers.pc ≡ some Insn.Ret =
+          subst⁻¹ (λ p. RattleArm64.Instruction.fetch_insn image p ≡ some Insn.Ret) pc1_addr1
+            (has_inst_fetch has_ret) in
+        ap stage0_running
+          (sym (step_deterministic host image (plain (λ _. true) λ _. false) fetched st))
+    go_step1 (exit_step at_ret) = absurd (starts.next_not_ret (sym pc1_is_next ∙ at_ret))
+
+    go_step2 : {after : Stage0ProcessState}
+        → Stage0Step host image return_addr (stage0_running cpu2) after
+        → after ≡ stage0_exited 42
+    go_step2 (exec_step not_ret _) =
+        let (_, hpc, _, _, _, _) = movz_ret_cpu start_cpu.registers start_cpu.bytes in
+        absurd (not_ret (hpc ∙ starts.has_lr))
+    go_step2 (exit_step _) =
+        let (hx0, _, _, _, _, _) = movz_ret_cpu start_cpu.registers start_cpu.bytes in
+        ap (λ v. stage0_exited (v % 256)) hx0
+
+    stay_step : {after : Stage0ProcessState}
+        → Stage0Step host image return_addr (stage0_exited 42) after
+        → after ≡ stage0_exited 42
+    stay_step stayed_exited = refl
+
+    stay_exited :
+        run.state 3 ≡ stage0_exited 42 → (k : ℕ) → run.state (suc (suc (suc k))) ≡ stage0_exited 42
+    stay_exited s3 zero = s3
+    stay_exited s3 (suc k) =
+        let prev = stay_exited s3 k in
+        stay_step (
+          subst (λ st. Stage0Step host image return_addr st (run.state (suc (suc (suc (suc k))))))
+            prev (run.steps (suc (suc (suc k)))))
+
+abbrev stage0_clock : ℕ → ℕ
+stage0_clock zero = 0
+stage0_clock (suc zero) = 1
+stage0_clock (suc (suc zero)) = 2
+stage0_clock (suc (suc (suc k))) = suc (suc (suc (suc k)))
+
+-- Companion concrete exit-status theorem: at time 3, the ARM64 run has exited with code 42 and empty trace.
+pub main_42_exits_42 :
+    (host : Host) (image : Image) (main_addr return_addr : ℕ) (start_cpu : Cpu Registers)
+    → HasCode host image main_addr [ Insn.Movz X0 42 0, Insn.Ret ]
+    → StartsMain42 main_addr return_addr start_cpu
+    → (run : Stage0Run host image return_addr (stage0_running start_cpu))
+    → stage0_snapshot (run.state 3)
+      ≡ record { status = Status.exited 42; trace = []; ledger = zero_ledger }
+main_42_exits_42 host image main_addr return_addr start_cpu has_code starts run =
+    let (_, _, _, exited) =
+      stage0_main_42_trace host image main_addr return_addr start_cpu has_code starts run in
+    ap stage0_snapshot (exited 0)
+
+-- End-to-end `RattleBehavior.Behavior.Allows` theorem for `fn main() -> u8 { 42 }` on ARM64.
+pub main_42_allows :
+    (host : Host) (image : Image) (main_addr return_addr : ℕ) (may_hang : HangingCalls)
+    (start_cpu : Cpu Registers)
+    → HasCode host image main_addr [ Insn.Movz X0 42 0, Insn.Ret ]
+    → StartsMain42 main_addr return_addr start_cpu
+    → (run : Stage0Run host image return_addr (stage0_running start_cpu))
+    → Allows main_42_source may_hang λ t. stage0_snapshot (run.state t)
+main_42_allows host image main_addr return_addr may_hang start_cpu has_code starts run =
+    let (s0, s1, s2, exited) =
+      stage0_main_42_trace host image main_addr return_addr start_cpu has_code starts run in
+    ∣ record {
+      run = mir_main_42_run;
+      starts = (dummy_placement, refl);
+      is_fair = mir_main_42_fair may_hang;
+      clock = stage0_clock;
+      never_goes_back = clock_mono;
+      never_stops = λ target. (target, clock_ge target);
+      explains = explains_at s0 s1 s2 exited;
+    } ∣₁
+  where
+    clock_mono : (t : ℕ) → stage0_clock t ≤ stage0_clock (suc t)
+    clock_mono zero = omega
+    clock_mono (suc zero) = omega
+    clock_mono (suc (suc zero)) = omega
+    clock_mono (suc (suc (suc _))) = omega
+
+    clock_ge : (t : ℕ) → t ≤ stage0_clock t
+    clock_ge zero = omega
+    clock_ge (suc zero) = omega
+    clock_ge (suc (suc zero)) = omega
+    clock_ge (suc (suc (suc _))) = omega
+
+    explains_at : {c1 c2 : Cpu Registers}
+        → run.state 0 ≡ stage0_running start_cpu
+        → run.state 1 ≡ stage0_running c1
+        → run.state 2 ≡ stage0_running c2
+        → ((k : ℕ) → run.state (suc (suc (suc k))) ≡ stage0_exited 42)
+        → (t : ℕ)
+        → RattleBehavior.Behavior.Explains main_42_source mir_main_42_run
+            (stage0_clock t)
+            (stage0_snapshot (run.state t))
+    explains_at s0 _ _ _ zero =
+        subst⁻¹ (RattleBehavior.Behavior.Explains main_42_source mir_main_42_run 0)
+          (ap stage0_snapshot s0) (is_running, λ _. omega, λ _. omega, λ _. omega)
+    explains_at _ s1 _ _ (suc zero) =
+        subst⁻¹ (RattleBehavior.Behavior.Explains main_42_source mir_main_42_run 1)
+          (ap stage0_snapshot s1) (is_running, λ _. omega, λ _. omega, λ _. omega)
+    explains_at _ _ s2 _ (suc (suc zero)) =
+        subst⁻¹ (RattleBehavior.Behavior.Explains main_42_source mir_main_42_run 2)
+          (ap stage0_snapshot s2) (is_running, λ _. omega, λ _. omega, λ _. omega)
+    explains_at _ _ _ exited (suc (suc (suc k))) =
+        subst⁻¹
+          (RattleBehavior.Behavior.Explains main_42_source mir_main_42_run
+            (suc (suc (suc (suc k)))))
+          (ap stage0_snapshot (exited k)) (has_returned, tt, λ _. omega, λ _. omega)
