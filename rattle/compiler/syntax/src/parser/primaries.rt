@@ -104,6 +104,10 @@ fn keyword_expression(parser: &mut Parser<'_>, structs: bool)
         parser.skip();
         parser.later(&[Task::Close(start, Form::AsyncClosure)]);
         closure(parser, structs);
+    } else if parser.at(Async) && parser.second_is(Pound) {
+        parser.skip();
+        parser.later(&[Task::Close(start, Form::AsyncClosure)]);
+        hinted_closure(parser, structs);
     } else if parser.eat(Async) {
         parser.optional_token(Move);
         clause_list(parser);

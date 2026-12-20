@@ -223,12 +223,22 @@ main() {
   if native_cli="$(find_native_cli)"; then
     case "$cmd" in
       check)
-        "$native_cli" check "$src" "$@" || rc=$?
+        local extra_check_args=()
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && extra_check_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
+        "$native_cli" check "$src" ${extra_check_args[@]+"${extra_check_args[@]}"} "$@" || rc=$?
         ;;
       prove)
         local antt_extra=("$@")
+        local extra_prove_args=()
+        local iface_arg=""
+        while IFS= read -r iface_arg; do
+          [[ -n "$iface_arg" ]] && extra_prove_args+=("$iface_arg")
+        done < <(resolve_native_iface_args)
         local plan
-        if plan="$("$native_cli" prove "$src" --emit-plan)"; then
+        if plan="$("$native_cli" prove "$src" --emit-plan ${extra_prove_args[@]+"${extra_prove_args[@]}"})"; then
           local line tag tool
           while IFS= read -r line; do
             if [[ "$line" == PLAN_ANTT$'\t'* ]]; then

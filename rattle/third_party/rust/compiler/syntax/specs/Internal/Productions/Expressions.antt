@@ -284,6 +284,7 @@ keyword_expression structs =
     ∣ at Continue ⇒ node Form.Continue (skip >> optional_token Lifetime)
     ∣ at Let ⇒ node Form.Let (skip >> pattern >> expect Eq >> binary COMPARISON structs)
     ∣ at Async and closure_is_second ⇒ node Form.AsyncClosure (skip >> closure structs)
+    ∣ at Async and second_is Pound ⇒ node Form.AsyncClosure (skip >> hinted_closure structs)
     ∣ at Async ⇒ node Form.Async (skip >> optional_token Move >> clause_list >> block)
     ∣ at Pound ⇒ hinted_closure structs
     ∣ fail
