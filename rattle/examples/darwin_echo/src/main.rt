@@ -93,7 +93,8 @@ fn readiness_action(ready: Readiness) -> u8
 }
 
 /// Verifies `std::os::darwin` wire encoding/decoding for `sockaddr_in` and `kevent`
-/// readiness events (no raw `kqueue()` syscall shim is wired in `darwin_syscalls` yet).
+/// readiness events (the raw `_rattle_darwin_sys_kqueue` and `_rattle_darwin_sys_kevent`
+/// shims are now wired and smoke-tested in `rattle/compiler/backend/runtime/darwin_syscalls/`).
 fn run_kqueue_selftest(port: u16) -> bool {
     let sa_bytes = encode_sockaddr_in(port, Ipv4Addr::LOCALHOST.to_bits());
     if sa_bytes.len() != SOCKADDR_IN_BYTES || sa_bytes[1] != AF_INET as u8 {
