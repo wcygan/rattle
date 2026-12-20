@@ -16,7 +16,7 @@
 
 use base::ItemId;
 use mir::{Constant, Declaration, IntTy, Static, Term, Ty};
-use mir_library::{Bodies, Declared, Defined};
+use mir_library::{Bodies, Declared, Defined, StoredUnit};
 use std::collections::HashMap;
 
 use crate::layout::{TypeRegistry, align_up_u64, ty_layout};
@@ -321,7 +321,20 @@ pub fn merge_functions<'a>(bundles: &'a [&Bodies]) -> Vec<&'a Defined> {
 
 /// Builds a shared [`TypeRegistry`] and [`StaticPool`] across multiple `.rtb` bundles.
 pub fn merge_declarations(bundles: &[&Bodies]) -> Result<(TypeRegistry, StaticPool), String> {
+    merge_declarations_with_layouts(bundles, &[])
+}
+
+/// Builds a shared [`TypeRegistry`] and [`StaticPool`] across multiple `.rtb` bundles,
+/// pre-seeding `TypeRegistry` from dependency `.rtc` [`StoredUnit`]s so cross-crate
+/// types resolve to their exact AAPCS64 size, alignment, and sret classification.
+pub fn merge_declarations_with_layouts(
+    bundles: &[&Bodies],
+    layouts: &[&StoredUnit],
+) -> Result<(TypeRegistry, StaticPool), String> {
     let mut registry = TypeRegistry::new();
+    for unit in layouts {
+        registry.register_stored_unit(unit);
+    }
     for b in bundles {
         registry.register_declarations(b.declarations());
     }

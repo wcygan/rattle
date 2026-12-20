@@ -11,7 +11,7 @@ use mir::{
     IntTy, Intrinsic, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
     WideOp,
 };
-use mir_library::{Bodies, Defined};
+use mir_library::{Bodies, Defined, StoredUnit};
 use object::Arm64Reloc;
 use object::macho::{self, MachoReloc, MachoSymbol};
 use std::collections::{HashMap, HashSet};
@@ -4385,42 +4385,53 @@ pub fn compile_demo_hello() -> Result<Vec<u8>, String> {
 
 /// Lowers a single `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`.
 pub fn compile_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], false, false)
+    compile_multi_inner(&[bodies], &[], false, false)
 }
 
 /// Lowers a single `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`
 /// designed to be linked with `runtime_darwin::build_darwin_runtime_object("_rattle_main")`.
 pub fn compile_to_macho_with_runtime(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], false, true)
+    compile_multi_inner(&[bodies], &[], false, true)
+}
+
+/// Lowers a single [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`, seeding
+/// `TypeRegistry` from dependency `.rtc` [`StoredUnit`]s for accurate cross-crate layouts.
+pub fn compile_to_macho_with_layouts(
+    bodies: &Bodies,
+    layouts: &[&StoredUnit],
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
+    compile_multi_inner(&[bodies], layouts, false, with_runtime)
 }
 
 /// Lowers all defined functions in a single library `.rtb` (no `main` required).
 pub fn compile_lib_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
-    compile_multi_inner(&[bodies], true, false)
+    compile_multi_inner(&[bodies], &[], true, false)
 }
 
 /// Lowers multiple `.rtb` bundles into a single ARM64 Darwin Mach-O `MH_OBJECT` with `_main`.
 pub fn compile_multi_to_macho(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, false, false)
+    compile_multi_inner(bundles, &[], false, false)
 }
 
 /// Lowers multiple `.rtb` bundles into a single ARM64 Darwin Mach-O `MH_OBJECT` with
 /// `_rattle_main` for linking with `runtime_darwin.o` (and `darwin_syscalls.o`).
 pub fn compile_multi_to_macho_with_runtime(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, false, true)
+    compile_multi_inner(bundles, &[], false, true)
 }
 
 /// Lowers multiple library `.rtb` bundles (no `main` required) into a single Mach-O `MH_OBJECT`.
 pub fn compile_multi_lib_to_macho(bundles: &[&Bodies]) -> Result<Vec<u8>, String> {
-    compile_multi_inner(bundles, true, false)
+    compile_multi_inner(bundles, &[], true, false)
 }
 
 fn compile_multi_inner(
     bundles: &[&Bodies],
+    layouts: &[&StoredUnit],
     lib_mode: bool,
     with_runtime: bool,
 ) -> Result<Vec<u8>, String> {
-    let (registry, mut statics) = multi::merge_declarations(bundles)?;
+    let (registry, mut statics) = multi::merge_declarations_with_layouts(bundles, layouts)?;
     let all_funcs = multi::merge_functions(bundles);
     let bundle_tag = all_funcs
         .first()

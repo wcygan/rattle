@@ -313,8 +313,8 @@ fn build_cmd(
         .clone()
         .unwrap_or_else(|| format!("{out_path}.runtime.o"));
 
-    let bodies = driver_bridge::lower_to_bodies(cfg, pool)?;
-    let obj_bytes = driver_bridge::compile_macho_object(&bodies, true)?;
+    let (bodies, layouts) = driver_bridge::lower_to_bodies_with_layouts(cfg, pool)?;
+    let obj_bytes = driver_bridge::compile_macho_object_with_layouts(&bodies, &layouts, true)?;
     fs::write(&obj_path, &obj_bytes)
         .map_err(|err| format!("can't write object `{obj_path}`: {err}"))?;
 

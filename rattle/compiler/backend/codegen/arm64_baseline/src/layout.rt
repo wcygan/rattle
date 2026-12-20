@@ -9,7 +9,7 @@
 
 use base::ItemId;
 use mir::{Declaration, Format, IntTy, Term, Ty, TypeDefinition};
-use mir_library::Declared;
+use mir_library::{Declared, StoredUnit};
 use std::collections::HashMap;
 
 /// Maximum recursion depth guarding against malformed cyclic MIR type graphs.
@@ -176,6 +176,23 @@ impl TypeRegistry {
                 let owned = owned_type_def(decl.id, &td);
                 self.defs.insert(decl.id, owned);
             }
+        }
+    }
+
+    /// Registers all `Declaration::Type` entries stored in a `.rtc` [`StoredUnit`].
+    /// Used to seed cross-crate type layouts (e.g. `String`, `Vec`) when compiling
+    /// a single crate against prebuilt dependency codegen interfaces.
+    pub fn register_stored_unit(&mut self, unit: &StoredUnit) {
+        let decls = unit.declarations();
+        let mut i = 0usize;
+        while i < decls.len() {
+            if let Some(named) = unit.load(decls.at(i)) {
+                if let Declaration::Type(td) = named.item().get() {
+                    let owned = owned_type_def(named.id(), &td);
+                    self.defs.insert(named.id(), owned);
+                }
+            }
+            i += 1;
         }
     }
 

@@ -33,10 +33,20 @@ pub struct SessionConfig {
     pub max_type_depth: u32,
 }
 
-/// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtg`
+/// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtc`
 /// dependency interfaces.
 #[unconfined]
 pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String> {
+    open_session_with_layouts(cfg, pool).map(|(session, _)| session)
+}
+
+/// Opens a `driver::Session` and also returns the decoded codegen interface [`Layouts`]
+/// so downstream codegen can seed its `TypeRegistry` from dependency `.rtc` files.
+#[unconfined]
+pub fn open_session_with_layouts(
+    cfg: &SessionConfig,
+    pool: &Pool,
+) -> Result<(Session, Vec<Layouts>), String> {
     let mut interfaces: Vec<Interface> = Vec::new();
     for path in &cfg.interfaces {
         let raw = fs::read(path).map_err(|err| format!("can't read interface `{path}`: {err}"))?;
@@ -92,7 +102,7 @@ pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String>
     if let Err((path, _)) = outcome {
         return Err(format!("can't load source file `{path}`"));
     }
-    Ok(session)
+    Ok((session, layouts))
 }
 
 /// Runs parse / resolve / typeck / borrowck / MIR lowering on `cfg.root_file`.
@@ -117,12 +127,22 @@ pub fn check_crate(cfg: &SessionConfig, pool: &Pool) -> Result<usize, String> {
 /// Resolves and checks `cfg.root_file`, returning its lowered MIR `Bodies`.
 #[unconfined]
 pub fn lower_to_bodies(cfg: &SessionConfig, pool: &Pool) -> Result<Bodies, String> {
-    let mut session = open_session(cfg, pool)?;
+    lower_to_bodies_with_layouts(cfg, pool).map(|(bodies, _)| bodies)
+}
+
+/// Resolves and checks `cfg.root_file`, returning its lowered MIR `Bodies` along with
+/// the decoded dependency codegen interface [`Layouts`].
+#[unconfined]
+pub fn lower_to_bodies_with_layouts(
+    cfg: &SessionConfig,
+    pool: &Pool,
+) -> Result<(Bodies, Vec<Layouts>), String> {
+    let (mut session, layouts) = open_session_with_layouts(cfg, pool)?;
     let outcome = session.bodies(pool);
     match outcome {
         Ok(bodies) => {
             std::mem::forget(session);
-            Ok(bodies)
+            Ok((bodies, layouts))
         }
         Err(errors) => {
             let report = format_diagnostics(&session, &errors);
@@ -154,6 +174,23 @@ pub fn compile_macho_object(bodies: &Bodies, with_runtime: bool) -> Result<Vec<u
     } else {
         arm64_baseline::compile_to_macho(bodies)
     }
+}
+
+/// Compiles `bodies` into an ARM64 Mach-O relocatable object file, seeding
+/// `TypeRegistry` from dependency `--codegen-interface` (`.rtc`) layouts so
+/// cross-crate aggregates (e.g. `String`, `Vec`) get exact AAPCS64 sret/layout sizing.
+pub fn compile_macho_object_with_layouts(
+    bodies: &Bodies,
+    layouts: &[Layouts],
+    with_runtime: bool,
+) -> Result<Vec<u8>, String> {
+    let mut units: Vec<&StoredUnit> = Vec::new();
+    for layout in layouts {
+        if let Layouts::Stored(unit) = layout {
+            units.push(&**unit);
+        }
+    }
+    arm64_baseline::compile_to_macho_with_layouts(bodies, &units, with_runtime)
 }
 
 /// Emits the Darwin ARM64 runtime Mach-O object (`_rattle_main` entry).
