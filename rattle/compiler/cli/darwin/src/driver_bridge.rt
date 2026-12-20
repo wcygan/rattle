@@ -13,9 +13,10 @@ use engine::Mode;
 use file_header::Header;
 use files::Disk;
 use limits::{CompilationConfig, EffortConfig};
+use link_versions::Versions;
 use mir_library::{Bodies, Layouts, StoredUnit};
 use pool::Pool;
-use resolve::Interface;
+use resolve::{BuildTarget, Interface};
 use std::fs;
 use std::sync::Arc;
 
@@ -80,6 +81,7 @@ pub fn open_session(cfg: &SessionConfig, pool: &Pool) -> Result<Session, String>
     if let Some(loaded) = &loaded {
         session.start_from(loaded);
     }
+    session.set_target(BuildTarget::Aarch64Darwin);
     session.omit_library();
     session.set_may_be_library(false);
 
@@ -250,10 +252,22 @@ fn excerpt_from_source(path: &str, source: &SourceFile, span: Span) -> String {
     )
 }
 
+fn wrong_kind(path: &str, found: &[u8], expected: &str) -> String {
+    match std::str::from_utf8(found) {
+        Ok(found) => {
+            format!("{path}: wrong kind of file: expected `{expected}`, found `{found}`")
+        }
+        Err(_) => format!("{path}: damaged header kind (expected `{expected}`)"),
+    }
+}
+
 fn decode_interface(path: &str, raw: Vec<u8>) -> Result<Interface, String> {
     let start = {
-        let (_, rest) =
+        let (header, rest) =
             Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rti` header"))?;
+        if header.kind != b"interface" {
+            return Err(wrong_kind(path, header.kind, "interface"));
+        }
         let (_, rest) = file_header::split_versions(rest)
             .ok_or_else(|| format!("{path}: damaged `.rti` versions"))?;
         raw.len().saturating_sub(rest.len())
@@ -262,14 +276,19 @@ fn decode_interface(path: &str, raw: Vec<u8>) -> Result<Interface, String> {
 }
 
 fn decode_layouts(path: &str, raw: Vec<u8>) -> Result<Layouts, String> {
-    let start = {
-        let (_, rest) =
-            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rtg` header"))?;
-        let (_, rest) = file_header::split_versions(rest)
-            .ok_or_else(|| format!("{path}: damaged `.rtg` versions"))?;
-        raw.len().saturating_sub(rest.len())
+    let (start, checksums) = {
+        let (header, rest) =
+            Header::split(&raw).ok_or_else(|| format!("{path}: invalid `.rtc` header"))?;
+        if header.kind != b"codegen-interface" {
+            return Err(wrong_kind(path, header.kind, "codegen-interface"));
+        }
+        let (encoded, rest) = file_header::split_versions(rest)
+            .ok_or_else(|| format!("{path}: damaged `.rtc` versions"))?;
+        let versions = Versions::from_bytes(encoded)
+            .ok_or_else(|| format!("{path}: damaged `.rtc` versions"))?;
+        (raw.len().saturating_sub(rest.len()), versions.checksums())
     };
-    let unit = StoredUnit::from_vec(raw, start, &[])
-        .ok_or_else(|| format!("{path}: damaged `.rtg` payload"))?;
+    let unit = StoredUnit::from_vec(raw, start, &checksums)
+        .ok_or_else(|| format!("{path}: damaged `.rtc` payload"))?;
     Ok(Layouts::Stored(Arc::new(unit)))
 }

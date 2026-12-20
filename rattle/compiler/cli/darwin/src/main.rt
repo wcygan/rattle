@@ -31,7 +31,7 @@ options:
   -o, --output <path>             output executable (or object with --emit-object-only)
   --crate-name <name>             crate name (defaults to file stem)
   --interface <file.rti>          dependency interface (repeatable)
-  --codegen-interface <file.rtg>  dependency codegen interface (repeatable)
+  --codegen-interface <file.rtc>  dependency codegen interface (repeatable)
   --sdk <path>                    macOS SDK path for /usr/bin/ld
   --syscalls <darwin_syscalls.o>  optional Darwin syscall shim object to link
   --emit-runtime <runtime.o>      also emit Darwin runtime Mach-O object
