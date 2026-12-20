@@ -11168,8 +11168,8 @@ fn emit_place_addr(
         },
         _ => None,
     };
-    let (mut cur_arg_layouts, mut cur_arg_consts) =
-        layout::term_named_args_info(place.ty, terms, registry);
+    let mut cur_resolved_args: Vec<layout::ResolvedArg> =
+        layout::term_named_resolved_args(place.ty, terms, registry);
     let mut cur_owned_args: Option<Vec<mir::TermIndex>> = None;
     let mut cur_elem_stride: Option<u32> = None;
     let mut cur_elem_dyn: Option<mir::TermIndex> = None;
@@ -11212,14 +11212,20 @@ fn emit_place_addr(
                         layout::field_offset(ty, variant, field_idx, terms, registry)
                     } else {
                         match &cur_id {
-                            Some(id) => layout::field_offset_by_id_with_args(
-                                id,
-                                variant,
-                                field_idx,
-                                &cur_arg_layouts,
-                                &cur_arg_consts,
-                                registry,
-                            ),
+                            Some(id) => {
+                                let arg_layouts =
+                                    layout::arg_layouts_from_resolved(&cur_resolved_args);
+                                let arg_consts =
+                                    layout::arg_consts_from_resolved(&cur_resolved_args);
+                                layout::field_offset_by_id_with_args(
+                                    id,
+                                    variant,
+                                    field_idx,
+                                    &arg_layouts,
+                                    &arg_consts,
+                                    registry,
+                                )
+                            }
                             None => field_idx.wrapping_mul(8),
                         }
                     };
@@ -11317,25 +11323,21 @@ fn emit_place_addr(
                             },
                             _ => None,
                         };
-                        let (al, ac) = layout::term_named_args_info(nty, terms, registry);
-                        cur_arg_layouts = al;
-                        cur_arg_consts = ac;
+                        cur_resolved_args = layout::term_named_resolved_args(nty, terms, registry);
                     }
                     None => {
-                        let (step_id, step_layouts, step_consts) = match &cur_id {
-                            Some(id) => layout::field_step_named_with_args(
+                        let (step_id, step_args) = match &cur_id {
+                            Some(id) => layout::field_step_resolved(
                                 id,
                                 variant,
                                 field_idx,
-                                &cur_arg_layouts,
-                                &cur_arg_consts,
+                                &cur_resolved_args,
                                 registry,
                             ),
-                            None => (None, Vec::new(), Vec::new()),
+                            None => (None, Vec::new()),
                         };
                         cur_id = step_id.or(next_owned_id);
-                        cur_arg_layouts = step_layouts;
-                        cur_arg_consts = step_consts;
+                        cur_resolved_args = step_args;
                     }
                 }
                 cur_owned_args = next_owned_named.map(|(_, sub_args)| sub_args);

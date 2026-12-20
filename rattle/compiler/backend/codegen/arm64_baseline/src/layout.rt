@@ -15,6 +15,67 @@ use std::collections::HashMap;
 /// Maximum recursion depth guarding against malformed cyclic MIR type graphs.
 const MAX_LAYOUT_DEPTH: u32 = 128;
 
+/// Maximum recursion depth for resolved generic argument trees.
+const MAX_ARG_TREE_DEPTH: u32 = 12;
+
+/// Recursive resolved representation of a type/const argument, preserving nested
+/// `ItemId` and generic arguments across cross-crate `Projection::Field` steps.
+#[derive(Drop)]
+pub struct ResolvedArg {
+    pub layout: Layout,
+    pub const_val: Option<u64>,
+    pub named_id: Option<ItemId>,
+    pub named_args: Vec<ResolvedArg>,
+}
+
+impl ResolvedArg {
+    pub fn from_layout(layout: Layout) -> Self {
+        ResolvedArg {
+            layout,
+            const_val: None,
+            named_id: None,
+            named_args: Vec::new(),
+        }
+    }
+
+    pub fn clone_tree(&self) -> Self {
+        let mut named_args: Vec<ResolvedArg> = Vec::with_capacity(self.named_args.len());
+        for a in &self.named_args {
+            named_args.push(a.clone_tree());
+        }
+        ResolvedArg {
+            layout: self.layout,
+            const_val: self.const_val,
+            named_id: self.named_id,
+            named_args,
+        }
+    }
+}
+
+pub fn clone_resolved_args(args: &[ResolvedArg]) -> Vec<ResolvedArg> {
+    let mut out: Vec<ResolvedArg> = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(a.clone_tree());
+    }
+    out
+}
+
+pub fn arg_layouts_from_resolved(args: &[ResolvedArg]) -> Vec<Layout> {
+    let mut out: Vec<Layout> = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(a.layout);
+    }
+    out
+}
+
+pub fn arg_consts_from_resolved(args: &[ResolvedArg]) -> Vec<Option<u64>> {
+    let mut out: Vec<Option<u64>> = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(a.const_val);
+    }
+    out
+}
+
 /// Byte size and alignment of a type on AArch64 Darwin (LP64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -761,6 +822,211 @@ pub fn field_offset_by_id(
     registry: &TypeRegistry,
 ) -> u32 {
     field_offset_by_id_with_args(id, variant, field_idx, &[], &[], registry)
+}
+
+fn resolve_term_arg_tree(
+    ti: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> ResolvedArg {
+    if depth >= MAX_ARG_TREE_DEPTH {
+        return ResolvedArg::from_layout(Layout::new(8, 8));
+    }
+    match terms.get(ti as usize) {
+        Some(Term::Type(Ty::Term(inner))) | Some(Term::MaybeUninit(Ty::Term(inner))) => {
+            resolve_term_arg_tree(*inner, terms, registry, depth + 1)
+        }
+        Some(Term::Named(id, args)) => {
+            let layout = term_layout_depth(
+                terms.get(ti as usize).unwrap(),
+                terms,
+                registry,
+                1,
+            );
+            let mut named_args: Vec<ResolvedArg> = Vec::new();
+            for ai in args.clone() {
+                named_args.push(resolve_term_arg_tree(ai, terms, registry, depth + 1));
+            }
+            ResolvedArg {
+                layout,
+                const_val: None,
+                named_id: Some(*id),
+                named_args,
+            }
+        }
+        Some(Term::Const(n)) => ResolvedArg {
+            layout: Layout::new(8, 8),
+            const_val: Some(*n),
+            named_id: None,
+            named_args: Vec::new(),
+        },
+        Some(t) => ResolvedArg::from_layout(term_layout_depth(t, terms, registry, 1)),
+        None => ResolvedArg::from_layout(Layout::new(8, 8)),
+    }
+}
+
+/// Extracts recursive resolved generic arguments for a `Term::Named` from `terms`.
+pub fn term_named_resolved_args(
+    ty: Ty,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> Vec<ResolvedArg> {
+    let Ty::Term(term_idx) = ty else {
+        return Vec::new();
+    };
+    let Some(Term::Named(_, args)) = terms.get(term_idx as usize) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ResolvedArg> = Vec::new();
+    for ai in args.clone() {
+        out.push(resolve_term_arg_tree(ai, terms, registry, 0));
+    }
+    out
+}
+
+fn resolve_owned_arg_tree(
+    oi: u32,
+    def: &OwnedTypeDef,
+    parent_args: &[ResolvedArg],
+    parent_layouts: &[Layout],
+    parent_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> ResolvedArg {
+    if depth >= MAX_ARG_TREE_DEPTH {
+        return ResolvedArg::from_layout(Layout::new(8, 8));
+    }
+    match def.terms.get(oi as usize) {
+        Some(OwnedTerm::Other) => {
+            if let Some(p) = parent_args.get(oi as usize) {
+                p.clone_tree()
+            } else {
+                ResolvedArg::from_layout(Layout::new(8, 8))
+            }
+        }
+        Some(OwnedTerm::MaybeUninit(Ty::Term(inner))) | Some(OwnedTerm::Type(Ty::Term(inner))) => {
+            resolve_owned_arg_tree(
+                *inner,
+                def,
+                parent_args,
+                parent_layouts,
+                parent_consts,
+                registry,
+                depth + 1,
+            )
+        }
+        Some(OwnedTerm::Named(sub_id, sub_args)) => {
+            let layout = owned_term_layout_depth_with_args(
+                def.terms.get(oi as usize).unwrap(),
+                &def.terms,
+                parent_layouts,
+                parent_consts,
+                registry,
+                1,
+            );
+            let mut named_args: Vec<ResolvedArg> = Vec::with_capacity(sub_args.len());
+            for &sai in sub_args {
+                named_args.push(resolve_owned_arg_tree(
+                    sai,
+                    def,
+                    parent_args,
+                    parent_layouts,
+                    parent_consts,
+                    registry,
+                    depth + 1,
+                ));
+            }
+            ResolvedArg {
+                layout,
+                const_val: None,
+                named_id: Some(*sub_id),
+                named_args,
+            }
+        }
+        Some(OwnedTerm::Const(n)) => ResolvedArg {
+            layout: Layout::new(8, 8),
+            const_val: Some(*n),
+            named_id: None,
+            named_args: Vec::new(),
+        },
+        Some(t) => ResolvedArg::from_layout(owned_term_layout_depth_with_args(
+            t,
+            &def.terms,
+            parent_layouts,
+            parent_consts,
+            registry,
+            1,
+        )),
+        None => ResolvedArg::from_layout(Layout::new(8, 8)),
+    }
+}
+
+/// Steps from a named type `(id, parent_args)` to the named type and recursive
+/// resolved generic arguments of field `(variant, field_idx)`.
+///
+/// Handles both:
+/// - `OwnedTerm::Other` (generic type parameters such as `Option::Some.0`), recovering
+///   the caller's nested `ItemId` and `named_args` (e.g. `(Ty, Ty)`).
+/// - `OwnedTerm::Named(child_id, child_args)` (nested generics such as `Shape.call`),
+///   recursively preserving inner `ItemId` and arguments.
+pub fn field_step_resolved(
+    id: &ItemId,
+    variant: u32,
+    field_idx: u32,
+    parent_args: &[ResolvedArg],
+    registry: &TypeRegistry,
+) -> (Option<ItemId>, Vec<ResolvedArg>) {
+    let Some(def) = registry.get(id) else {
+        return (None, Vec::new());
+    };
+    let Some(fields) = def.variants.get(variant as usize) else {
+        return (None, Vec::new());
+    };
+    let Some(&fty) = fields.get(field_idx as usize) else {
+        return (None, Vec::new());
+    };
+    let Ty::Term(mut fi) = fty else {
+        return (None, Vec::new());
+    };
+    let mut unwrap_depth = 0u32;
+    while unwrap_depth < MAX_ARG_TREE_DEPTH {
+        match def.terms.get(fi as usize) {
+            Some(OwnedTerm::MaybeUninit(Ty::Term(inner)))
+            | Some(OwnedTerm::Type(Ty::Term(inner))) => {
+                fi = *inner;
+                unwrap_depth += 1;
+            }
+            _ => break,
+        }
+    }
+    match def.terms.get(fi as usize) {
+        Some(OwnedTerm::Other) => {
+            if let Some(p) = parent_args.get(fi as usize) {
+                (p.named_id, clone_resolved_args(&p.named_args))
+            } else {
+                (None, Vec::new())
+            }
+        }
+        Some(OwnedTerm::Named(child_id, child_args)) => {
+            let parent_layouts = arg_layouts_from_resolved(parent_args);
+            let parent_consts = arg_consts_from_resolved(parent_args);
+            let mut sub_args: Vec<ResolvedArg> = Vec::with_capacity(child_args.len());
+            for &ai in child_args {
+                sub_args.push(resolve_owned_arg_tree(
+                    ai,
+                    def,
+                    parent_args,
+                    &parent_layouts,
+                    &parent_consts,
+                    registry,
+                    1,
+                ));
+            }
+            (Some(*child_id), sub_args)
+        }
+        _ => (None, Vec::new()),
+    }
 }
 
 /// Steps from a named type `(id, arg_layouts, arg_consts)` to the named type and resolved
