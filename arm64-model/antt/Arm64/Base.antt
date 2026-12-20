@@ -1,0 +1,76 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Core modular word, bit-slicing, and 64-bit arithmetic helpers over AnTT's native `ℕ`.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond
+
+-- Mask `x` to its lowest `w` bits (`x mod 2^w`).
+unfoldable pub bits : ℕ → ℕ → ℕ
+bits w x = x % 2 ^ w
+
+-- Modular word truncations for standard AArch64 widths.
+unfoldable pub u64 : ℕ → ℕ
+u64 x = x % 2 ^ 64
+
+unfoldable pub u32 : ℕ → ℕ
+u32 x = x % 2 ^ 32
+
+unfoldable pub u16 : ℕ → ℕ
+u16 x = x % 2 ^ 16
+
+unfoldable pub u12 : ℕ → ℕ
+u12 x = x % 2 ^ 12
+
+unfoldable pub u8 : ℕ → ℕ
+u8 x = x % 2 ^ 8
+
+unfoldable pub u5 : ℕ → ℕ
+u5 x = x % 2 ^ 5
+
+-- Extract `w` bits starting at bit position `lo`: `(x >> lo) mod 2^w`.
+unfoldable pub slice : ℕ → ℕ → ℕ → ℕ
+slice x lo w = x / 2 ^ lo % 2 ^ w
+
+-- Sign-extend a `w`-bit unsigned value `x` into a 64-bit two's-complement word in `[0, 2^64)`.
+unfoldable pub sign_extend : ℕ → ℕ → ℕ
+sign_extend zero x = 0
+sign_extend (suc w) x =
+    cond (leb 64 (suc w)) (u64 x)
+      let v = x % 2 ^ suc w in cond (ltb v (2 ^ w)) v (2 ^ 64 - 2 ^ suc w + v)
+
+-- 64-bit wrapping arithmetic and bitwise operations.
+unfoldable pub add64 : ℕ → ℕ → ℕ
+add64 a b = (a + b) % 2 ^ 64
+
+unfoldable pub sub64 : ℕ → ℕ → ℕ
+sub64 a b = (u64 a + (2 ^ 64 - u64 b)) % 2 ^ 64
+
+unfoldable pub mul64 : ℕ → ℕ → ℕ
+mul64 a b = (a * b) % 2 ^ 64
+
+unfoldable pub and64 : ℕ → ℕ → ℕ
+and64 a b = bit_and (u64 a) (u64 b)
+
+unfoldable pub orr64 : ℕ → ℕ → ℕ
+orr64 a b = bit_or (u64 a) (u64 b)
+
+unfoldable pub eor64 : ℕ → ℕ → ℕ
+eor64 a b = bit_xor (u64 a) (u64 b)
+
+-- True iff bit 63 (the sign bit of a 64-bit word) is set.
+unfoldable pub msb64 : ℕ → Bool
+msb64 x = leb (2 ^ 63) (u64 x)
+
+-- Align a 64-bit address down to a 16-byte boundary (Apple AAPCS64 stack alignment).
+unfoldable pub align16 : ℕ → ℕ
+align16 x = u64 x / 16 * 16
+
+-- Boolean test for 16-byte alignment.
+unfoldable pub is_aligned16 : ℕ → Bool
+is_aligned16 x = eqb (x % 16) 0
+
+-- Align a 64-bit address down to an architectural 4 KiB page boundary (for `ADRP`).
+unfoldable pub page_base_4k : ℕ → ℕ
+page_base_4k x = u64 x / 4096 * 4096

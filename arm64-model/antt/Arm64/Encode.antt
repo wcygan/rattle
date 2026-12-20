@@ -1,0 +1,44 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Exact 32-bit AArch64 instruction encoder matching `rattle/compiler/backend/arm64/src/encode.rt`.
+from Arm64.Base use bits, slice
+from Arm64.Insn use Insn
+from Arm64.State use cond_code
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from std.Bool use cond
+
+unfoldable pub encode : Insn → ℕ
+encode (Insn.Movz rd imm16 hw) = 0xd2800000 + bits 2 hw * 2 ^ 21 + bits 16 imm16 * 2 ^ 5 + bits 5 rd
+encode (Insn.Movk rd imm16 hw) = 0xf2800000 + bits 2 hw * 2 ^ 21 + bits 16 imm16 * 2 ^ 5 + bits 5 rd
+encode (Insn.AddImm rd rn imm12 shift12) =
+    0x91000000 + cond shift12 (2 ^ 22) 0 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.SubImm rd rn imm12 shift12) =
+    0xd1000000 + cond shift12 (2 ^ 22) 0 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.AddReg rd rn rm) = 0x8b000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.SubReg rd rn rm) = 0xcb000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.SubsReg rd rn rm) = 0xeb000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.Mul rd rn rm) = 0x9b007c00 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.AndReg rd rn rm) = 0x8a000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.OrrReg rd rn rm) = 0xaa000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.EorReg rd rn rm) = 0xca000000 + bits 5 rm * 2 ^ 16 + bits 5 rn * 2 ^ 5 + bits 5 rd
+encode (Insn.Ldr64 rt rn imm12) =
+    0xf9400000 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt
+encode (Insn.Str64 rt rn imm12) =
+    0xf9000000 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt
+encode (Insn.Ldrb rt rn imm12) = 0x39400000 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt
+encode (Insn.Strb rt rn imm12) = 0x39000000 + bits 12 imm12 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt
+encode (Insn.Stp64 rt1 rt2 rn imm7) =
+    0xa9000000 + bits 7 imm7 * 2 ^ 15 + bits 5 rt2 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt1
+encode (Insn.Ldp64 rt1 rt2 rn imm7) =
+    0xa9400000 + bits 7 imm7 * 2 ^ 15 + bits 5 rt2 * 2 ^ 10 + bits 5 rn * 2 ^ 5 + bits 5 rt1
+encode (Insn.Adrp rd imm21) =
+    0x90000000 + slice imm21 0 2 * 2 ^ 29 + slice imm21 2 19 * 2 ^ 5 + bits 5 rd
+encode (Insn.B imm26) = 0x14000000 + bits 26 imm26
+encode (Insn.BCond c imm19) = 0x54000000 + bits 19 imm19 * 2 ^ 5 + cond_code c
+encode (Insn.Cbz rt imm19) = 0xb4000000 + bits 19 imm19 * 2 ^ 5 + bits 5 rt
+encode (Insn.Cbnz rt imm19) = 0xb5000000 + bits 19 imm19 * 2 ^ 5 + bits 5 rt
+encode (Insn.Bl imm26) = 0x94000000 + bits 26 imm26
+encode (Insn.Blr rn) = 0xd63f0000 + bits 5 rn * 2 ^ 5
+encode Insn.Ret = 0xd65f03c0
+encode Insn.Nop = 0xd503201f
