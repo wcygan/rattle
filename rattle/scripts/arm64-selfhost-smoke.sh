@@ -7,7 +7,7 @@
 # Verifies:
 #   1. Valid ad-hoc/Apple code signature (`codesign -v`).
 #   2. Zero Apple-reserved `x18`/`w18` register references in disassembly (`objdump -d`).
-#   3. The 21-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases).
+#   3. The 23-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases).
 #
 # Environment variables (no hostnames or machine paths are hardcoded):
 #   RATTLE_DARWIN_BIN   Path to `rattle-darwin` executable
@@ -112,7 +112,7 @@ else
   failures=$((failures + 1))
 fi
 
-# 3. Generate the 21-case self-hosted probe matrix
+# 3. Generate the 23-case self-hosted probe matrix
 run_probe() {
   local name="$1"
   local expect_rc="$2"
@@ -145,13 +145,19 @@ run_probe() {
   passed=$((passed + 1))
 }
 
-echo "==> Running 21-case self-hosted probe matrix"
+echo "==> Running 23-case self-hosted probe matrix"
 
 run_probe "one" 0 "" \
 'fn main() {}'
 
 run_probe "const_u8" 0 "" \
 'const X: u8 = 1 + 2;'
+
+run_probe "const_chain_u8" 0 "" \
+'const X: u8 = 1; const Z: u8 = X; fn f() -> u8 { Z }'
+
+run_probe "const_chain_bool" 0 "" \
+'const X: bool = true; const Z: bool = X; fn f() -> bool { Z }'
 
 run_probe "v1" 0 "" \
 'fn f(x: i32) -> i32 { x + 1 }'
