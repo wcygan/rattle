@@ -1,0 +1,863 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stage-1 Control-Flow Refinement Proof: branching `max_u64(a, b) -> u64`.
+--
+-- Proves that the 6-instruction branching AArch64 sequence:
+--   0: `SUBS XZR, X0, X1`   (`CMP X0, X1`; sets `C = leb b a`)
+--   1: `B.CC +2`            (branch to insn 3 if `a < b`)
+--   2: `B +3`               (branch to insn 5 (`RET`) if `a >= b`, returning `X0 = a`)
+--   3: `MOVZ X0, #0`
+--   4: `ADD X0, X0, X1`     (`X0 := b`)
+--   5: `RET`
+-- satisfies `RattleFunction.Function.Implements (arm64 host darwin_stage0_abi) setting 0`
+-- universally for ALL symbolic 64-bit unsigned inputs `a, b : u64` (zero holes, zero axioms).
+
+from Arm64.Base use add64, bits, sign_extend, u5, u64
+from Arm64.Insn use Insn
+from Arm64.Semantics use step_insn, sub_flags
+from Arm64.State use Cond, LR, Regs, SP_OR_ZR, X0, X1, X18, eval_cond, read_gpr, write_gpr
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.DarwinAbi use
+    DarwinReturns, PointsToCode, Represents, darwin_stage0_abi, integer
+from RattleArm64.Instruction use
+    HasCode, HasInst, Host, cons_code, executes_pure, from_arm64_state, to_arm64_state
+from RattleArm64.Processor use arm64
+from RattleArm64.Stage0 use stage0_declarations
+from RattleDenotation.Denotation use denotation
+from RattleDenotation.Operations use Call, Op, call, for_frame, reserve
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleFunction.Agreement use MayBecome
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use BothMoved, CallSite, CallsThen, Implements, IsEntry, IsExit
+from RattleFunction.Operations use is_readable, is_writable, resumed
+from RattleFunction.Processor use Processor, Setting, function, in_cache, program_in
+from RattleFunction.Simulation use
+    IsReturn, Reaches, State, after_instruction, after_step, arrives, by_instruction, by_step,
+    faults, the_cache
+from RattleInstances.Program use as_callee, enter, no_instances
+from RattleInstances.Thread use reserves
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Operand, Rvalue, Statement, Ty, u64 as u64_ty, u8 as u8_ty, ◌⨾◌
+from RattleLanguage.Types use Concrete, compare_concrete, same_type, scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## MIR function and program for `max_u64`
+
+-- MIR for `fn max_u64(a: u64, b: u64) -> u64 { if a < b { b } else { a } }`.
+abbrev pub max_u64_fn : Function
+max_u64_fn = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ Ty.int u64_ty, Ty.int u64_ty ];
+  result = Ty.int u64_ty;
+  variables = [ Ty.bool ];
+  body =
+      Statement.assign 2 (
+        Rvalue.binary BinaryOp.lt (Ty.int u64_ty) (Operand.copy 0) (Operand.copy 1))
+      ⨾ Statement.cond (Operand.copy 2)
+          (Statement.return (Operand.copy 1) ⨾ Body.skip)
+          (Statement.return (Operand.copy 0) ⨾ Body.skip)
+      ⨾ Body.skip;
+}
+
+abbrev pub control_flow_functions : ℕ → Option Function
+control_flow_functions zero = some max_u64_fn
+control_flow_functions _ = none
+
+abbrev pub control_flow_program : Program
+control_flow_program = record {
+  declarations = stage0_declarations;
+  functions = control_flow_functions;
+  statics = [];
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
+
+-- 6-instruction branching ARM64 machine code for `max_u64`.
+abbrev pub max_u64_code : List Insn
+max_u64_code = [
+  Insn.SubsReg SP_OR_ZR X0 X1,
+  Insn.BCond Cond.CC 2,
+  Insn.B 3,
+  Insn.Movz X0 0 0,
+  Insn.AddReg X0 X0 X1,
+  Insn.Ret,
+]
+
+-- ## Shared refinement helpers (re-exported for Stage-1 modules)
+
+pub may_become_refl : (setting : Setting) (is_kept : ℕ → Bool) (memory : Memory) (bytes : ℕ → ℕ)
+    → MayBecome setting is_kept memory bytes memory bytes
+may_become_refl _ _ _ _ = record {
+  same_addresses = λ _ block has _. (block, has, refl, refl);
+  same_stack_blocks = λ _. refl;
+  same_private_bytes = λ _ _ _. refl;
+}
+
+pub same_type_false : (a b : Concrete) → (a ≡ b → ⊥) → same_type a b ≡ false
+same_type_false a b neq = go (compare_concrete a b) refl
+  where
+    go : (d : Dec (a ≡ b)) → compare_concrete a b ≡ d → same_type a b ≡ false
+    go (yes eq) _ = absurd (neq eq)
+    go (no _) eq = ap (elim [ yes _ ↦ true | no _ ↦ false ]) eq
+
+pub eqb_suc_zero : (n : ℕ) → eqb (suc n) 0 ≡ false
+eqb_suc_zero n = grind
+
+pub has_type_u64_of_lt : (n : ℕ)
+    → ltb n (2 ^ 64) ≡ true
+    → RattleDenotation.Context.has_type
+        (record { declarations = stage0_declarations; environment = [] })
+        (int u64_ty (pos n))
+        (Ty.int u64_ty)
+      ≡ true
+has_type_u64_of_lt n h = grind h
+
+pub extract_u64_val : (v : Value)
+    → RattleDenotation.Context.has_type
+        (record { declarations = stage0_declarations; environment = [] })
+        v
+        (Ty.int u64_ty)
+      ≡ true
+    → (n : ℕ) × (ltb n (2 ^ 64) ≡ true) × (v ≡ int u64_ty (pos n))
+extract_u64_val (int u64_ty (pos n)) h = (n, grind h, refl)
+extract_u64_val (int u64_ty (negsuc _)) h = absurd (grind h)
+extract_u64_val (int u8_ty _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u16 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u32 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.u128 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i8 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i16 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i32 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i64 _) h = absurd (grind h)
+extract_u64_val (int RattleLanguage.Syntax.i128 _) h = absurd (grind h)
+extract_u64_val RattleLanguage.Value.unit h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.bool _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.float _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.maybe_nan _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.ptr _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.aggregate _ _ _) h = absurd (grind h)
+extract_u64_val (RattleLanguage.Value.any_bytes _ _) h = absurd (grind h)
+
+pub extract_two_u64 : (args : List Value)
+    → RattleDenotation.Context.have_types
+        (record { declarations = stage0_declarations; environment = [] })
+        args
+        [ Ty.int u64_ty, Ty.int u64_ty ]
+      ≡ true
+    → (a b : ℕ) × (ltb a (2 ^ 64) ≡ true)
+      × (ltb b (2 ^ 64) ≡ true)
+      × (args ≡ [ int u64_ty (pos a), int u64_ty (pos b) ])
+extract_two_u64 [] h = absurd (grind h)
+extract_two_u64 [ _ ] h = absurd (grind h)
+extract_two_u64 (_ ∷ _ ∷ _ ∷ _) h = absurd (grind h)
+extract_two_u64 [ v0, v1 ] h =
+    let h0 : RattleDenotation.Context.has_type
+          (record { declarations = stage0_declarations; environment = [] }) v0 (Ty.int u64_ty)
+        ≡ true =
+      grind_qf only h in
+    let h1 : RattleDenotation.Context.has_type
+          (record { declarations = stage0_declarations; environment = [] }) v1 (Ty.int u64_ty)
+        ≡ true =
+      grind_qf only h in
+    let (a, ha, ea) = extract_u64_val v0 h0 in
+    let (b, hb, eb) = extract_u64_val v1 h1 in (a, b, ha, hb, ap₂ (λ x y. [ x, y ]) ea eb)
+
+pub rep_u64_word : {encoding : RattleFunction.Processor.Encoding} {n word : ℕ}
+    → Represents encoding (int u64_ty (pos n)) word
+    → word ≡ u64 n
+rep_u64_word (integer _) = refl
+
+pub enter_program : (setting : Setting) (prog : Program) (site : CallSite) (id : ℕ)
+    → setting.program ≡ prog
+    → setting.image.instance ≡ no_instances
+    → site.callee.id ≡ id
+    → enter (program_in setting) (call site.callee site.arguments site.result_type)
+      ≡ RattleDenotation.Program.tree_for prog (prog.functions id)
+          (call site.callee site.arguments site.result_type)
+enter_program setting prog site id is_prog is_no_inst is_id =
+    let p1 : enter (program_in setting) (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.enter setting.program
+            (call site.callee site.arguments site.result_type) =
+      ap
+        (λ inst.
+          RattleInstances.Program.or_instance
+            (RattleInstances.Program.with_instances setting.program inst) (inst site.callee)
+            (call site.callee site.arguments site.result_type))
+        is_no_inst in
+    let p2 : RattleDenotation.Program.enter setting.program
+          (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.enter prog (call site.callee site.arguments site.result_type) =
+      ap
+        (λ p. RattleDenotation.Program.enter p (call site.callee site.arguments site.result_type))
+        is_prog in
+    let p3 : RattleDenotation.Program.enter prog (call site.callee site.arguments site.result_type)
+        ≡ RattleDenotation.Program.tree_for prog (prog.functions id)
+            (call site.callee site.arguments site.result_type) =
+      ap
+        (λ i.
+          RattleDenotation.Program.tree_for prog (prog.functions i)
+            (call site.callee site.arguments site.result_type))
+        is_id in
+    p1 ∙ p2 ∙ p3
+
+pub reaches_reserve_fault_gen :
+    {P : Processor} {setting : Setting} {Goal : State P → Type 0} {start : State P}
+    {callers : List (Value → Tree (Op ⊕ Call) Value)} (k : Unit {0} → Tree (Op ⊕ Call) Value)
+    → start.thread ≡ at_node (op (inl (reserve for_frame)) k) callers
+    → k tt ≡ node fault
+    → Reaches P setting Goal start
+reaches_reserve_fault_gen {P} {setting} {Goal} {start} {callers} k at_res body_fault =
+    let start_eq : start ≡ record start {
+      thread = at_node (op (inl (reserve for_frame)) k) callers;
+    } =
+      ap (λ th. record start { thread = th }) at_res in
+    let step_node : Reaches P setting Goal
+        (record start { thread = at_node (op (inl (reserve for_frame)) k) callers }) =
+      by_step (reserves for_frame k callers)
+        let th_eq : root (k tt) ≡ fault = ap root body_fault ∙ root-node fault in
+          subst⁻¹
+            (λ n. Reaches P setting Goal (
+              after_step P setting
+                (record start { thread = at_node (op (inl (reserve for_frame)) k) callers })
+                (at_node n callers) start.memory))
+            th_eq (faults tt) in
+    subst⁻¹ (Reaches P setting Goal) start_eq step_node
+
+-- ## Architectural stepping lemmas for `max_u64_code`
+
+step_subs_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 4 < 2 ^ 64
+    → (step_insn (Insn.SubsReg SP_OR_ZR X0 X1) (record { regs = r; mem = mem })).regs.pc ≡ pc + 4
+unfolding step_insn add64
+step_subs_pc r mem pc same small = rw same (omega small)
+
+step_bcond_lt_pc : (r : Regs) (mem : ℕ → ℕ) (a b pc0 : ℕ)
+    → read_gpr r X0 ≡ a
+    → read_gpr r X1 ≡ b
+    → r.pc ≡ pc0
+    → pc0 + 16 < 2 ^ 64
+    → ltb a b ≡ true
+    → let s1 = step_insn (Insn.SubsReg SP_OR_ZR X0 X1) (record { regs = r; mem = mem }) in
+      let s2 = step_insn (Insn.BCond Cond.CC 2) s1 in s2.regs.pc ≡ pc0 + 12
+unfolding step_insn sub_flags eval_cond sign_extend add64 u64
+step_bcond_lt_pc r mem a b pc0 ha hb hpc small hlt = grind
+
+step_bcond_ge_pc : (r : Regs) (mem : ℕ → ℕ) (a b pc0 : ℕ)
+    → read_gpr r X0 ≡ a
+    → read_gpr r X1 ≡ b
+    → r.pc ≡ pc0
+    → pc0 + 16 < 2 ^ 64
+    → ltb a b ≡ false
+    → let s1 = step_insn (Insn.SubsReg SP_OR_ZR X0 X1) (record { regs = r; mem = mem }) in
+      let s2 = step_insn (Insn.BCond Cond.CC 2) s1 in s2.regs.pc ≡ pc0 + 8
+unfolding step_insn sub_flags eval_cond sign_extend add64 u64
+step_bcond_ge_pc r mem a b pc0 ha hb hpc small hge = grind
+
+step_b3_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 12 < 2 ^ 64
+    → (step_insn (Insn.B 3) (record { regs = r; mem = mem })).regs.pc ≡ pc + 12
+unfolding step_insn sign_extend add64 u64
+step_b3_pc r mem pc same small = rw same (omega small)
+
+step_movz0_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 4 < 2 ^ 64
+    → (step_insn (Insn.Movz X0 0 0) (record { regs = r; mem = mem })).regs.pc ≡ pc + 4
+unfolding step_insn add64
+step_movz0_pc r mem pc same small = rw same (omega small)
+
+step_add01_pc : (r : Regs) (mem : ℕ → ℕ) (pc : ℕ)
+    → r.pc ≡ pc
+    → pc + 4 < 2 ^ 64
+    → (step_insn (Insn.AddReg X0 X0 X1) (record { regs = r; mem = mem })).regs.pc ≡ pc + 4
+unfolding step_insn add64
+step_add01_pc r mem pc same small = rw same (omega small)
+
+-- Taken branch (`a < b`): `SubsReg` -> `BCond CC 2` -> `Movz X0 0 0` -> `AddReg X0 X0 X1` -> `Ret`.
+max_u64_lt_cpu : (r : Regs) (mem : ℕ → ℕ) (b : ℕ)
+    → read_gpr r X1 ≡ b
+    → b < 2 ^ 64
+    → let s1 = step_insn (Insn.SubsReg SP_OR_ZR X0 X1) (record { regs = r; mem = mem }) in
+      let s2 = step_insn (Insn.BCond Cond.CC 2) s1 in
+      let s3 = step_insn (Insn.Movz X0 0 0) s2 in
+      let s4 = step_insn (Insn.AddReg X0 X0 X1) s3 in
+      let s5 = step_insn Insn.Ret s4 in
+      (read_gpr s5.regs X0 ≡ u64 b)
+      × (s5.regs.pc ≡ read_gpr r LR)
+      × (s5.regs.sp ≡ r.sp)
+      × (read_gpr s5.regs X18 ≡ read_gpr r X18)
+      × ((k : ℕ) → 19 ≤ k → k ≤ 29 → read_gpr s5.regs k ≡ read_gpr r k)
+      × (s5.mem ≡ mem)
+unfolding step_insn read_gpr write_gpr add64 bits u5 u64
+max_u64_lt_cpu r mem b hb hblt = (grind, grind, refl, grind, λ k lo hi. grind, refl)
+
+-- Fall-through branch (`a >= b`): `SubsReg` -> `BCond CC 2` -> `B 3` -> `Ret`.
+max_u64_ge_cpu : (r : Regs) (mem : ℕ → ℕ) (a : ℕ)
+    → read_gpr r X0 ≡ a
+    → a < 2 ^ 64
+    → let s1 = step_insn (Insn.SubsReg SP_OR_ZR X0 X1) (record { regs = r; mem = mem }) in
+      let s2 = step_insn (Insn.BCond Cond.CC 2) s1 in
+      let s3 = step_insn (Insn.B 3) s2 in
+      let s4 = step_insn Insn.Ret s3 in
+      (read_gpr s4.regs X0 ≡ u64 a)
+      × (s4.regs.pc ≡ read_gpr r LR)
+      × (s4.regs.sp ≡ r.sp)
+      × (read_gpr s4.regs X18 ≡ read_gpr r X18)
+      × ((k : ℕ) → 19 ≤ k → k ≤ 29 → read_gpr s4.regs k ≡ read_gpr r k)
+      × (s4.mem ≡ mem)
+unfolding step_insn read_gpr write_gpr u5 u64
+max_u64_ge_cpu r mem a ha halt = (grind, grind, refl, grind, λ k lo hi. grind, refl)
+
+-- ## Denotation reduction lemmas for `max_u64_fn`
+
+max_u64_denotation_bad_generics :
+    (g : Concrete) (gs : List Concrete) (args : List Value) (rtype : Concrete)
+    → denotation stage0_declarations max_u64_fn (g ∷ gs) args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+max_u64_denotation_bad_generics g gs args rtype =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw (eqb_suc_zero (length gs)) (fault-bind _))
+
+max_u64_denotation_bad_result : (args : List Value) (rtype : Concrete)
+    → (scalar (Ty.int u64_ty) ≡ rtype → ⊥)
+    → denotation stage0_declarations max_u64_fn [] args rtype
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+max_u64_denotation_bad_result args rtype neq =
+    let st_false : same_type (scalar (Ty.int u64_ty)) rtype ≡ false =
+      same_type_false (scalar (Ty.int u64_ty)) rtype neq in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+      (rw st_false (simp (pure-bind, fault-bind)))
+
+max_u64_denotation_ill_typed_args : (args : List Value)
+    → RattleDenotation.Context.have_types
+        (record { declarations = stage0_declarations; environment = [] })
+        args
+        [ Ty.int u64_ty, Ty.int u64_ty ]
+      ≡ false
+    → denotation stage0_declarations max_u64_fn [] args (scalar (Ty.int u64_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. node fault)
+max_u64_denotation_ill_typed_args args bad =
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, bad, fault-bind))
+
+max_u64_denotation_lt : (a b : ℕ)
+    → ltb a (2 ^ 64) ≡ true
+    → ltb b (2 ^ 64) ≡ true
+    → ltb a b ≡ true
+    → denotation stage0_declarations max_u64_fn []
+        [ int u64_ty (pos a), int u64_ty (pos b) ]
+        (scalar (Ty.int u64_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. pure (int u64_ty (pos b)))
+max_u64_denotation_lt a b ha hb hlt =
+    let hta = has_type_u64_of_lt a ha in
+    let htb = has_type_u64_of_lt b hb in
+    let hltz : ltb_ℤ (pos a) (pos b) ≡ true = grind hlt in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, hta, htb, hltz))
+
+max_u64_denotation_ge : (a b : ℕ)
+    → ltb a (2 ^ 64) ≡ true
+    → ltb b (2 ^ 64) ≡ true
+    → ltb a b ≡ false
+    → denotation stage0_declarations max_u64_fn []
+        [ int u64_ty (pos a), int u64_ty (pos b) ]
+        (scalar (Ty.int u64_ty))
+      ≡ node (op (inl (reserve for_frame)) λ _. pure (int u64_ty (pos a)))
+max_u64_denotation_ge a b ha hb hge =
+    let hta = has_type_u64_of_lt a ha in
+    let htb = has_type_u64_of_lt b hb in
+    let hgez : ltb_ℤ (pos a) (pos b) ≡ false = grind hge in
+    ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (simp (pure-bind, hta, htb, hgez))
+
+-- ## Main refinement theorem: `max_u64_implements`
+
+max_u64_reaches_ok : (host : Host) (setting : Setting) (max_addr : ℕ)
+    → setting.program ≡ control_flow_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image max_addr max_u64_code
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 0) (scalar (Ty.int u64_ty)) way) ≡ some max_addr)
+    → (site : CallSite) (start : State (arm64 host darwin_stage0_abi)) (a b : ℕ)
+    → site.callee.id ≡ 0
+    → site.callee.generic_args ≡ []
+    → site.result_type ≡ scalar (Ty.int u64_ty)
+    → site.arguments ≡ [ int u64_ty (pos a), int u64_ty (pos b) ]
+    → ltb a (2 ^ 64) ≡ true
+    → ltb b (2 ^ 64) ≡ true
+    → IsEntry (arm64 host darwin_stage0_abi) setting site start
+    → Reaches
+        (arm64 host darwin_stage0_abi)
+        setting
+        (λ next. IsExit (arm64 host darwin_stage0_abi) setting site start next ⊎ ⊥)
+        start
+max_u64_reaches_ok host setting max_addr is_prog is_no_inst
+      (cons_code {next = addr1} has0
+        (cons_code {next = addr2} has1
+          (cons_code {next = addr3} has2
+            (cons_code {next = addr4} has3
+              (cons_code {next = addr5} has4 (cons_code has5 _)))))) has_entry site start a b id_zero
+      g_eq r_eq a_eq ha hb entry =
+    go (ltb a b) refl
+  where
+    P : Processor
+    P = arm64 host darwin_stage0_abi
+
+    a_lt : a < 2 ^ 64
+    a_lt = (ltb-eq-true_iff a (2 ^ 64)).0 ha
+
+    b_lt : b < 2 ^ 64
+    b_lt = (ltb-eq-true_iff b (2 ^ 64)).0 hb
+
+    args_rep : RattleArm64.DarwinAbi.ArgsInRegs (RattleFunction.Simulation.encoding P setting start)
+        start.cpu.registers 0 [ int u64_ty (pos a), int u64_ty (pos b) ]
+    args_rep =
+        subst (λ xs. RattleArm64.DarwinAbi.ArgsInRegs _ start.cpu.registers 0 xs) a_eq
+          entry.is_call.passes.args
+
+    x0_eq : read_gpr start.cpu.registers X0 ≡ a
+    x0_eq = rep_u64_word args_rep.1 ∙ unfold u64 in omega a_lt
+
+    x1_eq : read_gpr start.cpu.registers X1 ≡ b
+    x1_eq = rep_u64_word args_rep.2.1 ∙ unfold u64 in omega b_lt
+
+    callee_eq : site.callee ≡ as_callee 0
+    callee_eq = ap₂ (λ i ga. record { id = i; generic_args = ga }) id_zero g_eq
+
+    pc0_eq : start.cpu.registers.pc ≡ max_addr
+    pc0_eq =
+        let at_entry : some max_addr ≡ some start.cpu.registers.pc =
+          sym (has_entry site.way)
+          ∙ ap₂ (λ c rt. setting.image.entry (function c rt site.way)) (sym callee_eq) (sym r_eq)
+          ∙ entry.is_call.is_at in
+        sym (some-injective max_addr _ at_entry)
+
+    rd_rights : ℕ → Bool
+    rd_rights addr =
+        is_readable setting start.memory start.touched addr
+        || in_cache setting.image addr && (the_cache P setting).is_fixed start.tables addr
+
+    wr_rights : ℕ → Bool
+    wr_rights = is_writable setting start.memory start.touched
+
+    addr1_eq : addr1 ≡ max_addr + 4
+    addr1_eq = has0.next_pc
+
+    addr2_eq : addr2 ≡ max_addr + 8
+    addr2_eq = omega (addr1_eq, has1.next_pc)
+
+    addr3_eq : addr3 ≡ max_addr + 12
+    addr3_eq = omega (addr2_eq, has2.next_pc)
+
+    addr4_eq : addr4 ≡ max_addr + 16
+    addr4_eq = omega (addr3_eq, has3.next_pc)
+
+    addr5_eq : addr5 ≡ max_addr + 20
+    addr5_eq = omega (addr4_eq, has4.next_pc)
+
+    max_u64_room : max_addr + 24 < 2 ^ 64
+    max_u64_room = omega (addr5_eq, has5.in_u64)
+
+    go : (is_lt : Bool) → ltb a b ≡ is_lt
+        → Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) start
+    go true hlt =
+        let res_val : Value = int u64_ty (pos b) in
+        let tree_eq : enter (program_in setting) (call site.callee site.arguments site.result_type)
+            ≡ node (op (inl (reserve for_frame)) λ _. pure res_val) =
+          enter_program setting control_flow_program site 0 is_prog is_no_inst id_zero
+          ∙ ap₂ (λ ga rt. denotation stage0_declarations max_u64_fn ga site.arguments rt) g_eq r_eq
+          ∙ ap (λ xs. denotation stage0_declarations max_u64_fn [] xs (scalar (Ty.int u64_ty))) a_eq
+          ∙ max_u64_denotation_lt a b ha hb hlt in
+        let th_eq : start.thread ≡ at_node (op (inl (reserve for_frame)) λ _. pure res_val)
+              site.callers =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        let s0 = record start {
+          thread = at_node (op (inl (reserve for_frame)) λ _. pure res_val) site.callers;
+        } in
+        let start_is_s0 : start ≡ s0 = ap (λ th. record start { thread = th }) th_eq in
+        let has0_at =
+          subst⁻¹ (λ p. HasInst host setting.image p (Insn.SubsReg SP_OR_ZR X0 X1) addr1) pc0_eq
+            has0 in
+        let (may0, det0) = executes_pure {readable = rd_rights} {writable = wr_rights} has0_at refl in
+        let reaches_s0 : Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) s0 =
+          by_step (reserves for_frame (λ _. pure res_val) site.callers) (
+            by_instruction may0 λ cpu1 step1.
+              let cpu1_eq = det0 cpu1 step1 in
+              let pc1_eq : cpu1.registers.pc ≡ addr1 =
+                ap (λ c. c.registers.pc) (sym cpu1_eq)
+                ∙ step_subs_pc start.cpu.registers start.cpu.bytes max_addr pc0_eq has0.in_u64
+                ∙ sym addr1_eq in
+              let has1_at =
+                subst⁻¹ (λ p. HasInst host setting.image p (Insn.BCond Cond.CC 2) addr2) pc1_eq
+                  has1 in
+              let (may1, det1) =
+                executes_pure {readable = rd_rights} {writable = wr_rights} has1_at refl in
+              by_instruction may1 λ cpu2 step2.
+                let cpu2_eq = det1 cpu2 step2 in
+                let s2_eq =
+                  ap (λ c. from_arm64_state (step_insn (Insn.BCond Cond.CC 2) (to_arm64_state c)))
+                    cpu1_eq
+                  ∙ cpu2_eq in
+                let pc2_eq : cpu2.registers.pc ≡ addr3 =
+                  ap (λ c. c.registers.pc) (sym s2_eq)
+                  ∙ step_bcond_lt_pc start.cpu.registers start.cpu.bytes a b max_addr x0_eq x1_eq
+                      pc0_eq (omega max_u64_room) hlt
+                  ∙ sym addr3_eq in
+                let has3_at =
+                  subst⁻¹ (λ p. HasInst host setting.image p (Insn.Movz X0 0 0) addr4) pc2_eq has3 in
+                let (may3, det3) =
+                  executes_pure {readable = rd_rights} {writable = wr_rights} has3_at refl in
+                by_instruction may3 λ cpu3 step3.
+                  let cpu3_eq = det3 cpu3 step3 in
+                  let s3_eq =
+                    ap (λ c. from_arm64_state (step_insn (Insn.Movz X0 0 0) (to_arm64_state c)))
+                      s2_eq
+                    ∙ cpu3_eq in
+                  let pc3_eq : cpu3.registers.pc ≡ addr4 =
+                    ap (λ c. c.registers.pc) (sym cpu3_eq)
+                    ∙ step_movz0_pc cpu2.registers cpu2.bytes addr3 pc2_eq has3.in_u64
+                    ∙ sym has3.next_pc in
+                  let has4_at =
+                    subst⁻¹ (λ p. HasInst host setting.image p (Insn.AddReg X0 X0 X1) addr5) pc3_eq
+                      has4 in
+                  let (may4, det4) =
+                    executes_pure {readable = rd_rights} {writable = wr_rights} has4_at refl in
+                  by_instruction may4 λ cpu4 step4.
+                    let cpu4_eq = det4 cpu4 step4 in
+                    let s4_eq =
+                      ap (λ c. from_arm64_state (step_insn (Insn.AddReg X0 X0 X1) (to_arm64_state c)))
+                        s3_eq
+                      ∙ cpu4_eq in
+                    let pc4_eq : cpu4.registers.pc ≡ addr5 =
+                      ap (λ c. c.registers.pc) (sym cpu4_eq)
+                      ∙ step_add01_pc cpu3.registers cpu3.bytes addr4 pc3_eq has4.in_u64
+                      ∙ sym has4.next_pc in
+                    let has5_at =
+                      subst⁻¹ (λ p. HasInst host setting.image p Insn.Ret _) pc4_eq has5 in
+                    let (may5, det5) =
+                      executes_pure {readable = rd_rights} {writable = wr_rights} has5_at refl in
+                    by_instruction may5 λ cpu5 step5.
+                      let cpu5_eq = det5 cpu5 step5 in
+                      let s5_eq =
+                        ap (λ c. from_arm64_state (step_insn Insn.Ret (to_arm64_state c))) s4_eq
+                        ∙ cpu5_eq in
+                      let (hx0, hpc, hsp, hx18, hcs, hmem) =
+                        max_u64_lt_cpu start.cpu.registers start.cpu.bytes b x1_eq b_lt in
+                      let x0_is_b = ap (λ c. read_gpr c.registers X0) (sym s5_eq) ∙ hx0 in
+                      let pc_is_lr = ap (λ c. c.registers.pc) (sym s5_eq) ∙ hpc in
+                      let sp_eq = ap (λ c. c.registers.sp) (sym s5_eq) ∙ hsp in
+                      let x18_eq = ap (λ c. read_gpr c.registers X18) (sym s5_eq) ∙ hx18 in
+                      let cs_eq : (k : ℕ)
+                          → 19 ≤ k
+                          → k ≤ 29
+                          → read_gpr cpu5.registers k ≡ read_gpr start.cpu.registers k =
+                        λ k lo hi. ap (λ c. read_gpr c.registers k) (sym s5_eq) ∙ hcs k lo hi in
+                      let bytes_eq = ap (λ c. c.bytes) (sym s5_eq) ∙ hmem in
+                      let final_state =
+                        after_instruction P setting
+                          (after_instruction P setting
+                            (after_instruction P setting
+                              (after_instruction P setting
+                                (after_instruction P setting
+                                  (after_step P setting s0
+                                    (at_node (root (pure res_val)) site.callers) start.memory)
+                                  cpu1)
+                                cpu2)
+                              cpu3)
+                            cpu4)
+                          cpu5 in
+                      let ret_rep : Represents (RattleFunction.Simulation.encoding P setting final_state)
+                          res_val (read_gpr cpu5.registers X0) =
+                        subst⁻¹
+                          (Represents (RattleFunction.Simulation.encoding P setting final_state)
+                            res_val)
+                          x0_is_b (integer {ty = u64_ty} (pos b)) in
+                      let darwin_ret : DarwinReturns
+                          (RattleFunction.Simulation.encoding P setting final_state) start.cpu
+                          res_val cpu5 =
+                        record {
+                          returns_in_x0 = ret_rep;
+                          returns_to_lr = pc_is_lr;
+                          preserves = record {
+                            same_sp = sp_eq;
+                            preserves_x18 = x18_eq;
+                            preserves_callee_saved = cs_eq;
+                          };
+                        } in
+                      let is_ret : IsReturn P setting (RattleFunction.Function.routine_of site)
+                          site.arguments start res_val final_state =
+                        record {
+                          in_sync =
+                              subst⁻¹
+                                (RattleFunction.Agreement.Agree (PointsToCode setting.image)
+                                  start.memory)
+                                bytes_eq entry.is_call.in_sync;
+                          returns = darwin_ret;
+                          memory =
+                              subst⁻¹ (MayBecome setting _ start.memory start.cpu.bytes start.memory)
+                                bytes_eq (may_become_refl setting _ start.memory start.cpu.bytes);
+                          tables = no_updates;
+                        } in
+                      let exit : IsExit P setting site start final_state = record {
+                        result = res_val;
+                        is_returning = ap (λ n. at_node n site.callers) (root-node (ret res_val));
+                        is_return = is_ret;
+                        same_frames = refl;
+                      } in
+                      arrives (inl exit)) in
+        subst⁻¹ (Reaches P setting λ next. IsExit P setting site start next ⊎ ⊥) start_is_s0
+          reaches_s0
+
+    go false hge =
+        let res_val : Value = int u64_ty (pos a) in
+        let tree_eq : enter (program_in setting) (call site.callee site.arguments site.result_type)
+            ≡ node (op (inl (reserve for_frame)) λ _. pure res_val) =
+          enter_program setting control_flow_program site 0 is_prog is_no_inst id_zero
+          ∙ ap₂ (λ ga rt. denotation stage0_declarations max_u64_fn ga site.arguments rt) g_eq r_eq
+          ∙ ap (λ xs. denotation stage0_declarations max_u64_fn [] xs (scalar (Ty.int u64_ty))) a_eq
+          ∙ max_u64_denotation_ge a b ha hb hge in
+        let th_eq : start.thread ≡ at_node (op (inl (reserve for_frame)) λ _. pure res_val)
+              site.callers =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        let s0 = record start {
+          thread = at_node (op (inl (reserve for_frame)) λ _. pure res_val) site.callers;
+        } in
+        let start_is_s0 : start ≡ s0 = ap (λ th. record start { thread = th }) th_eq in
+        let has0_at =
+          subst⁻¹ (λ p. HasInst host setting.image p (Insn.SubsReg SP_OR_ZR X0 X1) addr1) pc0_eq
+            has0 in
+        let (may0, det0) = executes_pure {readable = rd_rights} {writable = wr_rights} has0_at refl in
+        let reaches_s0 : Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) s0 =
+          by_step (reserves for_frame (λ _. pure res_val) site.callers) (
+            by_instruction may0 λ cpu1 step1.
+              let cpu1_eq = det0 cpu1 step1 in
+              let pc1_eq : cpu1.registers.pc ≡ addr1 =
+                ap (λ c. c.registers.pc) (sym cpu1_eq)
+                ∙ step_subs_pc start.cpu.registers start.cpu.bytes max_addr pc0_eq has0.in_u64
+                ∙ sym addr1_eq in
+              let has1_at =
+                subst⁻¹ (λ p. HasInst host setting.image p (Insn.BCond Cond.CC 2) addr2) pc1_eq
+                  has1 in
+              let (may1, det1) =
+                executes_pure {readable = rd_rights} {writable = wr_rights} has1_at refl in
+              by_instruction may1 λ cpu2 step2.
+                let cpu2_eq = det1 cpu2 step2 in
+                let s2_eq =
+                  ap (λ c. from_arm64_state (step_insn (Insn.BCond Cond.CC 2) (to_arm64_state c)))
+                    cpu1_eq
+                  ∙ cpu2_eq in
+                let pc2_eq : cpu2.registers.pc ≡ addr2 =
+                  ap (λ c. c.registers.pc) (sym s2_eq)
+                  ∙ step_bcond_ge_pc start.cpu.registers start.cpu.bytes a b max_addr x0_eq x1_eq
+                      pc0_eq (omega max_u64_room) hge
+                  ∙ sym addr2_eq in
+                let has2_at =
+                  subst⁻¹ (λ p. HasInst host setting.image p (Insn.B 3) addr3) pc2_eq has2 in
+                let (may2, det2) =
+                  executes_pure {readable = rd_rights} {writable = wr_rights} has2_at refl in
+                by_instruction may2 λ cpu3 step3.
+                  let cpu3_eq = det2 cpu3 step3 in
+                  let s3_eq =
+                    ap (λ c. from_arm64_state (step_insn (Insn.B 3) (to_arm64_state c))) s2_eq
+                    ∙ cpu3_eq in
+                  let pc3_eq : cpu3.registers.pc ≡ addr5 =
+                    ap (λ c. c.registers.pc) (sym cpu3_eq)
+                    ∙ step_b3_pc cpu2.registers cpu2.bytes addr2 pc2_eq
+                        (omega (addr2_eq, max_u64_room))
+                    ∙ omega (addr2_eq, addr5_eq) in
+                  let has5_at =
+                    subst⁻¹ (λ p. HasInst host setting.image p Insn.Ret _) pc3_eq has5 in
+                  let (may5, det5) =
+                    executes_pure {readable = rd_rights} {writable = wr_rights} has5_at refl in
+                  by_instruction may5 λ cpu4 step4.
+                    let cpu4_eq = det5 cpu4 step4 in
+                    let s4_eq =
+                      ap (λ c. from_arm64_state (step_insn Insn.Ret (to_arm64_state c))) s3_eq
+                      ∙ cpu4_eq in
+                    let (hx0, hpc, hsp, hx18, hcs, hmem) =
+                      max_u64_ge_cpu start.cpu.registers start.cpu.bytes a x0_eq a_lt in
+                    let x0_is_a = ap (λ c. read_gpr c.registers X0) (sym s4_eq) ∙ hx0 in
+                    let pc_is_lr = ap (λ c. c.registers.pc) (sym s4_eq) ∙ hpc in
+                    let sp_eq = ap (λ c. c.registers.sp) (sym s4_eq) ∙ hsp in
+                    let x18_eq = ap (λ c. read_gpr c.registers X18) (sym s4_eq) ∙ hx18 in
+                    let cs_eq : (k : ℕ)
+                        → 19 ≤ k
+                        → k ≤ 29
+                        → read_gpr cpu4.registers k ≡ read_gpr start.cpu.registers k =
+                      λ k lo hi. ap (λ c. read_gpr c.registers k) (sym s4_eq) ∙ hcs k lo hi in
+                    let bytes_eq = ap (λ c. c.bytes) (sym s4_eq) ∙ hmem in
+                    let final_state =
+                      after_instruction P setting
+                        (after_instruction P setting
+                          (after_instruction P setting
+                            (after_instruction P setting
+                              (after_step P setting s0 (at_node (root (pure res_val)) site.callers)
+                                start.memory)
+                              cpu1)
+                            cpu2)
+                          cpu3)
+                        cpu4 in
+                    let ret_rep : Represents (RattleFunction.Simulation.encoding P setting final_state)
+                        res_val (read_gpr cpu4.registers X0) =
+                      subst⁻¹
+                        (Represents (RattleFunction.Simulation.encoding P setting final_state)
+                          res_val)
+                        x0_is_a (integer {ty = u64_ty} (pos a)) in
+                    let darwin_ret : DarwinReturns
+                        (RattleFunction.Simulation.encoding P setting final_state) start.cpu res_val
+                        cpu4 =
+                      record {
+                        returns_in_x0 = ret_rep;
+                        returns_to_lr = pc_is_lr;
+                        preserves = record {
+                          same_sp = sp_eq;
+                          preserves_x18 = x18_eq;
+                          preserves_callee_saved = cs_eq;
+                        };
+                      } in
+                    let is_ret : IsReturn P setting (RattleFunction.Function.routine_of site)
+                        site.arguments start res_val final_state =
+                      record {
+                        in_sync =
+                            subst⁻¹
+                              (RattleFunction.Agreement.Agree (PointsToCode setting.image)
+                                start.memory)
+                              bytes_eq entry.is_call.in_sync;
+                        returns = darwin_ret;
+                        memory =
+                            subst⁻¹ (MayBecome setting _ start.memory start.cpu.bytes start.memory)
+                              bytes_eq (may_become_refl setting _ start.memory start.cpu.bytes);
+                        tables = no_updates;
+                      } in
+                    let exit : IsExit P setting site start final_state = record {
+                      result = res_val;
+                      is_returning = ap (λ n. at_node n site.callers) (root-node (ret res_val));
+                      is_return = is_ret;
+                      same_frames = refl;
+                    } in
+                    arrives (inl exit)) in
+        subst⁻¹ (Reaches P setting λ next. IsExit P setting site start next ⊎ ⊥) start_is_s0
+          reaches_s0
+
+pub max_u64_implements : (host : Host) (setting : Setting) (max_addr : ℕ)
+    → setting.program ≡ control_flow_program
+    → setting.image.instance ≡ no_instances
+    → HasCode host setting.image max_addr max_u64_code
+    → ((way : ℕ)
+        → setting.image.entry (function (as_callee 0) (scalar (Ty.int u64_ty)) way) ≡ some max_addr)
+    → Implements (arm64 host darwin_stage0_abi) setting 0
+max_u64_implements host setting max_addr is_prog is_no_inst has_code has_entry site start id_zero
+      entry =
+    record {
+      Invariant = λ now. now ≡ start;
+      at_start = refl;
+      is_kept = λ now same.
+          subst⁻¹
+            (λ cur.
+              Reaches (arm64 host darwin_stage0_abi) setting
+                (λ next.
+                  IsExit (arm64 host darwin_stage0_abi) setting site start next
+                  ⊎ (BothMoved (arm64 host darwin_stage0_abi) setting cur next
+                      × ((next ≡ start)
+                          ⊎ CallsThen (arm64 host darwin_stage0_abi) setting (λ s. s ≡ start) next)))
+                cur)
+            same (go_generics site.callee.generic_args refl);
+    }
+  where
+    P : Processor
+    P = arm64 host darwin_stage0_abi
+
+    Goal : State P → Type 0
+    Goal next =
+        IsExit P setting site start next
+        ⊎ (BothMoved P setting start next
+            × ((next ≡ start) ⊎ CallsThen P setting (λ s. s ≡ start) next))
+
+    lift_exit :
+        Reaches P setting (λ next. IsExit P setting site start next ⊎ ⊥) start
+        → Reaches P setting Goal start
+    lift_exit r =
+        RattleFunction.Proofs.Compose.reaches_then 0 0
+          (λ _ _ _ h. arrives (elim h [ inl e ↦ inl e | inr b ↦ absurd b ])) r omega omega
+
+    go_args :
+        site.callee.generic_args ≡ []
+        → site.result_type ≡ scalar (Ty.int u64_ty)
+        → (ok : Bool)
+        → RattleDenotation.Context.have_types
+            (record { declarations = stage0_declarations; environment = [] })
+            site.arguments
+            [ Ty.int u64_ty, Ty.int u64_ty ]
+          ≡ ok
+        → Reaches P setting Goal start
+    go_args g_eq r_eq true ht =
+        let (a, b, ha, hb, a_eq) = extract_two_u64 site.arguments ht in
+        lift_exit (
+          max_u64_reaches_ok host setting max_addr is_prog is_no_inst has_code has_entry site start
+            a b id_zero g_eq r_eq a_eq ha hb entry)
+    go_args g_eq r_eq false ht =
+        let tree_eq =
+          enter_program setting control_flow_program site 0 is_prog is_no_inst id_zero
+          ∙ ap₂ (λ ga rt. denotation stage0_declarations max_u64_fn ga site.arguments rt) g_eq r_eq
+          ∙ max_u64_denotation_ill_typed_args site.arguments ht in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault_gen {P = P} (λ _. node fault) th_eq refl
+
+    go_result :
+        site.callee.generic_args ≡ []
+        → (d : Dec (scalar (Ty.int u64_ty) ≡ site.result_type))
+        → compare_concrete (scalar (Ty.int u64_ty)) site.result_type ≡ d
+        → Reaches P setting Goal start
+    go_result g_eq (yes eq) _ =
+        go_args g_eq (sym eq)
+          (RattleDenotation.Context.have_types
+            (record { declarations = stage0_declarations; environment = [] }) site.arguments
+            [ Ty.int u64_ty, Ty.int u64_ty ])
+          refl
+    go_result g_eq (no neq) _ =
+        let tree_eq =
+          enter_program setting control_flow_program site 0 is_prog is_no_inst id_zero
+          ∙ ap (λ ga. denotation stage0_declarations max_u64_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ max_u64_denotation_bad_result site.arguments site.result_type neq in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault_gen {P = P} (λ _. node fault) th_eq refl
+
+    go_generics :
+        (gargs : List Concrete) → site.callee.generic_args ≡ gargs → Reaches P setting Goal start
+    go_generics [] g_eq =
+        go_result g_eq (compare_concrete (scalar (Ty.int u64_ty)) site.result_type) refl
+    go_generics (g ∷ gs) g_eq =
+        let tree_eq =
+          enter_program setting control_flow_program site 0 is_prog is_no_inst id_zero
+          ∙ ap (λ ga. denotation stage0_declarations max_u64_fn ga site.arguments site.result_type)
+              g_eq
+          ∙ max_u64_denotation_bad_generics g gs site.arguments site.result_type in
+        let th_eq =
+          entry.has_entered
+          ∙ ap (λ t. resumed t site.callers) tree_eq
+          ∙ ap (λ n. at_node n site.callers) (root-node _) in
+        reaches_reserve_fault_gen {P = P} (λ _. node fault) th_eq refl
