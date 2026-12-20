@@ -222,6 +222,11 @@ pub fn emit_measure_from(
                 return asm.ldr64(dst, dst, field_off);
             }
         }
+        if term_is_dynamic(term_idx, param_count, terms) {
+            return Err(format!(
+                "arm64_baseline: dynamic composite term {term_idx} in emit_measure_from (param_count={param_count}, is_align={is_align})"
+            ));
+        }
         let val = if is_align {
             layout::ty_align(Ty::Term(term_idx), terms, registry) as u64
         } else {
@@ -358,6 +363,151 @@ fn term_type_id(term_idx: TermIndex, terms: &[Term<'_>], registry: &TypeRegistry
     term_type_id_depth(term_idx, terms, registry, 0)
 }
 
+fn ty_type_id_depth(
+    ty: Ty,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> u64 {
+    match ty {
+        Ty::Term(inner) if depth < 4 => term_type_id_depth(inner, terms, registry, depth + 1),
+        _ => scalar_table_index(ty).unwrap_or(255) as u64,
+    }
+}
+
+fn owned_ty_type_id_depth(
+    ty: Ty,
+    terms: &[OwnedTerm],
+    arg_consts: &[Option<u64>],
+    depth: u32,
+) -> u64 {
+    match ty {
+        Ty::Term(inner) if depth < 4 => {
+            if let Some(Some(n)) = arg_consts.get(inner as usize) {
+                let mut h: u64 = 0xcbf29ce484222325;
+                h = fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, *n)
+            } else if let Some(t) = terms.get(inner as usize) {
+                owned_term_type_id_depth(t, terms, arg_consts, depth + 1)
+            } else {
+                255
+            }
+        }
+        _ => scalar_table_index(ty).unwrap_or(255) as u64,
+    }
+}
+
+fn owned_term_type_id_depth(
+    term: &OwnedTerm,
+    terms: &[OwnedTerm],
+    arg_consts: &[Option<u64>],
+    depth: u32,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    match term {
+        OwnedTerm::Named(id, args) => {
+            h = fnv_mix_u64(h, 1);
+            h = fnv_mix_u64(h, id.to_bits());
+            if depth < 4 {
+                for a in args {
+                    if let Some(Some(n)) = arg_consts.get(*a as usize) {
+                        h = fnv_mix_u64(h, 3);
+                        h = fnv_mix_u64(h, *n);
+                    } else if let Some(sub) = terms.get(*a as usize) {
+                        h = fnv_mix_u64(
+                            h,
+                            owned_term_type_id_depth(sub, terms, arg_consts, depth + 1),
+                        );
+                    }
+                }
+            }
+        }
+        OwnedTerm::Impl(id, args) => {
+            h = fnv_mix_u64(h, 2);
+            h = fnv_mix_u64(h, id.to_bits());
+            if depth < 4 {
+                for a in args {
+                    if let Some(Some(n)) = arg_consts.get(*a as usize) {
+                        h = fnv_mix_u64(h, 3);
+                        h = fnv_mix_u64(h, *n);
+                    } else if let Some(sub) = terms.get(*a as usize) {
+                        h = fnv_mix_u64(
+                            h,
+                            owned_term_type_id_depth(sub, terms, arg_consts, depth + 1),
+                        );
+                    }
+                }
+            }
+        }
+        OwnedTerm::Const(n) => {
+            h = fnv_mix_u64(h, 3);
+            h = fnv_mix_u64(h, *n);
+        }
+        OwnedTerm::Type(ty) => {
+            h = fnv_mix_u64(h, 4);
+            h = fnv_mix_u64(h, owned_ty_type_id_depth(*ty, terms, arg_consts, depth));
+        }
+        OwnedTerm::MaybeUninit(ty) => {
+            h = fnv_mix_u64(h, 6);
+            h = fnv_mix_u64(h, owned_ty_type_id_depth(*ty, terms, arg_consts, depth));
+        }
+        OwnedTerm::FixedArray(elem_ty, count) => {
+            h = fnv_mix_u64(h, 7);
+            h = fnv_mix_u64(h, *count);
+            h = fnv_mix_u64(h, owned_ty_type_id_depth(*elem_ty, terms, arg_consts, depth));
+        }
+        OwnedTerm::Array(elem_idx, len_idx) => {
+            h = fnv_mix_u64(h, 8);
+            if depth < 4 {
+                if let Some(elem) = terms.get(*elem_idx as usize) {
+                    h = fnv_mix_u64(
+                        h,
+                        owned_term_type_id_depth(elem, terms, arg_consts, depth + 1),
+                    );
+                }
+                if let Some(Some(n)) = arg_consts.get(*len_idx as usize) {
+                    h = fnv_mix_u64(h, 3);
+                    h = fnv_mix_u64(h, *n);
+                } else if let Some(len_t) = terms.get(*len_idx as usize) {
+                    h = fnv_mix_u64(
+                        h,
+                        owned_term_type_id_depth(len_t, terms, arg_consts, depth + 1),
+                    );
+                }
+            }
+        }
+        OwnedTerm::FixedSimd(lane_ty, count) => {
+            h = fnv_mix_u64(h, 9);
+            h = fnv_mix_u64(h, *count as u64);
+            h = fnv_mix_u64(h, owned_ty_type_id_depth(*lane_ty, terms, arg_consts, depth));
+        }
+        OwnedTerm::Simd(lane_idx, len_idx) => {
+            h = fnv_mix_u64(h, 10);
+            if depth < 4 {
+                if let Some(lane) = terms.get(*lane_idx as usize) {
+                    h = fnv_mix_u64(
+                        h,
+                        owned_term_type_id_depth(lane, terms, arg_consts, depth + 1),
+                    );
+                }
+                if let Some(Some(n)) = arg_consts.get(*len_idx as usize) {
+                    h = fnv_mix_u64(h, 3);
+                    h = fnv_mix_u64(h, *n);
+                } else if let Some(len_t) = terms.get(*len_idx as usize) {
+                    h = fnv_mix_u64(
+                        h,
+                        owned_term_type_id_depth(len_t, terms, arg_consts, depth + 1),
+                    );
+                }
+            }
+        }
+        OwnedTerm::Part(_, _) | OwnedTerm::Other => {
+            h = fnv_mix_u64(h, 5);
+        }
+    }
+    h
+}
+
 fn term_type_id_depth(
     term_idx: TermIndex,
     terms: &[Term<'_>],
@@ -395,7 +545,35 @@ fn term_type_id_depth(
             }
             Term::Type(ty) => {
                 h = fnv_mix_u64(h, 4);
-                h = fnv_mix_u64(h, scalar_table_index(*ty).unwrap_or(255) as u64);
+                h = fnv_mix_u64(h, ty_type_id_depth(*ty, terms, registry, depth));
+            }
+            Term::MaybeUninit(ty) => {
+                h = fnv_mix_u64(h, 6);
+                h = fnv_mix_u64(h, ty_type_id_depth(*ty, terms, registry, depth));
+            }
+            Term::FixedArray(elem_ty, count) => {
+                h = fnv_mix_u64(h, 7);
+                h = fnv_mix_u64(h, *count);
+                h = fnv_mix_u64(h, ty_type_id_depth(*elem_ty, terms, registry, depth));
+            }
+            Term::Array(elem_idx, len_idx) => {
+                h = fnv_mix_u64(h, 8);
+                if depth < 4 {
+                    h = fnv_mix_u64(h, term_type_id_depth(*elem_idx, terms, registry, depth + 1));
+                    h = fnv_mix_u64(h, term_type_id_depth(*len_idx, terms, registry, depth + 1));
+                }
+            }
+            Term::FixedSimd(lane_ty, count) => {
+                h = fnv_mix_u64(h, 9);
+                h = fnv_mix_u64(h, *count as u64);
+                h = fnv_mix_u64(h, ty_type_id_depth(*lane_ty, terms, registry, depth));
+            }
+            Term::Simd(lane_idx, len_idx) => {
+                h = fnv_mix_u64(h, 10);
+                if depth < 4 {
+                    h = fnv_mix_u64(h, term_type_id_depth(*lane_idx, terms, registry, depth + 1));
+                    h = fnv_mix_u64(h, term_type_id_depth(*len_idx, terms, registry, depth + 1));
+                }
             }
             _ => {
                 h = fnv_mix_u64(h, 5);
@@ -426,6 +604,7 @@ pub struct TablePool {
     pub emitted_impls: HashSet<ItemId>,
     pub layout_tables: HashMap<String, String>,
     pub term_layouts: HashMap<String, layout::Layout>,
+    pub term_consts: HashMap<String, u64>,
     pub site_tables: HashMap<String, String>,
     pub impl_part_syms: HashMap<String, Vec<String>>,
     pub next_id: u32,
@@ -439,6 +618,7 @@ impl TablePool {
             emitted_impls: HashSet::new(),
             layout_tables: HashMap::new(),
             term_layouts: HashMap::new(),
+            term_consts: HashMap::new(),
             site_tables: HashMap::new(),
             impl_part_syms: HashMap::new(),
             next_id: 0,
@@ -659,6 +839,7 @@ impl TablePool {
             bytes.extend_from_slice(&0u64.to_le_bytes());
             statics.add_raw_data(sym_name.clone(), bytes, Vec::new(), 8);
             self.layout_tables.insert(key, sym_name.clone());
+            self.term_consts.insert(sym_name.clone(), *n);
             return sym_name;
         }
 
@@ -784,18 +965,21 @@ impl TablePool {
                 | OwnedTerm::Named(_, _) => {
                     let mut arg_layouts: Vec<layout::Layout> =
                         Vec::with_capacity(arg_syms.len());
+                    let mut arg_consts: Vec<Option<u64>> =
+                        Vec::with_capacity(arg_syms.len());
                     for asym in arg_syms {
                         if let Some(l) = self.term_layouts.get(asym) {
                             arg_layouts.push(*l);
                         } else {
                             arg_layouts.push(layout::Layout::zero());
                         }
+                        arg_consts.push(self.term_consts.get(asym).copied());
                     }
                     let lay = layout::owned_term_layout_depth_with_args(
                         term,
                         &inf.terms,
                         &arg_layouts,
-                        &[],
+                        &arg_consts,
                         registry,
                         0,
                     );
@@ -803,6 +987,12 @@ impl TablePool {
                         OwnedTerm::Named(id, _) => id.to_bits(),
                         OwnedTerm::Type(ty) | OwnedTerm::MaybeUninit(ty) => {
                             scalar_table_index(*ty).unwrap_or(0) as u64
+                        }
+                        OwnedTerm::FixedArray(_, _)
+                        | OwnedTerm::Array(_, _)
+                        | OwnedTerm::FixedSimd(_, _)
+                        | OwnedTerm::Simd(_, _) => {
+                            owned_term_type_id_depth(term, &inf.terms, &arg_consts, 0)
                         }
                         _ => 0,
                     };
@@ -975,6 +1165,7 @@ impl TablePool {
                 bytes.extend_from_slice(&0u64.to_le_bytes());
                 statics.add_raw_data(sym_name.clone(), bytes, Vec::new(), 8);
                 self.layout_tables.insert(key, sym_name.clone());
+                self.term_consts.insert(sym_name.clone(), n);
                 Some(sym_name)
             }
             PartAction::Layout(sz, al, type_id) => {

@@ -163,6 +163,17 @@ fn owned_type_def(id: ItemId, td: &TypeDefinition<'_>) -> OwnedTypeDef {
     }
 }
 
+/// Power-of-two SIMD alignment clamped to `[1, 16]` bytes (AAPCS64).
+fn simd_align_u32(total: u32) -> u32 {
+    if total >= 16 {
+        16
+    } else if total <= 1 {
+        1
+    } else {
+        total.checked_next_power_of_two().unwrap_or(16)
+    }
+}
+
 /// Rounds `value` up to a multiple of `align` (power of two or arbitrary non-zero).
 pub fn align_up_u32(value: u32, align: u32) -> u32 {
     if align <= 1 {
@@ -271,7 +282,7 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
         Term::FixedSimd(lane_ty, count) => {
             let lane = ty_layout_depth(*lane_ty, terms, registry, depth + 1);
             let total = lane.size.wrapping_mul(*count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         Term::Simd(lane_idx, len_idx) => {
             let lane = match terms.get(*lane_idx as usize) {
@@ -283,7 +294,7 @@ fn term_layout_depth(term: &Term<'_>, terms: &[Term<'_>], registry: &TypeRegistr
                 _ => 16,
             };
             let total = lane.size.wrapping_mul(count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         Term::Named(id, args) => {
             if let Some(def) = registry.get(id) {
@@ -429,7 +440,7 @@ pub fn owned_term_layout_depth_with_args(
                 depth + 1,
             );
             let total = lane.size.wrapping_mul(*count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         OwnedTerm::Simd(lane_idx, len_idx) => {
             let lane = if (*lane_idx as usize) < arg_layouts.len() {
@@ -456,7 +467,7 @@ pub fn owned_term_layout_depth_with_args(
                 }
             };
             let total = lane.size.wrapping_mul(count);
-            Layout::new(total, total.clamp(1, 16))
+            Layout::new(total, simd_align_u32(total))
         }
         OwnedTerm::Named(id, args) => {
             if let Some(def) = registry.get(id) {
