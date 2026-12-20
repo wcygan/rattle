@@ -2109,6 +2109,57 @@ fn emit_dynamic_impl_part_named(
     Ok(true)
 }
 
+/// If `a_idx` is a dynamic type term (e.g. a composite `Term::Named` like `(u32, T)`
+/// containing a generic parameter), emits its runtime `{ size, align, id, witness }`
+/// witness table into a 32-byte `impl_wrap` slot, loads the slot pointer into `X9`,
+/// and returns `Ok(true)`. Otherwise returns `Ok(false)` so the caller falls back
+/// to the static materialized symbol.
+fn emit_dynamic_site_arg_table(
+    asm: &mut Assembler,
+    a_idx: mir::TermIndex,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    frame_state: &FrameState,
+    wrap_cursor: &mut u32,
+    statics: &mut StaticPool,
+    tables: &mut generic::TablePool,
+    pending_relocs: &mut Vec<PendingCallReloc>,
+) -> Result<bool, String> {
+    if frame_state.table_ptr_off.is_none()
+        || frame_state.impl_wrap_off.is_none()
+        || (*wrap_cursor).wrapping_add(32) > frame_state.impl_wrap_len
+        || !generic::term_is_dynamic(a_idx, frame_state.generic_param_count, terms)
+    {
+        return Ok(false);
+    }
+    if !emit_dynamic_named_layout(
+        asm,
+        Reg::X14,
+        Reg::X15,
+        a_idx,
+        terms,
+        registry,
+        frame_state,
+    )? {
+        return Ok(false);
+    }
+    let tbl_off = frame_state
+        .impl_wrap_off
+        .unwrap_or(0)
+        .wrapping_add(*wrap_cursor);
+    *wrap_cursor = (*wrap_cursor).wrapping_add(32);
+    let sym = tables.materialize_term(a_idx, terms, registry, statics);
+    emit_load_sym_addr(asm, Reg::X10, pending_relocs, sym)?;
+    emit_store_sp_off(asm, Reg::X14, tbl_off.wrapping_add(generic::TABLE_SIZE_OFF))?;
+    emit_store_sp_off(asm, Reg::X15, tbl_off.wrapping_add(generic::TABLE_ALIGN_OFF))?;
+    asm.ldr64(Reg::X11, Reg::X10, generic::TABLE_ID_OFF)?;
+    emit_store_sp_off(asm, Reg::X11, tbl_off.wrapping_add(generic::TABLE_ID_OFF))?;
+    asm.ldr64(Reg::X11, Reg::X10, generic::TABLE_WITNESS_OFF)?;
+    emit_store_sp_off(asm, Reg::X11, tbl_off.wrapping_add(generic::TABLE_WITNESS_OFF))?;
+    emit_lea_sp(asm, Reg::X9, tbl_off)?;
+    Ok(true)
+}
+
 fn emit_dynamic_named_layout(
     asm: &mut Assembler,
     dst_size: Reg,
@@ -6036,7 +6087,17 @@ fn lower_body<'a>(
                                                                 sym,
                                                             )?;
                                                         }
-                                                    } else {
+                                                    } else if !emit_dynamic_site_arg_table(
+                                                        asm,
+                                                        a_idx,
+                                                        terms,
+                                                        registry,
+                                                        frame_state,
+                                                        &mut wrap_cursor,
+                                                        statics,
+                                                        tables,
+                                                        pending_relocs,
+                                                    )? {
                                                         let sym = tables.materialize_term(
                                                             a_idx, terms, registry, statics,
                                                         );
@@ -7500,7 +7561,17 @@ fn lower_body<'a>(
                                                                     sym,
                                                                 )?;
                                                             }
-                                                        } else {
+                                                        } else if !emit_dynamic_site_arg_table(
+                                                            asm,
+                                                            a_idx,
+                                                            terms,
+                                                            registry,
+                                                            frame_state,
+                                                            &mut wrap_cursor,
+                                                            statics,
+                                                            tables,
+                                                            pending_relocs,
+                                                        )? {
                                                             let sym = tables.materialize_term(
                                                                 a_idx, terms, registry, statics,
                                                             );
