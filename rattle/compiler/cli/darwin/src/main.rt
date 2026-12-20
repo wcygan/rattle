@@ -68,12 +68,12 @@ struct Options {
 
 #[unconfined]
 fn main() -> ExitCode {
-    let Ok(mut arguments) = std::env::try_args() else {
-        eprintln!("error: can't read arguments as UTF-8");
-        return ExitCode::FAILURE;
-    };
+    let mut arguments = std::env::args();
     arguments.next();
-    let args: Vec<String> = arguments.collect();
+    let mut args: Vec<String> = Vec::new();
+    while let Some(arg) = arguments.next() {
+        args.push(arg);
+    }
 
     if args.is_empty() {
         eprintln!("{USAGE}");

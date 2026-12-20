@@ -16,9 +16,97 @@
 // - `Ok(ptr)`         => `x0 = 0, x1 = ptr`
 // - `Err(AllocError)` => `x0 = 1, x1 = 0`
 
+#include <crt_externs.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Runtime-provided input bounds static (`ItemId::input_bounds() == 2001 == 0x7d1`).
+// Layout matches `library/std/src/env.rt`: `[ARGUMENTS, VARIABLES, PAST_STRINGS, ARGV, ENVP, PAST_POINTERS]`.
+void *rt_static_00000000000007d1[6];
+
+__attribute__((constructor))
+static void rt_init_input_bounds_darwin(void) {
+    int argc = 0;
+    char **argv = NULL;
+    char **envp = NULL;
+    int *argc_ptr = _NSGetArgc();
+    char ***argv_ptr = _NSGetArgv();
+    char ***envp_ptr = _NSGetEnviron();
+    if (argc_ptr != NULL) {
+        argc = *argc_ptr;
+    }
+    if (argv_ptr != NULL) {
+        argv = *argv_ptr;
+    }
+    if (envp_ptr != NULL) {
+        envp = *envp_ptr;
+    }
+    if (argc < 0) {
+        argc = 0;
+    }
+
+    size_t envc = 0;
+    if (envp != NULL) {
+        while (envp[envc] != NULL) {
+            envc++;
+        }
+    }
+
+    size_t argv_bytes = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *s = (argv != NULL && argv[i] != NULL) ? argv[i] : "";
+        argv_bytes += strlen(s) + 1;
+    }
+    size_t envp_bytes = 0;
+    for (size_t i = 0; i < envc; i++) {
+        envp_bytes += strlen(envp[i]) + 1;
+    }
+
+    size_t total_str_bytes = argv_bytes + envp_bytes;
+    char *str_buf = (char *)malloc(total_str_bytes > 0 ? total_str_bytes : 1);
+    size_t total_ptrs = (size_t)argc + 1 + envc + 1;
+    char **ptr_buf = (char **)malloc(total_ptrs * sizeof(char *));
+    if (str_buf == NULL || ptr_buf == NULL) {
+        free(str_buf);
+        free(ptr_buf);
+        static char empty_str[1] = {0};
+        static char *empty_ptrs[2] = {NULL, NULL};
+        rt_static_00000000000007d1[0] = empty_str;
+        rt_static_00000000000007d1[1] = empty_str;
+        rt_static_00000000000007d1[2] = empty_str;
+        rt_static_00000000000007d1[3] = &empty_ptrs[0];
+        rt_static_00000000000007d1[4] = &empty_ptrs[1];
+        rt_static_00000000000007d1[5] = &empty_ptrs[2];
+        return;
+    }
+
+    size_t pos = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *s = (argv != NULL && argv[i] != NULL) ? argv[i] : "";
+        size_t n = strlen(s) + 1;
+        memcpy(str_buf + pos, s, n);
+        ptr_buf[i] = str_buf + pos;
+        pos += n;
+    }
+    ptr_buf[argc] = NULL;
+
+    size_t env_start = pos;
+    for (size_t i = 0; i < envc; i++) {
+        size_t n = strlen(envp[i]) + 1;
+        memcpy(str_buf + pos, envp[i], n);
+        ptr_buf[(size_t)argc + 1 + i] = str_buf + pos;
+        pos += n;
+    }
+    ptr_buf[(size_t)argc + 1 + envc] = NULL;
+
+    rt_static_00000000000007d1[0] = str_buf;
+    rt_static_00000000000007d1[1] = str_buf + env_start;
+    rt_static_00000000000007d1[2] = str_buf + pos;
+    rt_static_00000000000007d1[3] = &ptr_buf[0];
+    rt_static_00000000000007d1[4] = &ptr_buf[(size_t)argc + 1];
+    rt_static_00000000000007d1[5] = &ptr_buf[total_ptrs];
+}
 
 typedef struct {
     uint64_t lo;

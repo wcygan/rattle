@@ -309,7 +309,7 @@ impl Assembler {
     // --- Data processing (register) ---
 
     pub fn add_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
-        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+        if !matches!(rd, Reg::SP | Reg::XZR) && !matches!(rn, Reg::SP | Reg::XZR) {
             if let Some(imm) = self.lookup_const(rm) {
                 if imm <= 0xfff {
                     let _ = self.add_imm(rd, rn, imm as u16, false);
@@ -322,7 +322,7 @@ impl Assembler {
     }
 
     pub fn sub_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
-        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+        if !matches!(rd, Reg::SP | Reg::XZR) && !matches!(rn, Reg::SP | Reg::XZR) {
             if let Some(imm) = self.lookup_const(rm) {
                 if imm <= 0xfff {
                     let _ = self.sub_imm(rd, rn, imm as u16, false);
@@ -335,10 +335,12 @@ impl Assembler {
     }
 
     pub fn cmp_reg(&mut self, rn: Reg, rm: Reg) {
-        if let Some(imm) = self.lookup_const(rm) {
-            if imm <= 0xfff {
-                let _ = self.cmp_imm(rn, imm as u16, false);
-                return;
+        if !matches!(rn, Reg::SP | Reg::XZR) {
+            if let Some(imm) = self.lookup_const(rm) {
+                if imm <= 0xfff {
+                    let _ = self.cmp_imm(rn, imm as u16, false);
+                    return;
+                }
             }
         }
         self.emit_u32(enc_cmp_reg(rn, rm));
@@ -436,12 +438,14 @@ impl Assembler {
 
     pub fn sxtb(&mut self, rd: Reg, rn: Reg) {
         self.invalidate_reg(rd);
-        self.emit_u32(enc_sxtb(rd, rn));
+        // Emit 64-bit `SXTB Xd, Wn` (`SBFM Xd, Xn, #0, #7`, sf=1, N=1).
+        self.emit_u32(enc_sxtb(rd, rn) | 0x8040_0000);
     }
 
     pub fn sxth(&mut self, rd: Reg, rn: Reg) {
         self.invalidate_reg(rd);
-        self.emit_u32(enc_sxth(rd, rn));
+        // Emit 64-bit `SXTH Xd, Wn` (`SBFM Xd, Xn, #0, #15`, sf=1, N=1).
+        self.emit_u32(enc_sxth(rd, rn) | 0x8040_0000);
     }
 
     // --- Load / Store ---
