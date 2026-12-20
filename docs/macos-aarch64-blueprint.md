@@ -2,7 +2,7 @@
 
 Engineering blueprint for adding `BuildTarget::Aarch64Darwin` (`aarch64-apple-darwin`) to Rattle on Apple Silicon macOS. Every file path and line reference in this document was verified against this repository tree.
 
-> **Scope & Status:** Living engineering blueprint. PRs `#16`–`#25` have landed on `wcygan/rattle` covering `BuildTarget` plumbing, Mach-O `MH_OBJECT` writing, `arm64_baseline` codegen, `runtime/darwin` (all 15 ops), `library/std` Darwin layouts/helpers, and NEON SIMD lowering; Wave 2 integration (including the in-memory `dyld` `LC_UUID` reader in `antt`) is in flight. For the complementary AArch64 Linux ELF design, see [`aarch64-port-blueprint.md`](aarch64-port-blueprint.md).
+> **Scope & Status:** All 6 roadmap PRs (`PR-1` through `PR-6`) plus the native Apple Silicon `rattle-darwin` compiler and 29/29 differential test suite are **merged** on `wcygan/rattle` (`main` at `b01047b92`, PRs `#16`–`#41`). See [`darwin-checkpoint-2026-12-19.md`](darwin-checkpoint-2026-12-19.md) for measured timings, verification gates, and remaining follow-ups. For the complementary AArch64 Linux ELF design, see [`aarch64-port-blueprint.md`](aarch64-port-blueprint.md).
 
 ---
 
@@ -220,12 +220,12 @@ On macOS, XNU and `libSystem.B.dylib` are proprietary and much larger than Linux
 
 | PR | Scope | Fork Status (`wcygan/rattle`) |
 |---|---|---|
-| PR-1 | `BuildTarget::Aarch64Darwin` & `Aarch64Linux` in `resolve` / `driver` | **Merged** (`#16`) |
-| PR-2 | Mach-O `LC_UUID` build-ID cache support in `antt` (upgraded to in-memory `dyld` header) | **Wave 2 in flight** |
+| PR-1 | `BuildTarget::Aarch64Darwin` & `Aarch64Linux` in `resolve` / `driver` | **Merged** (`#16`, `#36`) |
+| PR-2 | Mach-O `LC_UUID` build-ID cache support in `antt` (in-memory `dyld` header) | **Merged** (`#26`) |
 | PR-3 | `Arm64Reloc` & parameterized `PAGE_SIZE` | **Merged** (`#17`) |
-| PR-4 | Pure-Rattle Mach-O `MH_OBJECT` writer, `arm64_baseline` codegen, and `/usr/bin/ld` link | **Merged** (`#18`, `#19`, `#20`, `#21`) |
-| PR-5 | Darwin `libSystem` runtime emitter (all 15 ops) & `arm64_baseline` unification | **Merged** (`#22`, `#25`) |
-| PR-6 | Darwin `library/std/` OS/stat/kqueue/errno/NEON helpers & `#![targets(...)]` rollout | **Layouts/helpers merged (`#23`, `#24`, `#25`); `#![targets(...)]` rollout in Wave 2** |
+| PR-4 | Pure-Rattle Mach-O `MH_OBJECT` writer, `arm64_baseline` codegen, and `/usr/bin/ld` link | **Merged** (`#18`–`#21`, `#28`–`#30`, `#34`–`#35`, `#37`–`#38`, `#40`–`#41`) |
+| PR-5 | Darwin `libSystem` runtime emitter (all 15 ops + 302/302 syscalls) & `arm64_baseline` unification | **Merged** (`#22`, `#25`, `#27`, `#33`) |
+| PR-6 | Darwin `library/std/` OS/stat/kqueue/errno/NEON helpers & `#![targets(...)]` rollout (60 crates) | **Merged** (`#23`–`#25`, `#31`–`#32`) |
 
 Each PR below is scoped cleanly so it can be tracked and reviewed independently.
 
