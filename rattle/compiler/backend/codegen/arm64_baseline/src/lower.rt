@@ -1751,6 +1751,46 @@ fn resolve_def_field_arg(
     None
 }
 
+fn resolve_def_elem_arg(
+    fi: u32,
+    def: &layout::OwnedTypeDef,
+    arg_list: &[mir::TermIndex],
+    registry: &layout::TypeRegistry,
+    depth: u32,
+) -> Option<mir::TermIndex> {
+    if depth >= 4 {
+        return None;
+    }
+    if let Some(resolved) = resolve_def_field_arg(fi, def, arg_list) {
+        return Some(resolved);
+    }
+    match def.terms.get(fi as usize) {
+        Some(layout::OwnedTerm::MaybeUninit(Ty::Term(inner)))
+        | Some(layout::OwnedTerm::Type(Ty::Term(inner))) => {
+            resolve_def_elem_arg(*inner, def, arg_list, registry, depth + 1)
+        }
+        Some(layout::OwnedTerm::Named(nid, nargs)) => {
+            let ndef = registry.get(nid)?;
+            if ndef.variants.len() != 1 || ndef.tag_ty.is_some() || ndef.min_align > 1 {
+                return None;
+            }
+            let fields = ndef.variants.first()?;
+            if fields.len() != 1 {
+                return None;
+            }
+            let Ty::Term(inner_fi) = fields[0] else {
+                return None;
+            };
+            let mut sub_args: Vec<mir::TermIndex> = Vec::with_capacity(nargs.len());
+            for na in nargs {
+                sub_args.push(resolve_def_field_arg(*na, def, arg_list)?);
+            }
+            resolve_def_elem_arg(inner_fi, ndef, &sub_args, registry, depth + 1)
+        }
+        _ => None,
+    }
+}
+
 fn resolve_def_owned_named(
     fi: u32,
     def: &layout::OwnedTypeDef,
@@ -10715,33 +10755,25 @@ fn emit_place_addr(
                         _ => None,
                     }
                 });
-                cur_elem_dyn = match cur_ty {
-                    Some(Ty::Term(ti)) => match terms.get(ti as usize) {
-                        Some(Term::Named(id, args)) => {
-                            let arg_list: Vec<mir::TermIndex> = args.clone().collect();
-                            registry.get(id).and_then(|def| {
-                                let fields = def.variants.get(variant as usize)?;
-                                let fty = *fields.get(field_idx as usize)?;
-                                let Ty::Term(fi) = fty else {
-                                    return None;
-                                };
-                                match def.terms.get(fi as usize) {
-                                    Some(layout::OwnedTerm::Array(elem_ti, _))
-                                    | Some(layout::OwnedTerm::Simd(elem_ti, _)) => {
-                                        resolve_def_field_arg(*elem_ti, def, &arg_list)
-                                    }
-                                    Some(layout::OwnedTerm::FixedArray(Ty::Term(elem_ti), _))
-                                    | Some(layout::OwnedTerm::FixedSimd(Ty::Term(elem_ti), _)) => {
-                                        resolve_def_field_arg(*elem_ti, def, &arg_list)
-                                    }
-                                    _ => None,
-                                }
-                            })
+                cur_elem_dyn = parent_def_args.as_ref().and_then(|(id, arg_list)| {
+                    let def = registry.get(id)?;
+                    let fields = def.variants.get(variant as usize)?;
+                    let fty = *fields.get(field_idx as usize)?;
+                    let Ty::Term(fi) = fty else {
+                        return None;
+                    };
+                    match def.terms.get(fi as usize) {
+                        Some(layout::OwnedTerm::Array(elem_ti, _))
+                        | Some(layout::OwnedTerm::Simd(elem_ti, _)) => {
+                            resolve_def_elem_arg(*elem_ti, def, arg_list, registry, 0)
+                        }
+                        Some(layout::OwnedTerm::FixedArray(Ty::Term(elem_ti), _))
+                        | Some(layout::OwnedTerm::FixedSimd(Ty::Term(elem_ti), _)) => {
+                            resolve_def_elem_arg(*elem_ti, def, arg_list, registry, 0)
                         }
                         _ => None,
-                    },
-                    _ => None,
-                };
+                    }
+                });
                 let next_owned_id = next_owned_named.as_ref().map(|(nid, _)| *nid);
                 match next_ty {
                     Some(nty) => {
