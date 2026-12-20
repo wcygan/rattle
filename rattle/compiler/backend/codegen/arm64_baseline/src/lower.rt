@@ -407,6 +407,31 @@ fn emit_dynamic_field_offset(
     let Some(Term::Named(id, args)) = terms.get(ti as usize) else {
         return Ok(false);
     };
+    let arg_list: Vec<mir::TermIndex> = args.clone().collect();
+    emit_dynamic_field_offset_named(
+        asm,
+        dst,
+        id,
+        &arg_list,
+        variant,
+        field_idx,
+        terms,
+        registry,
+        frame_state,
+    )
+}
+
+fn emit_dynamic_field_offset_named(
+    asm: &mut Assembler,
+    dst: Reg,
+    id: &ItemId,
+    arg_list: &[mir::TermIndex],
+    variant: u32,
+    field_idx: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    frame_state: &FrameState,
+) -> Result<bool, String> {
     let Some(def) = registry.get(id) else {
         return Ok(false);
     };
@@ -417,7 +442,6 @@ fn emit_dynamic_field_offset(
     if field_idx == 0 && !has_tag {
         return Ok(false);
     }
-    let arg_list: Vec<mir::TermIndex> = args.clone().collect();
     let mut has_open_prev = false;
     let check_limit = (field_idx + 1).min(fields.len() as u32);
     let mut chk = 0u32;
@@ -10056,6 +10080,7 @@ fn emit_place_addr(
         },
         _ => None,
     };
+    let mut cur_owned_args: Option<Vec<mir::TermIndex>> = None;
     let mut cur_elem_stride: Option<u32> = None;
     let mut cur_elem_dyn: Option<mir::TermIndex> = None;
     for proj in place.projections.clone() {
@@ -10067,6 +10092,21 @@ fn emit_place_addr(
                         asm,
                         Reg::X14,
                         ty,
+                        variant,
+                        field_idx,
+                        terms,
+                        registry,
+                        frame_state,
+                    )? {
+                        asm.add_reg(dst, dst, Reg::X14);
+                        used_dyn = true;
+                    }
+                } else if let (Some(ref id), Some(ref owned_args)) = (&cur_id, &cur_owned_args) {
+                    if emit_dynamic_field_offset_named(
+                        asm,
+                        Reg::X14,
+                        id,
+                        owned_args,
                         variant,
                         field_idx,
                         terms,
@@ -10097,23 +10137,36 @@ fn emit_place_addr(
                         }
                     }
                 }
-                let next_ty = match cur_ty {
+                let mut next_owned_named: Option<(ItemId, Vec<mir::TermIndex>)> = None;
+                let parent_def_args: Option<(ItemId, Vec<mir::TermIndex>)> = match cur_ty {
                     Some(Ty::Term(ti)) => match terms.get(ti as usize) {
-                        Some(Term::Named(id, args)) => {
-                            let arg_list: Vec<mir::TermIndex> = args.clone().collect();
-                            registry.get(id).and_then(|def| {
-                                let fields = def.variants.get(variant as usize)?;
-                                let &fty = fields.get(field_idx as usize)?;
-                                match fty {
-                                    Ty::Term(fi) => resolve_def_field_arg(fi, def, &arg_list)
-                                        .map(Ty::Term),
-                                    other => Some(other),
-                                }
-                            })
-                        }
+                        Some(Term::Named(id, args)) => Some((*id, args.clone().collect())),
+                        _ => None,
+                    },
+                    None => match (&cur_id, &cur_owned_args) {
+                        (Some(id), Some(owned_args)) => Some((*id, owned_args.clone())),
                         _ => None,
                     },
                     _ => None,
+                };
+                let next_ty = match parent_def_args {
+                    Some((ref id, ref arg_list)) => registry.get(id).and_then(|def| {
+                        let fields = def.variants.get(variant as usize)?;
+                        let &fty = fields.get(field_idx as usize)?;
+                        match fty {
+                            Ty::Term(fi) => {
+                                if let Some(resolved_ti) = resolve_def_field_arg(fi, def, arg_list)
+                                {
+                                    Some(Ty::Term(resolved_ti))
+                                } else {
+                                    next_owned_named = resolve_def_owned_named(fi, def, arg_list);
+                                    None
+                                }
+                            }
+                            other => Some(other),
+                        }
+                    }),
+                    None => None,
                 };
                 cur_elem_stride = cur_id.as_ref().and_then(|id| {
                     let def = registry.get(id)?;
@@ -10167,19 +10220,21 @@ fn emit_place_addr(
                     },
                     _ => None,
                 };
+                let next_owned_id = next_owned_named.as_ref().map(|(nid, _)| *nid);
                 cur_id = match next_ty {
                     Some(Ty::Term(nti)) => match terms.get(nti as usize) {
                         Some(Term::Named(nid, _)) => Some(*nid),
                         _ => None,
                     },
                     Some(_) => None,
-                    None => match cur_id {
+                    None => next_owned_id.or_else(|| match cur_id {
                         Some(ref id) => {
                             layout::field_named_id_by_id(id, variant, field_idx, registry)
                         }
                         None => None,
-                    },
+                    }),
                 };
+                cur_owned_args = next_owned_named.map(|(_, sub_args)| sub_args);
                 cur_ty = next_ty;
             }
             Projection::Further(idx_op) => {
