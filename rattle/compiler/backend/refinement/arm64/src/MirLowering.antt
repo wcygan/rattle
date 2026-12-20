@@ -1,0 +1,513 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Verified MIR-subset lowering into `Arm64.Insn` sequences with:
+--   - `InsnWf` well-formedness
+--   - `uses_x18 ≡ false` and `PreservesX18` (Apple-reserved `x18` never touched)
+--   - `SpAligned16` (16-byte stack pointer alignment preserved)
+--   - `PreservesCalleeSaved` (`sp`, `x18`, and `x19..x29` incl. `x28` TLS delta preserved)
+--   - Exact operational simulation against `Arm64.Semantics.step_insn`
+--   - Bridge lemmas to `RattleFunction.Processor` (`MayRun` / `Step`) via `RattleArm64.Instruction`
+
+from Arm64.Base use add64, and64, bits, eor64, mul64, orr64, sign_extend, sub64, u5, u64
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Proofs.StepLemmas use
+    read_gpr_write_gpr_eq, read_gpr_write_gpr_ne, write_gpr_sp_gpr, write_gpr_xzr
+from Arm64.Semantics use step_insn
+from Arm64.State use
+    Cond, LR, PreservesX18, Reg, Regs, SpAligned16, State, X18, read_gpr, write_gpr
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌
+from RattleArm64.DarwinAbi use PreservesCalleeSaved
+from RattleArm64.Instruction use
+    HasInst, Host, MayRun, Registers, Step, access_of, executes_pure, from_arm64_state,
+    to_arm64_state, uses_x18
+from RattleFunction.Processor use Cpu, Image, plain
+from std.Bool use Bool, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## Small local helper lemmas
+
+pub read_gpr_set_pc : (r : Regs) (p k : ℕ) → read_gpr (record r { pc = p }) k ≡ read_gpr r k
+unfolding read_gpr
+read_gpr_set_pc r p k = refl
+
+pub u64_add64 : (a b : ℕ) → u64 (add64 a b) ≡ add64 a b
+unfolding u64 add64
+u64_add64 a b = grind
+
+pub u64_idemp : (x : ℕ) → u64 (u64 x) ≡ u64 x
+unfolding u64
+u64_idemp x = grind
+
+pub write_gpr_preserves_sp_local : (r : Regs) (rd v : ℕ) → (write_gpr r rd v).sp ≡ r.sp
+unfolding write_gpr
+write_gpr_preserves_sp_local r rd v = grind
+
+-- ## MIR subset syntax
+
+pub data MirBinOp : Type 0 where
+  add sub mul bit_and bit_or bit_xor : MirBinOp
+
+pub data MirCmp : Type 0 where
+  eq ne : MirCmp
+
+pub data MirStmt : Type 0 where
+  const_u64 : (dst imm16 : ℕ) → MirStmt
+  copy_local : (dst src : ℕ) → MirStmt
+  binop : (dst : ℕ) → MirBinOp → (lhs rhs : ℕ) → MirStmt
+  br_zero : (cond_local target_imm19 : ℕ) → MirStmt
+  br_nz : (cond_local target_imm19 : ℕ) → MirStmt
+  cmp_branch : (lhs rhs : ℕ) → MirCmp → (target_imm19 : ℕ) → MirStmt
+  call_direct : (target_imm26 : ℕ) → MirStmt
+  call_indirect : (fn_local : ℕ) → MirStmt
+  ret : MirStmt
+
+-- Locals live in caller-saved registers `x0..x15`, so `x18`, `x19..x29`, and `SP`/`XZR`
+-- are statically disjoint from every lowered local access.
+abbrev pub local_reg : ℕ → Reg
+local_reg n = n
+
+abbrev pub MirLocalWf : ℕ → Type 0
+MirLocalWf n = n < 16
+
+abbrev pub MirStmtWf : MirStmt → Type 0
+MirStmtWf (MirStmt.const_u64 dst imm16) = MirLocalWf dst × (imm16 < 2 ^ 16)
+MirStmtWf (MirStmt.copy_local dst src) = MirLocalWf dst × MirLocalWf src
+MirStmtWf (MirStmt.binop dst _ lhs rhs) = MirLocalWf dst × MirLocalWf lhs × MirLocalWf rhs
+MirStmtWf (MirStmt.br_zero c imm19) = MirLocalWf c × (imm19 < 2 ^ 19)
+MirStmtWf (MirStmt.br_nz c imm19) = MirLocalWf c × (imm19 < 2 ^ 19)
+MirStmtWf (MirStmt.cmp_branch lhs rhs _ imm19) = MirLocalWf lhs × MirLocalWf rhs × (imm19 < 2 ^ 19)
+MirStmtWf (MirStmt.call_direct imm26) = imm26 < 2 ^ 26
+MirStmtWf (MirStmt.call_indirect fn_local) = MirLocalWf fn_local
+MirStmtWf MirStmt.ret = Unit
+
+abbrev pub MirBlockWf : List MirStmt → Type 0
+MirBlockWf [] = Unit
+MirBlockWf (st ∷ rest) = MirStmtWf st × MirBlockWf rest
+
+-- ## Lowering into `Arm64.Insn` sequences
+
+abbrev pub lower_binop : MirBinOp → Reg → Reg → Reg → Insn
+lower_binop MirBinOp.add rd rn rm = Insn.AddReg rd rn rm
+lower_binop MirBinOp.sub rd rn rm = Insn.SubReg rd rn rm
+lower_binop MirBinOp.mul rd rn rm = Insn.Mul rd rn rm
+lower_binop MirBinOp.bit_and rd rn rm = Insn.AndReg rd rn rm
+lower_binop MirBinOp.bit_or rd rn rm = Insn.OrrReg rd rn rm
+lower_binop MirBinOp.bit_xor rd rn rm = Insn.EorReg rd rn rm
+
+abbrev pub eval_binop : MirBinOp → ℕ → ℕ → ℕ
+eval_binop MirBinOp.add a b = add64 a b
+eval_binop MirBinOp.sub a b = sub64 a b
+eval_binop MirBinOp.mul a b = mul64 a b
+eval_binop MirBinOp.bit_and a b = and64 a b
+eval_binop MirBinOp.bit_or a b = orr64 a b
+eval_binop MirBinOp.bit_xor a b = eor64 a b
+
+abbrev pub lower_cmp : MirCmp → Cond
+lower_cmp MirCmp.eq = Cond.EQ
+lower_cmp MirCmp.ne = Cond.NE
+
+abbrev pub lower_stmt : MirStmt → List Insn
+lower_stmt (MirStmt.const_u64 dst imm16) = [ Insn.Movz (local_reg dst) imm16 0 ]
+lower_stmt (MirStmt.copy_local dst src) = [ Insn.AddImm (local_reg dst) (local_reg src) 0 false ]
+lower_stmt (MirStmt.binop dst op lhs rhs) =
+    [ lower_binop op (local_reg dst) (local_reg lhs) (local_reg rhs) ]
+lower_stmt (MirStmt.br_zero c imm19) = [ Insn.Cbz (local_reg c) imm19 ]
+lower_stmt (MirStmt.br_nz c imm19) = [ Insn.Cbnz (local_reg c) imm19 ]
+lower_stmt (MirStmt.cmp_branch lhs rhs cmp imm19) =
+    [ Insn.SubsReg 31 (local_reg lhs) (local_reg rhs), Insn.BCond (lower_cmp cmp) imm19 ]
+lower_stmt (MirStmt.call_direct imm26) = [ Insn.Bl imm26 ]
+lower_stmt (MirStmt.call_indirect fn_local) = [ Insn.Blr (local_reg fn_local) ]
+lower_stmt MirStmt.ret = [ Insn.Ret ]
+
+abbrev pub lower_block : List MirStmt → List Insn
+lower_block [] = []
+lower_block (st ∷ rest) = lower_stmt st ++ lower_block rest
+
+-- ## Sequence predicates and execution
+
+abbrev pub AllWf : List Insn → Type 0
+AllWf [] = Unit
+AllWf (i ∷ rest) = InsnWf i × AllWf rest
+
+abbrev pub AllNoX18 : List Insn → Type 0
+AllNoX18 [] = Unit
+AllNoX18 (i ∷ rest) = (uses_x18 i ≡ false) × AllNoX18 rest
+
+abbrev pub exec_seq : List Insn → State → State
+exec_seq [] s = s
+exec_seq (i ∷ rest) s = exec_seq rest (step_insn i s)
+
+pub exec_seq_append :
+    (xs ys : List Insn) (s : State) → exec_seq (xs ++ ys) s ≡ exec_seq ys (exec_seq xs s)
+exec_seq_append [] ys s = refl
+exec_seq_append (x ∷ xs) ys s = exec_seq_append xs ys (step_insn x s)
+
+pub all_wf_append : {xs ys : List Insn} → AllWf xs → AllWf ys → AllWf (xs ++ ys)
+all_wf_append {xs = []} _ hys = hys
+all_wf_append {xs = _ ∷ rest} (hx, hxs) hys = (hx, all_wf_append {xs = rest} hxs hys)
+
+pub all_no_x18_append : {xs ys : List Insn} → AllNoX18 xs → AllNoX18 ys → AllNoX18 (xs ++ ys)
+all_no_x18_append {xs = []} _ hys = hys
+all_no_x18_append {xs = _ ∷ rest} (hx, hxs) hys = (hx, all_no_x18_append {xs = rest} hxs hys)
+
+-- ## Well-formedness proofs
+
+pub lower_binop_wf :
+    (op : MirBinOp) (rd rn rm : Reg) → rd < 32 → rn < 32 → rm < 32 → InsnWf (lower_binop op rd rn rm)
+lower_binop_wf MirBinOp.add _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+lower_binop_wf MirBinOp.sub _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+lower_binop_wf MirBinOp.mul _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+lower_binop_wf MirBinOp.bit_and _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+lower_binop_wf MirBinOp.bit_or _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+lower_binop_wf MirBinOp.bit_xor _ _ _ hrd hrn hrm = (hrd, hrn, hrm)
+
+pub lower_stmt_wf : (st : MirStmt) → MirStmtWf st → AllWf (lower_stmt st)
+lower_stmt_wf (MirStmt.const_u64 _ _) (hdst, himm) = ((omega, himm, omega), tt)
+lower_stmt_wf (MirStmt.copy_local _ _) (hdst, hsrc) = ((omega, omega, omega), tt)
+lower_stmt_wf (MirStmt.binop dst op lhs rhs) (hdst, hlhs, hrhs) =
+    (lower_binop_wf op (local_reg dst) (local_reg lhs) (local_reg rhs) omega omega omega, tt)
+lower_stmt_wf (MirStmt.br_zero _ _) (hc, himm) = ((omega, himm), tt)
+lower_stmt_wf (MirStmt.br_nz _ _) (hc, himm) = ((omega, himm), tt)
+lower_stmt_wf (MirStmt.cmp_branch _ _ _ _) (hlhs, hrhs, himm) = ((omega, omega, omega), (himm, tt))
+lower_stmt_wf (MirStmt.call_direct _) himm = (himm, tt)
+lower_stmt_wf (MirStmt.call_indirect _) hfn = (omega, tt)
+lower_stmt_wf MirStmt.ret _ = (tt, tt)
+
+pub lower_block_wf : (blk : List MirStmt) → MirBlockWf blk → AllWf (lower_block blk)
+lower_block_wf [] _ = tt
+lower_block_wf (st ∷ rest) (hst, hrest) =
+    all_wf_append (lower_stmt_wf st hst) (lower_block_wf rest hrest)
+
+-- ## `uses_x18 ≡ false` proofs
+
+pub lower_binop_no_x18 :
+    (op : MirBinOp) (rd rn rm : Reg)
+    → rd < 16 → rn < 16 → rm < 16
+    → uses_x18 (lower_binop op rd rn rm) ≡ false
+unfolding u5
+lower_binop_no_x18 MirBinOp.add rd rn rm hrd hrn hrm = grind
+lower_binop_no_x18 MirBinOp.sub rd rn rm hrd hrn hrm = grind
+lower_binop_no_x18 MirBinOp.mul rd rn rm hrd hrn hrm = grind
+lower_binop_no_x18 MirBinOp.bit_and rd rn rm hrd hrn hrm = grind
+lower_binop_no_x18 MirBinOp.bit_or rd rn rm hrd hrn hrm = grind
+lower_binop_no_x18 MirBinOp.bit_xor rd rn rm hrd hrn hrm = grind
+
+pub lower_stmt_no_x18 : (st : MirStmt) → MirStmtWf st → AllNoX18 (lower_stmt st)
+unfolding u5
+lower_stmt_no_x18 (MirStmt.const_u64 dst _) (hdst, _) = (grind, tt)
+lower_stmt_no_x18 (MirStmt.copy_local dst src) (hdst, hsrc) = (grind, tt)
+lower_stmt_no_x18 (MirStmt.binop dst op lhs rhs) (hdst, hlhs, hrhs) =
+    (lower_binop_no_x18 op (local_reg dst) (local_reg lhs) (local_reg rhs) hdst hlhs hrhs, tt)
+lower_stmt_no_x18 (MirStmt.br_zero c _) (hc, _) = (grind, tt)
+lower_stmt_no_x18 (MirStmt.br_nz c _) (hc, _) = (grind, tt)
+lower_stmt_no_x18 (MirStmt.cmp_branch lhs rhs _ _) (hlhs, hrhs, _) = (grind, (refl, tt))
+lower_stmt_no_x18 (MirStmt.call_direct _) _ = (refl, tt)
+lower_stmt_no_x18 (MirStmt.call_indirect fn_local) hfn = (grind, tt)
+lower_stmt_no_x18 MirStmt.ret _ = (refl, tt)
+
+pub lower_block_no_x18 : (blk : List MirStmt) → MirBlockWf blk → AllNoX18 (lower_block blk)
+lower_block_no_x18 [] _ = tt
+lower_block_no_x18 (st ∷ rest) (hst, hrest) =
+    all_no_x18_append (lower_stmt_no_x18 st hst) (lower_block_no_x18 rest hrest)
+
+-- ## Register preservation (`PreservesX18`, `SpAligned16`, `PreservesCalleeSaved`)
+
+pub preserves_callee_saved_refl : (s : State) → PreservesCalleeSaved s.regs s.regs
+preserves_callee_saved_refl _ = record {
+  same_sp = refl;
+  preserves_x18 = refl;
+  preserves_callee_saved = λ _ _ _. refl;
+}
+
+pub preserves_callee_saved_compose :
+    {r0 r1 r2 : Regs}
+    → PreservesCalleeSaved r0 r1
+    → PreservesCalleeSaved r1 r2
+    → PreservesCalleeSaved r0 r2
+preserves_callee_saved_compose c01 c12 = record {
+  same_sp = c12.same_sp ∙ c01.same_sp;
+  preserves_x18 = c12.preserves_x18 ∙ c01.preserves_x18;
+  preserves_callee_saved = λ k hlo hhi.
+      c12.preserves_callee_saved k hlo hhi ∙ c01.preserves_callee_saved k hlo hhi;
+}
+
+pub write_gpr_set_pc_preserves :
+    (r : Regs) (rd v p : ℕ) → rd < 16
+    → PreservesCalleeSaved r (record (write_gpr r rd v) { pc = p })
+write_gpr_set_pc_preserves r rd v p hrd = record {
+  same_sp = write_gpr_preserves_sp_local r rd v;
+  preserves_x18 =
+      read_gpr_set_pc (write_gpr r rd v) p X18 ∙ read_gpr_write_gpr_ne r rd X18 v omega omega omega;
+  preserves_callee_saved = λ k hlo hhi.
+      read_gpr_set_pc (write_gpr r rd v) p k ∙ read_gpr_write_gpr_ne r rd k v omega omega omega;
+}
+
+pub lower_binop_preserves_callee_saved :
+    (op : MirBinOp) (rd rn rm : Reg) (s : State)
+    → rd < 16
+    → PreservesCalleeSaved s.regs (step_insn (lower_binop op rd rn rm) s).regs
+unfolding step_insn
+lower_binop_preserves_callee_saved MirBinOp.add rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+lower_binop_preserves_callee_saved MirBinOp.sub rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+lower_binop_preserves_callee_saved MirBinOp.mul rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+lower_binop_preserves_callee_saved MirBinOp.bit_and rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+lower_binop_preserves_callee_saved MirBinOp.bit_or rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+lower_binop_preserves_callee_saved MirBinOp.bit_xor rd rn rm s hrd =
+    write_gpr_set_pc_preserves s.regs rd _ _ hrd
+
+pub lower_stmt_preserves_callee_saved :
+    (st : MirStmt) (s : State)
+    → MirStmtWf st
+    → PreservesCalleeSaved s.regs (exec_seq (lower_stmt st) s).regs
+unfolding step_insn read_gpr
+lower_stmt_preserves_callee_saved (MirStmt.const_u64 dst _) s (hdst, _) =
+    write_gpr_set_pc_preserves s.regs dst _ _ hdst
+lower_stmt_preserves_callee_saved (MirStmt.copy_local dst _) s (hdst, _) =
+    rw (write_gpr_sp_gpr s.regs dst _ omega) (write_gpr_set_pc_preserves s.regs dst _ _ hdst)
+lower_stmt_preserves_callee_saved (MirStmt.binop dst op lhs rhs) s (hdst, _, _) =
+    lower_binop_preserves_callee_saved op (local_reg dst) (local_reg lhs) (local_reg rhs) s hdst
+lower_stmt_preserves_callee_saved (MirStmt.br_zero _ _) _ _ = record {
+  same_sp = refl;
+  preserves_x18 = refl;
+  preserves_callee_saved = λ _ _ _. refl;
+}
+lower_stmt_preserves_callee_saved (MirStmt.br_nz _ _) _ _ = record {
+  same_sp = refl;
+  preserves_x18 = refl;
+  preserves_callee_saved = λ _ _ _. refl;
+}
+lower_stmt_preserves_callee_saved (MirStmt.cmp_branch _ _ _ _) s _ =
+    rw (write_gpr_xzr s.regs _) (record {
+      same_sp = refl;
+      preserves_x18 = refl;
+      preserves_callee_saved = λ _ _ _. refl;
+    })
+lower_stmt_preserves_callee_saved (MirStmt.call_direct imm26) s _ =
+    let np = add64 s.regs.pc (u64 (sign_extend 26 imm26 * 4)) in
+    record {
+      same_sp = write_gpr_preserves_sp_local s.regs LR (add64 s.regs.pc 4);
+      preserves_x18 =
+          read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np X18
+          ∙ read_gpr_write_gpr_ne s.regs LR X18 (add64 s.regs.pc 4) omega omega omega;
+      preserves_callee_saved = λ k hlo hhi.
+          read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np k
+          ∙ read_gpr_write_gpr_ne s.regs LR k (add64 s.regs.pc 4) omega omega omega;
+    }
+lower_stmt_preserves_callee_saved (MirStmt.call_indirect fn_local) s _ =
+    let np = read_gpr s.regs (local_reg fn_local) in
+    record {
+      same_sp = write_gpr_preserves_sp_local s.regs LR (add64 s.regs.pc 4);
+      preserves_x18 =
+          read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np X18
+          ∙ read_gpr_write_gpr_ne s.regs LR X18 (add64 s.regs.pc 4) omega omega omega;
+      preserves_callee_saved = λ k hlo hhi.
+          read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np k
+          ∙ read_gpr_write_gpr_ne s.regs LR k (add64 s.regs.pc 4) omega omega omega;
+    }
+lower_stmt_preserves_callee_saved MirStmt.ret _ _ = record {
+  same_sp = refl;
+  preserves_x18 = refl;
+  preserves_callee_saved = λ _ _ _. refl;
+}
+
+pub lower_block_preserves_callee_saved :
+    (blk : List MirStmt) (s : State)
+    → MirBlockWf blk
+    → PreservesCalleeSaved s.regs (exec_seq (lower_block blk) s).regs
+lower_block_preserves_callee_saved [] s _ = preserves_callee_saved_refl s
+lower_block_preserves_callee_saved (st ∷ rest) s (hst, hrest) =
+    let s1 = exec_seq (lower_stmt st) s in
+    let h1 = lower_stmt_preserves_callee_saved st s hst in
+    let h2 = lower_block_preserves_callee_saved rest s1 hrest in
+    rw (exec_seq_append (lower_stmt st) (lower_block rest) s)
+      (preserves_callee_saved_compose h1 h2)
+
+pub lower_stmt_preserves_x18 :
+    (st : MirStmt) (s : State)
+    → MirStmtWf st
+    → PreservesX18 s (exec_seq (lower_stmt st) s)
+lower_stmt_preserves_x18 st s wf = (lower_stmt_preserves_callee_saved st s wf).preserves_x18
+
+pub lower_block_preserves_x18 :
+    (blk : List MirStmt) (s : State)
+    → MirBlockWf blk
+    → PreservesX18 s (exec_seq (lower_block blk) s)
+lower_block_preserves_x18 blk s wf = (lower_block_preserves_callee_saved blk s wf).preserves_x18
+
+pub lower_stmt_sp_aligned :
+    (st : MirStmt) (s : State)
+    → MirStmtWf st
+    → SpAligned16 s
+    → SpAligned16 (exec_seq (lower_stmt st) s)
+lower_stmt_sp_aligned st s wf hsp =
+    let same = (lower_stmt_preserves_callee_saved st s wf).same_sp in rw same hsp
+
+pub lower_block_sp_aligned :
+    (blk : List MirStmt) (s : State)
+    → MirBlockWf blk
+    → SpAligned16 s
+    → SpAligned16 (exec_seq (lower_block blk) s)
+lower_block_sp_aligned blk s wf hsp =
+    let same = (lower_block_preserves_callee_saved blk s wf).same_sp in rw same hsp
+
+-- ## Exact simulation against `Arm64.Semantics.step_insn`
+
+pub sim_const_u64 :
+    (dst imm16 : ℕ) (s : State)
+    → MirStmtWf (MirStmt.const_u64 dst imm16)
+    → (read_gpr (exec_seq (lower_stmt (MirStmt.const_u64 dst imm16)) s).regs (local_reg dst)
+        ≡ u64 imm16)
+      × ((exec_seq (lower_stmt (MirStmt.const_u64 dst imm16)) s).regs.pc ≡ add64 s.regs.pc 4)
+unfolding step_insn bits u64 read_gpr write_gpr
+sim_const_u64 dst imm16 s (hdst, himm) =
+    let v : ℕ = u64 (imm16 % 65536 * 2 ^ (0 % 4 * 16)) in
+    let h1 = read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst in
+    let h2 = read_gpr_write_gpr_eq s.regs dst v omega in
+    let h3 : u64 v ≡ u64 imm16 = grind in
+    (h1 ∙ h2 ∙ h3, refl)
+
+pub sim_binop :
+    (dst : ℕ) (op : MirBinOp) (lhs rhs : ℕ) (s : State)
+    → MirStmtWf (MirStmt.binop dst op lhs rhs)
+    → (read_gpr (exec_seq (lower_stmt (MirStmt.binop dst op lhs rhs)) s).regs (local_reg dst)
+        ≡ u64 (eval_binop op (read_gpr s.regs (local_reg lhs)) (read_gpr s.regs (local_reg rhs))))
+      × ((exec_seq (lower_stmt (MirStmt.binop dst op lhs rhs)) s).regs.pc ≡ add64 s.regs.pc 4)
+unfolding step_insn
+sim_binop dst MirBinOp.add lhs rhs s (hdst, _, _) =
+    let v = add64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+sim_binop dst MirBinOp.sub lhs rhs s (hdst, _, _) =
+    let v = sub64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+sim_binop dst MirBinOp.mul lhs rhs s (hdst, _, _) =
+    let v = mul64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+sim_binop dst MirBinOp.bit_and lhs rhs s (hdst, _, _) =
+    let v = and64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+sim_binop dst MirBinOp.bit_or lhs rhs s (hdst, _, _) =
+    let v = orr64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+sim_binop dst MirBinOp.bit_xor lhs rhs s (hdst, _, _) =
+    let v = eor64 (read_gpr s.regs lhs) (read_gpr s.regs rhs) in
+    (read_gpr_set_pc (write_gpr s.regs dst v) (add64 s.regs.pc 4) dst
+      ∙ read_gpr_write_gpr_eq s.regs dst v omega, refl)
+
+pub sim_br_zero_taken :
+    (c imm19 : ℕ) (s : State)
+    → read_gpr s.regs (local_reg c) ≡ 0
+    → (exec_seq (lower_stmt (MirStmt.br_zero c imm19)) s).regs.pc
+      ≡ add64 s.regs.pc (u64 (sign_extend 19 imm19 * 4))
+unfolding step_insn
+sim_br_zero_taken c imm19 s hz = rw hz refl
+
+pub sim_br_nz_not_taken :
+    (c imm19 : ℕ) (s : State)
+    → read_gpr s.regs (local_reg c) ≡ 0
+    → (exec_seq (lower_stmt (MirStmt.br_nz c imm19)) s).regs.pc ≡ add64 s.regs.pc 4
+unfolding step_insn
+sim_br_nz_not_taken c imm19 s hz = rw hz refl
+
+pub sim_call_direct :
+    (imm26 : ℕ) (s : State)
+    → (read_gpr (exec_seq (lower_stmt (MirStmt.call_direct imm26)) s).regs LR
+        ≡ add64 s.regs.pc 4)
+      × ((exec_seq (lower_stmt (MirStmt.call_direct imm26)) s).regs.pc
+          ≡ add64 s.regs.pc (u64 (sign_extend 26 imm26 * 4)))
+unfolding step_insn
+sim_call_direct imm26 s =
+    let np = add64 s.regs.pc (u64 (sign_extend 26 imm26 * 4)) in
+    (read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np LR
+      ∙ read_gpr_write_gpr_eq s.regs LR (add64 s.regs.pc 4) omega
+      ∙ u64_add64 s.regs.pc 4, refl)
+
+pub sim_call_indirect :
+    (fn_local : ℕ) (s : State)
+    → (read_gpr (exec_seq (lower_stmt (MirStmt.call_indirect fn_local)) s).regs LR
+        ≡ add64 s.regs.pc 4)
+      × ((exec_seq (lower_stmt (MirStmt.call_indirect fn_local)) s).regs.pc
+          ≡ read_gpr s.regs (local_reg fn_local))
+unfolding step_insn
+sim_call_indirect fn_local s =
+    let np = read_gpr s.regs (local_reg fn_local) in
+    (read_gpr_set_pc (write_gpr s.regs LR (add64 s.regs.pc 4)) np LR
+      ∙ read_gpr_write_gpr_eq s.regs LR (add64 s.regs.pc 4) omega
+      ∙ u64_add64 s.regs.pc 4, refl)
+
+pub sim_ret : (s : State) → (exec_seq (lower_stmt MirStmt.ret) s).regs.pc ≡ read_gpr s.regs LR
+unfolding step_insn
+sim_ret s = refl
+
+-- ## Bridge to `RattleFunction.Processor` (`MayRun` / `Step`)
+
+pub lower_binop_processor_step :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {cpu : Cpu Registers}
+    {next : ℕ} (op : MirBinOp) (dst lhs rhs : ℕ)
+    → HasInst host image cpu.registers.pc
+        (lower_binop op (local_reg dst) (local_reg lhs) (local_reg rhs)) next
+    → MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Registers)
+          → Step host image (plain readable writable) cpu after
+          → from_arm64_state
+              (step_insn (lower_binop op (local_reg dst) (local_reg lhs) (local_reg rhs))
+                (to_arm64_state cpu))
+            ≡ after)
+lower_binop_processor_step {readable = readable} {writable = writable} {cpu = cpu} op dst lhs rhs has =
+    let no_acc : access_of (lower_binop op (local_reg dst) (local_reg lhs) (local_reg rhs)) cpu
+        ≡ none = elim op as (λ k. access_of (lower_binop k (local_reg dst) (local_reg lhs) (local_reg rhs)) cpu ≡ none) [
+          | MirBinOp.add ↦ refl
+          | MirBinOp.sub ↦ refl
+          | MirBinOp.mul ↦ refl
+          | MirBinOp.bit_and ↦ refl
+          | MirBinOp.bit_or ↦ refl
+          | MirBinOp.bit_xor ↦ refl
+        ] in
+    executes_pure {readable = readable} {writable = writable} has no_acc
+
+pub lower_const_u64_processor_step :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {cpu : Cpu Registers}
+    {next : ℕ} (dst imm16 : ℕ)
+    → HasInst host image cpu.registers.pc (Insn.Movz (local_reg dst) imm16 0) next
+    → MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Registers)
+          → Step host image (plain readable writable) cpu after
+          → from_arm64_state
+              (step_insn (Insn.Movz (local_reg dst) imm16 0) (to_arm64_state cpu))
+            ≡ after)
+lower_const_u64_processor_step {readable = readable} {writable = writable} _ _ has =
+    executes_pure {readable = readable} {writable = writable} has refl
+
+pub lower_call_direct_processor_step :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {cpu : Cpu Registers}
+    {next : ℕ} (imm26 : ℕ)
+    → HasInst host image cpu.registers.pc (Insn.Bl imm26) next
+    → MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Registers)
+          → Step host image (plain readable writable) cpu after
+          → from_arm64_state (step_insn (Insn.Bl imm26) (to_arm64_state cpu)) ≡ after)
+lower_call_direct_processor_step {readable = readable} {writable = writable} _ has =
+    executes_pure {readable = readable} {writable = writable} has refl
+
+pub lower_ret_processor_step :
+    {host : Host} {image : Image} {readable writable : ℕ → Bool} {cpu : Cpu Registers}
+    {next : ℕ}
+    → HasInst host image cpu.registers.pc Insn.Ret next
+    → MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Registers)
+          → Step host image (plain readable writable) cpu after
+          → from_arm64_state (step_insn Insn.Ret (to_arm64_state cpu)) ≡ after)
+lower_ret_processor_step {readable = readable} {writable = writable} has =
+    executes_pure {readable = readable} {writable = writable} has refl

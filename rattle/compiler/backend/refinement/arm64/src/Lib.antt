@@ -6,8 +6,10 @@
 pub mod Calls
 pub mod ControlFlow
 pub mod DarwinAbi
+pub mod DarwinTarget
 pub mod ExprCompiler
 pub mod Instruction
 pub mod Memory
+pub mod MirLowering
 pub mod Processor
 pub mod Stage0
