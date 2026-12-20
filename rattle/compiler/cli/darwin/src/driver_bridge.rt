@@ -54,6 +54,13 @@ pub fn open_session_with_layouts(
         interfaces.push(interface);
     }
 
+    let mut all_interfaces_darwin = true;
+    for interface in &interfaces {
+        if !interface.targets().contains(&BuildTarget::Aarch64Darwin) {
+            all_interfaces_darwin = false;
+        }
+    }
+
     let mut layouts: Vec<Layouts> = Vec::new();
     for path in &cfg.codegen_interfaces {
         let raw = fs::read(path)
@@ -91,7 +98,9 @@ pub fn open_session_with_layouts(
     if let Some(loaded) = &loaded {
         session.start_from(loaded);
     }
-    session.set_target(BuildTarget::Aarch64Darwin);
+    if all_interfaces_darwin && root_declares_darwin_target(cfg.root_file.as_str()) {
+        session.set_target(BuildTarget::Aarch64Darwin);
+    }
     session.omit_library();
     session.set_may_be_library(false);
 
@@ -287,6 +296,23 @@ fn excerpt_from_source(path: &str, source: &SourceFile, span: Span) -> String {
         " ".repeat(indent),
         "^".repeat(width),
     )
+}
+
+#[unconfined]
+fn root_declares_darwin_target(path: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#![targets(") && trimmed.contains("\"aarch64-apple-darwin\"") {
+            return true;
+        }
+    }
+    false
 }
 
 fn wrong_kind(path: &str, found: &[u8], expected: &str) -> String {
