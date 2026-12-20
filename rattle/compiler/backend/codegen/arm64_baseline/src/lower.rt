@@ -8413,10 +8413,200 @@ fn lower_assign<'a>(
             if arg_list.len() != 1 {
                 return Err("expected 1 argument to `Intrinsic::Repeat`".to_string());
             }
+            let src_op = arg_list[0];
+            let dst_off = frame_state.slot_offset(local);
+            let gp = frame_state.generic_param_count;
+            let dyn_info = if let Ty::Term(ti) = *arr_ty {
+                match terms.get(ti as usize) {
+                    Some(Term::Array(elem_ti, len_ti)) => {
+                        if *elem_ti < gp
+                            || *len_ti < gp
+                            || generic::term_is_dynamic(*elem_ti, gp, terms)
+                        {
+                            Some((*elem_ti, Some(*len_ti), 0u64))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(Term::FixedArray(elem_ty, len)) => match *elem_ty {
+                        Ty::Term(elem_ti)
+                            if elem_ti < gp || generic::term_is_dynamic(elem_ti, gp, terms) =>
+                        {
+                            Some((elem_ti, None, *len as u64))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some((elem_ti, len_ti_opt, fixed_len)) = dyn_info {
+                // Compute elem_size -> X14
+                if elem_ti < gp {
+                    generic::emit_measure_from(
+                        asm,
+                        Reg::X14,
+                        GenericArg::Known(elem_ti),
+                        false,
+                        gp,
+                        terms,
+                        registry,
+                        frame_state.table_ptr_off,
+                        &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
+                    )?;
+                } else if !emit_dynamic_named_layout(
+                    asm, Reg::X14, Reg::X15, elem_ti, terms, registry, frame_state,
+                )? {
+                    let es = layout::ty_size(Ty::Term(elem_ti), terms, registry);
+                    asm.mov_imm64(Reg::X14, es as u64)?;
+                }
+                // Compute len -> X15 (preserve X14)
+                if let Some(len_ti) = len_ti_opt {
+                    if len_ti < gp {
+                        generic::emit_load_table_slot(
+                            asm,
+                            Reg::X15,
+                            len_ti,
+                            frame_state.table_ptr_off,
+                        )?;
+                        asm.ldr64(Reg::X15, Reg::X15, 0)?;
+                    } else if let Some(Term::Const(n)) = terms.get(len_ti as usize) {
+                        asm.mov_imm64(Reg::X15, *n)?;
+                    } else {
+                        asm.mov_imm64(Reg::X15, 0)?;
+                    }
+                } else {
+                    asm.mov_imm64(Reg::X15, fixed_len)?;
+                }
+                // dst_ptr -> X9, src_ptr -> X10
+                emit_lea_sp(asm, Reg::X9, dst_off)?;
+                match src_op {
+                    Operand::Copy(src_l) => {
+                        if frame_state.promoted.contains_key(&src_l) {
+                            emit_load_slot_word(asm, Reg::X11, src_l, 0, frame_state)?;
+                            emit_store_sp_off(asm, Reg::X11, frame_state.arg_tmp_off)?;
+                            emit_lea_sp(asm, Reg::X10, frame_state.arg_tmp_off)?;
+                        } else {
+                            emit_lea_sp(asm, Reg::X10, frame_state.slot_offset(src_l))?;
+                        }
+                    }
+                    Operand::Constant(_, _) | Operand::WideConstant(_, _) => {
+                        emit_load_operand(asm, src_op, Reg::X11, frame_state)?;
+                        emit_store_sp_off(asm, Reg::X11, frame_state.arg_tmp_off)?;
+                        emit_lea_sp(asm, Reg::X10, frame_state.arg_tmp_off)?;
+                    }
+                }
+                // Repeat loop: X15 iterations, each copying X14 bytes from X10 to X9
+                let outer_lbl = asm.create_label();
+                let inner_lbl = asm.create_label();
+                let inner_done = asm.create_label();
+                let done_lbl = asm.create_label();
+                asm.define_label(outer_lbl)?;
+                asm.cmp_imm(Reg::X15, 0, false)?;
+                asm.b_cond(Cond::EQ, done_lbl);
+                asm.mov_reg(Reg::X11, Reg::X10)?;
+                asm.mov_reg(Reg::X12, Reg::X14)?;
+                asm.define_label(inner_lbl)?;
+                asm.cmp_imm(Reg::X12, 0, false)?;
+                asm.b_cond(Cond::EQ, inner_done);
+                asm.ldrb8(Reg::X13, Reg::X11, 0)?;
+                asm.strb8(Reg::X13, Reg::X9, 0)?;
+                asm.add_imm(Reg::X11, Reg::X11, 1, false)?;
+                asm.add_imm(Reg::X9, Reg::X9, 1, false)?;
+                asm.sub_imm(Reg::X12, Reg::X12, 1, false)?;
+                asm.b(inner_lbl);
+                asm.define_label(inner_done)?;
+                asm.sub_imm(Reg::X15, Reg::X15, 1, false)?;
+                asm.b(outer_lbl);
+                asm.define_label(done_lbl)?;
+                return Ok(());
+            }
+
             let byte_len = layout::ty_size(*arr_ty, terms, registry);
-            frame_state
-                .repeat_locals
-                .insert(local, (arg_list[0], byte_len));
+            if byte_len == 0 {
+                return Ok(());
+            }
+            let elem_info: Option<(u32, u64)> = if let Ty::Term(ti) = *arr_ty {
+                match terms.get(ti as usize) {
+                    Some(Term::FixedArray(elem_ty, len)) => {
+                        Some((layout::ty_size(*elem_ty, terms, registry), *len as u64))
+                    }
+                    Some(Term::Array(elem_ti, len_ti)) => {
+                        let es = layout::ty_size(Ty::Term(*elem_ti), terms, registry);
+                        match terms.get(*len_ti as usize) {
+                            Some(Term::Const(n)) => Some((es, *n)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((elem_sz, len)) = elem_info {
+                if elem_sz == 1 {
+                    frame_state.repeat_locals.insert(local, (src_op, byte_len));
+                    emit_lea_sp(asm, Reg::X9, dst_off)?;
+                    emit_load_operand(asm, src_op, Reg::X10, frame_state)?;
+                    asm.mov_imm64(Reg::X11, byte_len as u64)?;
+                    let loop_lbl = asm.create_label();
+                    let done_lbl = asm.create_label();
+                    asm.define_label(loop_lbl)?;
+                    asm.cmp_imm(Reg::X11, 0, false)?;
+                    asm.b_cond(Cond::EQ, done_lbl);
+                    asm.strb8(Reg::X10, Reg::X9, 0)?;
+                    asm.add_imm(Reg::X9, Reg::X9, 1, false)?;
+                    asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                    asm.b(loop_lbl);
+                    asm.define_label(done_lbl)?;
+                } else if elem_sz > 0 && len > 0 {
+                    emit_lea_sp(asm, Reg::X9, dst_off)?;
+                    match src_op {
+                        Operand::Copy(src_l) => {
+                            if elem_sz <= 8 && frame_state.promoted.contains_key(&src_l) {
+                                emit_load_slot_word(asm, Reg::X11, src_l, 0, frame_state)?;
+                                emit_store_sp_off(asm, Reg::X11, frame_state.arg_tmp_off)?;
+                                emit_lea_sp(asm, Reg::X10, frame_state.arg_tmp_off)?;
+                            } else {
+                                emit_lea_sp(asm, Reg::X10, frame_state.slot_offset(src_l))?;
+                            }
+                        }
+                        Operand::Constant(_, _) | Operand::WideConstant(_, _) => {
+                            emit_load_operand(asm, src_op, Reg::X11, frame_state)?;
+                            emit_store_sp_off(asm, Reg::X11, frame_state.arg_tmp_off)?;
+                            emit_lea_sp(asm, Reg::X10, frame_state.arg_tmp_off)?;
+                        }
+                    }
+                    asm.mov_imm64(Reg::X14, elem_sz as u64)?;
+                    asm.mov_imm64(Reg::X15, len)?;
+                    let outer_lbl = asm.create_label();
+                    let inner_lbl = asm.create_label();
+                    let inner_done = asm.create_label();
+                    let done_lbl = asm.create_label();
+                    asm.define_label(outer_lbl)?;
+                    asm.cmp_imm(Reg::X15, 0, false)?;
+                    asm.b_cond(Cond::EQ, done_lbl);
+                    asm.mov_reg(Reg::X11, Reg::X10)?;
+                    asm.mov_reg(Reg::X12, Reg::X14)?;
+                    asm.define_label(inner_lbl)?;
+                    asm.cmp_imm(Reg::X12, 0, false)?;
+                    asm.b_cond(Cond::EQ, inner_done);
+                    asm.ldrb8(Reg::X13, Reg::X11, 0)?;
+                    asm.strb8(Reg::X13, Reg::X9, 0)?;
+                    asm.add_imm(Reg::X11, Reg::X11, 1, false)?;
+                    asm.add_imm(Reg::X9, Reg::X9, 1, false)?;
+                    asm.sub_imm(Reg::X12, Reg::X12, 1, false)?;
+                    asm.b(inner_lbl);
+                    asm.define_label(inner_done)?;
+                    asm.sub_imm(Reg::X15, Reg::X15, 1, false)?;
+                    asm.b(outer_lbl);
+                    asm.define_label(done_lbl)?;
+                }
+            } else {
+                frame_state.repeat_locals.insert(local, (src_op, byte_len));
+            }
             Ok(())
         }
         Rvalue::Intrinsic(Intrinsic::SystemCall(sc), args) => {

@@ -60,6 +60,19 @@ fn main() -> ExitCode {
         }
     }
 
+    if !args.is_empty() && args[0].as_str() == "--dump-names" {
+        let mut idx = 1usize;
+        while idx < args.len() {
+            if let Ok(b) = load_rtb(args[idx].as_str()) {
+                for def in b.functions() {
+                    println!("rt_{:016x}\t{}", def.id.to_bits(), def.name.as_str());
+                }
+            }
+            idx += 1;
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let options = match parse_args(&args) {
         Ok(opts) => opts,
         Err(err) => {
