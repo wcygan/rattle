@@ -3,12 +3,24 @@
 
 -- Proof suite for the core Stage-0 AArch64 ISA model (Milestone 2).
 pub mod Invariants
+pub mod MachOProofs
 pub mod Roundtrip
 pub mod StepLemmas
 pub from Arm64.Proofs.Invariants use
     preserves_sp_aligned, preserves_sp_aligned_eq, preserves_x18, preserves_x18_abi,
     preserves_x18_eq, step_preserves_sp_aligned, step_preserves_x18
 unfoldable pub from Arm64.Proofs.Invariants use sp_safe, uses_x18
+pub from Arm64.Proofs.MachOProofs use
+    align_up_page_ge, align_up_page_mod, all_wf_get_or, emit_macho_exec_length,
+    encode_insns_bytes_length, encode_lt_u32, get_or_emit_macho_code_byte,
+    get_or_encode_insns_bytes, lc_main_cmd_bytes_length, mach_header_64_bytes_length,
+    macho_exec_header_length, macho_fetch_decode_nth, macho_header_cputype_word,
+    macho_header_filetype_word, macho_header_magic, macho_header_magic_word,
+    macho_main_42_end_to_end, macho_read_u32_nth, macho_text_filesize_read, macho_text_page_aligned,
+    pagezero_cmd_bytes_length, read_byte_load_macho_code, sectname_text_length,
+    segname_pagezero_length, segname_text_length, text_sect_bytes_length, text_seg_cmd_bytes_length,
+    u32_le_bytes_length, u32_le_roundtrip, u32_le_roundtrip_mod, u64_le_bytes_length,
+    u64_le_roundtrip, u64_le_roundtrip_mod
 pub from Arm64.Proofs.Roundtrip use
     cond_code_lt, cond_of_nat_code, decode_encode, decode_encode_add_imm, decode_encode_add_reg,
     decode_encode_adrp, decode_encode_and_reg, decode_encode_b, decode_encode_bcond,

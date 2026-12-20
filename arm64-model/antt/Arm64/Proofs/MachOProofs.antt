@@ -1,0 +1,500 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Machine-checked Mach-O 64-bit executable (`MH_EXECUTE`) emitter, loader, and end-to-end execution proofs.
+from Arm64.Base use add64, bits, slice, u32, u64, u8
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.MachO use
+    AllWf, CODE_OFFSET, CPU_TYPE_ARM64, DARWIN_PAGE_SIZE, ENTRY_VA, LC_MAIN_CMD_SIZE,
+    MACH_HEADER_64_SIZE, MH_EXECUTE, MH_MAGIC_64, PAGEZERO_CMD_SIZE, TEXT_FILESIZE_OFFSET,
+    TEXT_SECT_SIZE, TEXT_VMADDR, align_up_page, emit_macho_exec, encode_insns_bytes, fetch_insn,
+    lc_main_cmd_bytes, load_macho_code, mach_header_64_bytes, macho_exec_header, pagezero_cmd_bytes,
+    read_u32_le, read_u64_le, sectname_text, segname_pagezero, segname_text, text_sect_bytes,
+    text_seg_cmd_bytes, text_seg_size, u32_le_bytes, u64_le_bytes
+from Arm64.Proofs.Invariants use preserves_sp_aligned, preserves_x18_abi, sp_safe, uses_x18
+from Arm64.Proofs.Roundtrip use cond_code_lt, decode_encode
+from Arm64.Proofs.StepLemmas use
+    read_gpr_write_gpr_eq, read_gpr_write_gpr_ne, step_movz, step_of_encoded, step_ret
+from Arm64.Semantics use run, step, step_insn
+from Arm64.State use LR, PreservesX18, Regs, SpAligned16, State, X0, read_byte, read_gpr, read_u32
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use
+    drop, elements, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length,
+    lengths, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use bind, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Little-endian 32-bit and 64-bit word serialization roundtrips
+-- ---------------------------------------------------------------------------
+
+pub u32_le_bytes_length : (w : ℕ) → length (u32_le_bytes w) ≡ 4
+unfolding u32_le_bytes
+u32_le_bytes_length w = refl
+
+pub u64_le_bytes_length : (w : ℕ) → length (u64_le_bytes w) ≡ 8
+unfolding u64_le_bytes u32_le_bytes
+u64_le_bytes_length w = refl
+
+pub u32_le_roundtrip_mod : (w : ℕ) → read_u32_le (u32_le_bytes w) ≡ u32 w
+unfolding read_u32_le u32_le_bytes u32 u8
+u32_le_roundtrip_mod w = omega
+
+pub u32_le_roundtrip : (w : ℕ) → w < 2 ^ 32 → read_u32_le (u32_le_bytes w) ≡ w
+unfolding read_u32_le u32_le_bytes u8
+u32_le_roundtrip w hw = omega
+
+pub u64_le_roundtrip_mod : (w : ℕ) → read_u64_le (u64_le_bytes w) ≡ u64 w
+unfolding read_u64_le u64_le_bytes u32_le_bytes u64 u32 u8
+u64_le_roundtrip_mod w = omega
+
+pub u64_le_roundtrip : (w : ℕ) → w < 2 ^ 64 → read_u64_le (u64_le_bytes w) ≡ w
+unfolding read_u64_le u64_le_bytes u32_le_bytes u32 u8
+u64_le_roundtrip w hw = omega
+
+-- ---------------------------------------------------------------------------
+-- 2. Structural length lemmas for emitted Mach-O header, load commands, and body
+-- ---------------------------------------------------------------------------
+
+pub segname_pagezero_length : length segname_pagezero ≡ 16
+unfolding segname_pagezero
+segname_pagezero_length = refl
+
+pub segname_text_length : length segname_text ≡ 16
+unfolding segname_text
+segname_text_length = refl
+
+pub sectname_text_length : length sectname_text ≡ 16
+unfolding sectname_text
+sectname_text_length = refl
+
+pub mach_header_64_bytes_length : length mach_header_64_bytes ≡ MACH_HEADER_64_SIZE
+unfolding mach_header_64_bytes u32_le_bytes
+mach_header_64_bytes_length = refl
+
+pub pagezero_cmd_bytes_length : length pagezero_cmd_bytes ≡ PAGEZERO_CMD_SIZE
+unfolding pagezero_cmd_bytes segname_pagezero u32_le_bytes u64_le_bytes
+pagezero_cmd_bytes_length = refl
+
+pub text_seg_cmd_bytes_length : (code_size : ℕ) → length (text_seg_cmd_bytes code_size) ≡ 72
+unfolding text_seg_cmd_bytes
+text_seg_cmd_bytes_length code_size =
+    omega (lengths, segname_text_length, u32_le_bytes_length, u64_le_bytes_length)
+
+pub text_sect_bytes_length : (code_size : ℕ) → length (text_sect_bytes code_size) ≡ TEXT_SECT_SIZE
+unfolding text_sect_bytes
+text_sect_bytes_length code_size =
+    omega
+      (lengths, sectname_text_length, segname_text_length, u32_le_bytes_length, u64_le_bytes_length)
+
+pub lc_main_cmd_bytes_length : length lc_main_cmd_bytes ≡ LC_MAIN_CMD_SIZE
+unfolding lc_main_cmd_bytes u32_le_bytes u64_le_bytes
+lc_main_cmd_bytes_length = refl
+
+pub macho_exec_header_length : (code_size : ℕ) → length (macho_exec_header code_size) ≡ CODE_OFFSET
+unfolding macho_exec_header
+macho_exec_header_length code_size = omega (lengths, mach_header_64_bytes_length,
+    pagezero_cmd_bytes_length, text_seg_cmd_bytes_length code_size,
+    text_sect_bytes_length code_size, lc_main_cmd_bytes_length)
+
+pub encode_insns_bytes_length :
+    (code : List Insn) → length (encode_insns_bytes code) ≡ 4 * length code
+unfolding encode_insns_bytes
+encode_insns_bytes_length [] = refl
+encode_insns_bytes_length (i ∷ is) =
+    omega (lengths, u32_le_bytes_length (encode i), encode_insns_bytes_length is)
+
+pub align_up_page_ge : (n : ℕ) → n ≤ align_up_page n
+unfolding align_up_page
+align_up_page_ge n = omega
+
+pub align_up_page_mod : (n : ℕ) → align_up_page n % DARWIN_PAGE_SIZE ≡ 0
+unfolding align_up_page
+align_up_page_mod n = omega
+
+pub emit_macho_exec_length :
+    (code : List Insn) → length (emit_macho_exec code) ≡ text_seg_size (4 * length code)
+unfolding emit_macho_exec text_seg_size
+emit_macho_exec_length code = omega (lengths, macho_exec_header_length (4 * length code),
+    encode_insns_bytes_length code, align_up_page_ge (CODE_OFFSET + 4 * length code))
+
+-- ---------------------------------------------------------------------------
+-- 3. Mach-O header magic, CPU type, filetype, and 16 KiB page-alignment theorems
+-- ---------------------------------------------------------------------------
+
+get_or_emit_header_byte : (code : List Insn) (i : ℕ)
+    → i < MACH_HEADER_64_SIZE
+    → get_or (emit_macho_exec code) i 0 ≡ get_or mach_header_64_bytes i 0
+unfolding emit_macho_exec macho_exec_header
+get_or_emit_header_byte code i hi = grind (lengths, elements, mach_header_64_bytes_length,
+    pagezero_cmd_bytes_length, text_seg_cmd_bytes_length (4 * length code),
+    text_sect_bytes_length (4 * length code), lc_main_cmd_bytes_length)
+
+pub macho_header_magic_word :
+    (code : List Insn) → read_u32_le (take 4 (emit_macho_exec code)) ≡ MH_MAGIC_64
+unfolding read_u32_le
+macho_header_magic_word code =
+    let b0 =
+      get_or-take 4 (emit_macho_exec code) 0 0 omega ∙ get_or_emit_header_byte code 0 omega in
+    let b1 =
+      get_or-take 4 (emit_macho_exec code) 1 0 omega ∙ get_or_emit_header_byte code 1 omega in
+    let b2 =
+      get_or-take 4 (emit_macho_exec code) 2 0 omega ∙ get_or_emit_header_byte code 2 omega in
+    let b3 =
+      get_or-take 4 (emit_macho_exec code) 3 0 omega ∙ get_or_emit_header_byte code 3 omega in
+    rw (b0, b1, b2, b3) magic_const
+  where
+    magic_const :
+        u8 (get_or mach_header_64_bytes 0 0)
+          + u8 (get_or mach_header_64_bytes 1 0) * 2 ^ 8
+          + u8 (get_or mach_header_64_bytes 2 0) * 2 ^ 16
+          + u8 (get_or mach_header_64_bytes 3 0) * 2 ^ 24
+        ≡ MH_MAGIC_64
+    magic_const = unfold mach_header_64_bytes u32_le_bytes u8 in refl
+
+pub macho_header_cputype_word :
+    (code : List Insn) → read_u32_le (take 4 (drop 4 (emit_macho_exec code))) ≡ CPU_TYPE_ARM64
+unfolding read_u32_le
+macho_header_cputype_word code =
+    let b0 =
+      get_or-take 4 (drop 4 (emit_macho_exec code)) 0 0 omega
+      ∙ get_or-drop 4 (emit_macho_exec code) 0 0
+      ∙ get_or_emit_header_byte code 4 omega in
+    let b1 =
+      get_or-take 4 (drop 4 (emit_macho_exec code)) 1 0 omega
+      ∙ get_or-drop 4 (emit_macho_exec code) 1 0
+      ∙ get_or_emit_header_byte code 5 omega in
+    let b2 =
+      get_or-take 4 (drop 4 (emit_macho_exec code)) 2 0 omega
+      ∙ get_or-drop 4 (emit_macho_exec code) 2 0
+      ∙ get_or_emit_header_byte code 6 omega in
+    let b3 =
+      get_or-take 4 (drop 4 (emit_macho_exec code)) 3 0 omega
+      ∙ get_or-drop 4 (emit_macho_exec code) 3 0
+      ∙ get_or_emit_header_byte code 7 omega in
+    rw (b0, b1, b2, b3) cputype_const
+  where
+    cputype_const :
+        u8 (get_or mach_header_64_bytes 4 0)
+          + u8 (get_or mach_header_64_bytes 5 0) * 2 ^ 8
+          + u8 (get_or mach_header_64_bytes 6 0) * 2 ^ 16
+          + u8 (get_or mach_header_64_bytes 7 0) * 2 ^ 24
+        ≡ CPU_TYPE_ARM64
+    cputype_const = unfold mach_header_64_bytes u32_le_bytes u8 in refl
+
+pub macho_header_filetype_word :
+    (code : List Insn) → read_u32_le (take 4 (drop 12 (emit_macho_exec code))) ≡ MH_EXECUTE
+unfolding read_u32_le
+macho_header_filetype_word code =
+    let b0 =
+      get_or-take 4 (drop 12 (emit_macho_exec code)) 0 0 omega
+      ∙ get_or-drop 12 (emit_macho_exec code) 0 0
+      ∙ get_or_emit_header_byte code 12 omega in
+    let b1 =
+      get_or-take 4 (drop 12 (emit_macho_exec code)) 1 0 omega
+      ∙ get_or-drop 12 (emit_macho_exec code) 1 0
+      ∙ get_or_emit_header_byte code 13 omega in
+    let b2 =
+      get_or-take 4 (drop 12 (emit_macho_exec code)) 2 0 omega
+      ∙ get_or-drop 12 (emit_macho_exec code) 2 0
+      ∙ get_or_emit_header_byte code 14 omega in
+    let b3 =
+      get_or-take 4 (drop 12 (emit_macho_exec code)) 3 0 omega
+      ∙ get_or-drop 12 (emit_macho_exec code) 3 0
+      ∙ get_or_emit_header_byte code 15 omega in
+    rw (b0, b1, b2, b3) filetype_const
+  where
+    filetype_const :
+        u8 (get_or mach_header_64_bytes 12 0)
+          + u8 (get_or mach_header_64_bytes 13 0) * 2 ^ 8
+          + u8 (get_or mach_header_64_bytes 14 0) * 2 ^ 16
+          + u8 (get_or mach_header_64_bytes 15 0) * 2 ^ 24
+        ≡ MH_EXECUTE
+    filetype_const = unfold mach_header_64_bytes u32_le_bytes u8 in refl
+
+-- Combined Mach-O header verification theorem (`magic`, `cputype`, `filetype`).
+pub macho_header_magic : (code : List Insn)
+    → (read_u32_le (take 4 (emit_macho_exec code)) ≡ MH_MAGIC_64)
+      × (read_u32_le (take 4 (drop 4 (emit_macho_exec code))) ≡ CPU_TYPE_ARM64)
+      × (read_u32_le (take 4 (drop 12 (emit_macho_exec code))) ≡ MH_EXECUTE)
+macho_header_magic code =
+    (macho_header_magic_word code, macho_header_cputype_word code, macho_header_filetype_word code)
+
+get_or_text_seg_filesize_byte : (code_size j : ℕ)
+    → j < 8
+    → get_or (text_seg_cmd_bytes code_size) (48 + j) 0
+      ≡ get_or (u64_le_bytes (text_seg_size code_size)) j 0
+unfolding text_seg_cmd_bytes
+get_or_text_seg_filesize_byte code_size j hj =
+    grind (lengths, elements, segname_text_length, u32_le_bytes_length, u64_le_bytes_length)
+
+get_or_emit_text_filesize_byte : (code : List Insn) (j : ℕ)
+    → j < 8
+    → get_or (emit_macho_exec code) (TEXT_FILESIZE_OFFSET + j) 0
+      ≡ get_or (u64_le_bytes (text_seg_size (4 * length code))) j 0
+unfolding emit_macho_exec macho_exec_header
+get_or_emit_text_filesize_byte code j hj =
+    let h1 : get_or
+          ((((mach_header_64_bytes ++ pagezero_cmd_bytes) ++ text_seg_cmd_bytes (4 * length code))
+              ++ text_sect_bytes (4 * length code)
+              ++ lc_main_cmd_bytes)
+            ++ encode_insns_bytes code
+            ++ _)
+          (TEXT_FILESIZE_OFFSET + j) 0
+        ≡ get_or (text_seg_cmd_bytes (4 * length code)) (48 + j) 0 =
+      grind (lengths, elements, mach_header_64_bytes_length, pagezero_cmd_bytes_length,
+        text_seg_cmd_bytes_length (4 * length code), text_sect_bytes_length (4 * length code),
+        lc_main_cmd_bytes_length) in
+    h1 ∙ get_or_text_seg_filesize_byte (4 * length code) j hj
+
+pub macho_text_filesize_read : (code : List Insn)
+    → read_u64_le (drop TEXT_FILESIZE_OFFSET (emit_macho_exec code))
+      ≡ u64 (text_seg_size (4 * length code))
+unfolding read_u64_le
+macho_text_filesize_read code =
+    let b0 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 0 0
+      ∙ get_or_emit_text_filesize_byte code 0 omega in
+    let b1 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 1 0
+      ∙ get_or_emit_text_filesize_byte code 1 omega in
+    let b2 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 2 0
+      ∙ get_or_emit_text_filesize_byte code 2 omega in
+    let b3 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 3 0
+      ∙ get_or_emit_text_filesize_byte code 3 omega in
+    let b4 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 4 0
+      ∙ get_or_emit_text_filesize_byte code 4 omega in
+    let b5 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 5 0
+      ∙ get_or_emit_text_filesize_byte code 5 omega in
+    let b6 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 6 0
+      ∙ get_or_emit_text_filesize_byte code 6 omega in
+    let b7 =
+      get_or-drop TEXT_FILESIZE_OFFSET (emit_macho_exec code) 7 0
+      ∙ get_or_emit_text_filesize_byte code 7 omega in
+    rw (b0, b1, b2, b3, b4, b5, b6, b7)
+      unfold read_u64_le in u64_le_roundtrip_mod (text_seg_size (4 * length code))
+
+-- 16 KiB Apple Silicon VM page-alignment theorem for `TEXT_VMADDR`, `__TEXT` `filesize`, and emitted file size.
+pub macho_text_page_aligned : (code : List Insn)
+    → (TEXT_VMADDR % DARWIN_PAGE_SIZE ≡ 0)
+      × (text_seg_size (4 * length code) % DARWIN_PAGE_SIZE ≡ 0)
+      × (length (emit_macho_exec code) % DARWIN_PAGE_SIZE ≡ 0)
+      × (read_u64_le (drop TEXT_FILESIZE_OFFSET (emit_macho_exec code)) % DARWIN_PAGE_SIZE ≡ 0)
+unfolding text_seg_size u64
+macho_text_page_aligned code =
+    let hseg : align_up_page (CODE_OFFSET + 4 * length code) % DARWIN_PAGE_SIZE ≡ 0 =
+      align_up_page_mod (CODE_OFFSET + 4 * length code) in
+    let hlen : length (emit_macho_exec code) % DARWIN_PAGE_SIZE ≡ 0 =
+      rw (emit_macho_exec_length code) hseg in
+    let hfs : read_u64_le (drop TEXT_FILESIZE_OFFSET (emit_macho_exec code)) % DARWIN_PAGE_SIZE
+        ≡ 0 =
+      rw (macho_text_filesize_read code) (omega hseg) in
+    (refl, hseg, hlen, hfs)
+
+-- ---------------------------------------------------------------------------
+-- 4. Universal instruction encoding bound and Mach-O loader fetch-decode soundness
+-- ---------------------------------------------------------------------------
+
+-- Every encoded Stage-0 AArch64 instruction word fits strictly below `2^32`.
+pub encode_lt_u32 : (i : Insn) → encode i < 2 ^ 32
+unfolding encode bits slice
+encode_lt_u32 (Insn.Movz _ _ _) = omega
+encode_lt_u32 (Insn.Movk _ _ _) = omega
+encode_lt_u32 (Insn.AddImm _ _ _ false) = omega
+encode_lt_u32 (Insn.AddImm _ _ _ true) = omega
+encode_lt_u32 (Insn.SubImm _ _ _ false) = omega
+encode_lt_u32 (Insn.SubImm _ _ _ true) = omega
+encode_lt_u32 (Insn.AddReg _ _ _) = omega
+encode_lt_u32 (Insn.SubReg _ _ _) = omega
+encode_lt_u32 (Insn.SubsReg _ _ _) = omega
+encode_lt_u32 (Insn.Mul _ _ _) = omega
+encode_lt_u32 (Insn.AndReg _ _ _) = omega
+encode_lt_u32 (Insn.OrrReg _ _ _) = omega
+encode_lt_u32 (Insn.EorReg _ _ _) = omega
+encode_lt_u32 (Insn.Ldr64 _ _ _) = omega
+encode_lt_u32 (Insn.Str64 _ _ _) = omega
+encode_lt_u32 (Insn.Ldrb _ _ _) = omega
+encode_lt_u32 (Insn.Strb _ _ _) = omega
+encode_lt_u32 (Insn.Stp64 _ _ _ _) = omega
+encode_lt_u32 (Insn.Ldp64 _ _ _ _) = omega
+encode_lt_u32 (Insn.Adrp _ _) = omega
+encode_lt_u32 (Insn.B _) = omega
+encode_lt_u32 (Insn.BCond c _) = omega (cond_code_lt c)
+encode_lt_u32 (Insn.Cbz _ _) = omega
+encode_lt_u32 (Insn.Cbnz _ _) = omega
+encode_lt_u32 (Insn.Bl _) = omega
+encode_lt_u32 (Insn.Blr _) = omega
+encode_lt_u32 Insn.Ret = omega
+encode_lt_u32 Insn.Nop = omega
+
+pub all_wf_get_or :
+    (code : List Insn) (k : ℕ) → k < length code → AllWf code → InsnWf (get_or code k Insn.Nop)
+all_wf_get_or [] k hk wf = absurd omega
+all_wf_get_or (i ∷ is) zero hk wf = wf.0
+all_wf_get_or (i ∷ is) (suc k) hk wf = all_wf_get_or is k omega wf.1
+
+pub get_or_encode_insns_bytes : (code : List Insn) (k j : ℕ)
+    → k < length code
+    → j < 4
+    → get_or (encode_insns_bytes code) (4 * k + j) 0
+      ≡ get_or (u32_le_bytes (encode (get_or code k Insn.Nop))) j 0
+unfolding encode_insns_bytes
+get_or_encode_insns_bytes [] k j hk hj = absurd omega
+get_or_encode_insns_bytes (i ∷ is) zero j hk hj =
+    let h1 : get_or (u32_le_bytes (encode i) ++ encode_insns_bytes is) j 0
+        ≡ get_or (u32_le_bytes (encode i)) j 0 =
+      get_or-append (u32_le_bytes (encode i)) (encode_insns_bytes is) 0 j
+        (rw (u32_le_bytes_length (encode i)) hj) in
+    let hz : 4 * 0 + j ≡ j = omega in
+    ap (λ x. get_or (u32_le_bytes (encode i) ++ encode_insns_bytes is) x 0) hz ∙ h1
+get_or_encode_insns_bytes (i ∷ is) (suc k) j hk hj =
+    let hlen : length (u32_le_bytes (encode i)) ≤ 4 * suc k + j =
+      omega (u32_le_bytes_length (encode i)) in
+    let h1 =
+      get_or-append_right (u32_le_bytes (encode i)) (encode_insns_bytes is) 0 (4 * suc k + j)
+        hlen in
+    let hsub : 4 * suc k + j - length (u32_le_bytes (encode i)) ≡ 4 * k + j =
+      omega (u32_le_bytes_length (encode i)) in
+    h1
+    ∙ ap (λ x. get_or (encode_insns_bytes is) x 0) hsub
+    ∙ get_or_encode_insns_bytes is k j omega hj
+
+pub get_or_emit_macho_code_byte : (code : List Insn) (k j : ℕ)
+    → k < length code
+    → j < 4
+    → get_or (emit_macho_exec code) (CODE_OFFSET + 4 * k + j) 0
+      ≡ get_or (u32_le_bytes (encode (get_or code k Insn.Nop))) j 0
+unfolding emit_macho_exec
+get_or_emit_macho_code_byte code k j hk hj =
+    let h1 : get_or ((macho_exec_header (4 * length code) ++ encode_insns_bytes code) ++ _)
+          (CODE_OFFSET + 4 * k + j) 0
+        ≡ get_or (encode_insns_bytes code) (4 * k + j) 0 =
+      grind (lengths, elements, macho_exec_header_length (4 * length code),
+        encode_insns_bytes_length code) in
+    h1 ∙ get_or_encode_insns_bytes code k j hk hj
+
+pub read_byte_load_macho_code : (bs : List ℕ) (base off : ℕ)
+    → off < length bs
+    → base + off < 2 ^ 64
+    → read_byte (load_macho_code bs base) (base + off) ≡ u8 (get_or bs off 0)
+unfolding read_byte load_macho_code u64 u8
+read_byte_load_macho_code bs base off hoff h64 = grind
+
+-- Reading 32 bits from loaded Mach-O memory at `ENTRY_VA + 4 * k` yields `encode (code[k])`.
+pub macho_read_u32_nth : (code : List Insn) (k : ℕ)
+    → k < length code
+    → ENTRY_VA + 4 * k + 4 < 2 ^ 64
+    → read_u32 (load_macho_code (emit_macho_exec code) TEXT_VMADDR) (ENTRY_VA + 4 * k)
+      ≡ encode (get_or code k Insn.Nop)
+unfolding read_u32 text_seg_size
+macho_read_u32_nth code k hk h64 =
+    let bs = emit_macho_exec code in
+    let m = load_macho_code bs TEXT_VMADDR in
+    let insn = get_or code k Insn.Nop in
+    let hlen : CODE_OFFSET + 4 * length code ≤ length bs =
+      omega (emit_macho_exec_length code, align_up_page_ge (CODE_OFFSET + 4 * length code)) in
+    let ha0 : ENTRY_VA + 4 * k ≡ TEXT_VMADDR + (CODE_OFFSET + 4 * k + 0) = omega in
+    let ha1 : add64 (ENTRY_VA + 4 * k) 1 ≡ TEXT_VMADDR + (CODE_OFFSET + 4 * k + 1) =
+      unfold add64 in omega in
+    let ha2 : add64 (ENTRY_VA + 4 * k) 2 ≡ TEXT_VMADDR + (CODE_OFFSET + 4 * k + 2) =
+      unfold add64 in omega in
+    let ha3 : add64 (ENTRY_VA + 4 * k) 3 ≡ TEXT_VMADDR + (CODE_OFFSET + 4 * k + 3) =
+      unfold add64 in omega in
+    let b0 : read_byte m (ENTRY_VA + 4 * k) ≡ u8 (get_or (u32_le_bytes (encode insn)) 0 0) =
+      ap (read_byte m) ha0
+      ∙ read_byte_load_macho_code bs TEXT_VMADDR (CODE_OFFSET + 4 * k + 0) omega omega
+      ∙ ap u8 (get_or_emit_macho_code_byte code k 0 hk omega) in
+    let b1 : read_byte m (add64 (ENTRY_VA + 4 * k) 1)
+        ≡ u8 (get_or (u32_le_bytes (encode insn)) 1 0) =
+      ap (read_byte m) ha1
+      ∙ read_byte_load_macho_code bs TEXT_VMADDR (CODE_OFFSET + 4 * k + 1) omega omega
+      ∙ ap u8 (get_or_emit_macho_code_byte code k 1 hk omega) in
+    let b2 : read_byte m (add64 (ENTRY_VA + 4 * k) 2)
+        ≡ u8 (get_or (u32_le_bytes (encode insn)) 2 0) =
+      ap (read_byte m) ha2
+      ∙ read_byte_load_macho_code bs TEXT_VMADDR (CODE_OFFSET + 4 * k + 2) omega omega
+      ∙ ap u8 (get_or_emit_macho_code_byte code k 2 hk omega) in
+    let b3 : read_byte m (add64 (ENTRY_VA + 4 * k) 3)
+        ≡ u8 (get_or (u32_le_bytes (encode insn)) 3 0) =
+      ap (read_byte m) ha3
+      ∙ read_byte_load_macho_code bs TEXT_VMADDR (CODE_OFFSET + 4 * k + 3) omega omega
+      ∙ ap u8 (get_or_emit_macho_code_byte code k 3 hk omega) in
+    rw (b0, b1, b2, b3) unfold read_u32_le in u32_le_roundtrip (encode insn) (encode_lt_u32 insn)
+
+-- Universal fetch-decode soundness: for any well-formed instruction list `code` and index `k < len code`,
+-- loading `emit_macho_exec code` at `TEXT_VMADDR` makes `fetch_insn` at `ENTRY_VA + 4 * k` return `some (code[k])`.
+pub macho_fetch_decode_nth : (code : List Insn) (k : ℕ)
+    → k < length code
+    → ENTRY_VA + 4 * k + 4 < 2 ^ 64
+    → AllWf code
+    → fetch_insn (load_macho_code (emit_macho_exec code) TEXT_VMADDR) (ENTRY_VA + 4 * k)
+      ≡ some (get_or code k Insn.Nop)
+unfolding fetch_insn
+macho_fetch_decode_nth code k hk h64 wf =
+    rw (macho_read_u32_nth code k hk h64)
+      (decode_encode (get_or code k Insn.Nop) (all_wf_get_or code k hk wf))
+
+-- ---------------------------------------------------------------------------
+-- 5. End-to-end execution proof for `[Movz 0 42 0, Ret]`
+-- ---------------------------------------------------------------------------
+
+-- Loading `emit_macho_exec [Movz 0 42 0, Ret]` at `TEXT_VMADDR` and executing 2 steps from `ENTRY_VA`
+-- halts at `LR` with `X0 ≡ 42`, `X18` preserved, and `SP` 16-byte aligned.
+pub macho_main_42_end_to_end : (r0 : Regs)
+    → r0.pc ≡ ENTRY_VA
+    → r0.sp % 16 ≡ 0
+    → let s0 : State = record {
+      regs = r0;
+      mem = load_macho_code (emit_macho_exec [ Insn.Movz 0 42 0, Insn.Ret ]) TEXT_VMADDR;
+    } in
+      (s2 : State) × (run 2 s0 ≡ some s2)
+      × (s2.regs.pc ≡ read_gpr r0 LR)
+      × (read_gpr s2.regs X0 ≡ 42)
+      × PreservesX18 s0 s2
+      × SpAligned16 s2
+unfolding run bind read_gpr
+macho_main_42_end_to_end r0 hpc hsp =
+    let prog : List Insn = [ Insn.Movz 0 42 0, Insn.Ret ] in
+    let m = load_macho_code (emit_macho_exec prog) TEXT_VMADDR in
+    let s0 : State = record { regs = r0; mem = m } in
+    let s1 : State = step_insn (Insn.Movz 0 42 0) s0 in
+    let s2 : State = step_insn Insn.Ret s1 in
+    let wf0 : InsnWf (Insn.Movz 0 42 0) = (omega, omega, omega) in
+    let wf1 : InsnWf Insn.Ret = tt in
+    let hfetch0 : read_u32 s0.mem s0.regs.pc ≡ encode (Insn.Movz 0 42 0) =
+      rw hpc (macho_read_u32_nth prog 0 omega omega) in
+    let hstep0 : step s0 ≡ some s1 = step_of_encoded (Insn.Movz 0 42 0) s0 wf0 hfetch0 in
+    let hs1_eq = step_movz 0 42 0 s0 wf0 in
+    let hs1_pc : s1.regs.pc ≡ ENTRY_VA + 4 * 1 =
+      ap (λ st. st.regs.pc) hs1_eq ∙ rw hpc unfold add64 in refl in
+    let hs1_mem : s1.mem ≡ m = ap (λ st. st.mem) hs1_eq in
+    let hfetch1 : read_u32 s1.mem s1.regs.pc ≡ encode Insn.Ret =
+      rw (hs1_mem, hs1_pc) (macho_read_u32_nth prog 1 omega omega) in
+    let hstep1 : step s1 ≡ some s2 = step_of_encoded Insn.Ret s1 wf1 hfetch1 in
+    let hrun : bind (step s0) (λ a. bind (step a) some) ≡ some s2 = rw (hstep0, hstep1) refl in
+    let hs2_eq = step_ret s1 in
+    let hlr1 : read_gpr s1.regs LR ≡ read_gpr r0 LR =
+      ap (λ st. read_gpr st.regs LR) hs1_eq ∙ read_gpr_write_gpr_ne r0 0 LR _ omega omega omega in
+    let hpc2 : s2.regs.pc ≡ read_gpr r0 LR = ap (λ st. st.regs.pc) hs2_eq ∙ hlr1 in
+    let hx0_1 : read_gpr s1.regs X0 ≡ 42 =
+      ap (λ st. read_gpr st.regs X0) hs1_eq
+      ∙ read_gpr_write_gpr_eq r0 0 (u64 (42 * 2 ^ (0 * 16))) omega
+      ∙ unfold u64 in refl in
+    let hx0_2 : read_gpr s2.regs X0 ≡ 42 = ap (λ st. read_gpr st.regs X0) hs2_eq ∙ hx0_1 in
+    let hx18_1 : PreservesX18 s0 s1 =
+      preserves_x18_abi (Insn.Movz 0 42 0) s0 wf0 unfold uses_x18 in refl in
+    let hx18_2 : PreservesX18 s1 s2 = preserves_x18_abi Insn.Ret s1 wf1 unfold uses_x18 in refl in
+    let hx18 : PreservesX18 s0 s2 = hx18_2 ∙ hx18_1 in
+    let hsp1 : SpAligned16 s1 =
+      preserves_sp_aligned (Insn.Movz 0 42 0) s0 wf0 (unfold sp_safe in refl) hsp in
+    let hsp2 : SpAligned16 s2 =
+      preserves_sp_aligned Insn.Ret s1 wf1 (unfold sp_safe in refl) hsp1 in
+    (s2, hrun, hpc2, hx0_2, hx18, hsp2)

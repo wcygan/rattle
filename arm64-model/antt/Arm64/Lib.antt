@@ -6,6 +6,7 @@ pub mod Base
 pub mod Decode
 pub mod Encode
 pub mod Insn
+pub mod MachO
 pub mod Proofs
 pub mod Semantics
 pub mod State
