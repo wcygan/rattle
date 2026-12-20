@@ -7,7 +7,7 @@
 # Verifies:
 #   1. Valid ad-hoc/Apple code signature (`codesign -v`).
 #   2. Zero Apple-reserved `x18`/`w18` register references in disassembly (`objdump -d`).
-#   3. The 29-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases).
+#   3. The 34-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases).
 #
 # Environment variables (no hostnames or machine paths are hardcoded):
 #   RATTLE_DARWIN_BIN   Path to `rattle-darwin` executable
@@ -112,7 +112,7 @@ else
   failures=$((failures + 1))
 fi
 
-# 3. Generate the 29-case self-hosted probe matrix
+# 3. Generate the 34-case self-hosted probe matrix
 run_probe() {
   local name="$1"
   local expect_rc="$2"
@@ -145,7 +145,7 @@ run_probe() {
   passed=$((passed + 1))
 }
 
-echo "==> Running 29-case self-hosted probe matrix"
+echo "==> Running 34-case self-hosted probe matrix"
 
 run_probe "one" 0 "" \
 'fn main() {}'
@@ -261,6 +261,21 @@ fn step(flag: Flag, x: u32) -> u32 {
 fn main() {
     let _ = step(Flag::On, 5);
 }'
+
+run_probe "non_exhaustive_match" 1 "MissingVariants" \
+'pub enum E { A, B, C } pub fn bad(e: E) -> u32 { match e { E::A => 1, E::B => 2 } }'
+
+run_probe "mut_reborrow" 0 "" \
+'pub fn bump(c: &mut u32) { *c = *c + 1; } pub fn run() -> u32 { let mut c: u32 = 0; let r = &mut c; bump(r); *r }'
+
+run_probe "into_inner" 0 "" \
+'pub struct Wrapper<T> { pub inner: T } impl<T> Wrapper<T> { pub fn into_inner(self) -> T { self.inner } } pub fn test_w() -> u32 { let w = Wrapper { inner: 42u32 }; w.into_inner() }'
+
+run_probe "match_line" 1 "Borrows(NotConsumed" \
+'pub struct Pt { pub x: u32, pub y: u32 } pub struct Line { pub a: Pt, pub b: Pt } pub fn match_line(l: Line) -> u32 { match l { Line { a: Pt { x: 0, y }, b: Pt { x: 0, y: y2 } } => y + y2, Line { a: Pt { x, y: _ }, b: _ } => x, } }'
+
+run_probe "rec_const_fn" 0 "" \
+'const fn fact(n: u64) -> u64 { if n <= 1 { 1 } else { n * fact(n - 1) } } const F5: u64 = fact(5);'
 
 t_end="$(date +%s)"
 elapsed="$((t_end - t_start))"
