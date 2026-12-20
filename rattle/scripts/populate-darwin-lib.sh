@@ -95,7 +95,8 @@ main() {
 
   local installed_syscalls=""
   local -a installed_rti=()
-  local -a installed_cg=()
+  local -a installed_rtg=()
+  local -a installed_rtc=()
   local -a installed_obj=()
 
   if [[ "$dry_run" -eq 1 ]]; then
@@ -145,7 +146,8 @@ main() {
       fi
       case "$base" in
         *.rti) installed_rti+=("$base") ;;
-        *.rtc|*.rtg) installed_cg+=("$base") ;;
+        *.rtg) installed_rtg+=("$base") ;;
+        *.rtc) installed_rtc+=("$base") ;;
         *.o) installed_obj+=("$base") ;;
       esac
     done
@@ -165,10 +167,13 @@ main() {
   else
     echo "  interfaces (--interface):     <none>"
   fi
-  if [[ ${#installed_cg[@]} -gt 0 ]]; then
-    echo "  codegen (--codegen-interface): ${installed_cg[*]}"
+  if [[ ${#installed_rtg[@]} -gt 0 ]]; then
+    echo "  codegen (--codegen-interface): ${installed_rtg[*]}"
   else
     echo "  codegen (--codegen-interface): <none>"
+  fi
+  if [[ ${#installed_rtc[@]} -gt 0 ]]; then
+    echo "  copied only (not auto-passed): ${installed_rtc[*]}"
   fi
   if [[ ${#installed_obj[@]} -gt 0 ]]; then
     echo "  extra objects (link):         ${installed_obj[*]}"

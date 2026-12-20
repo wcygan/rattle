@@ -19,10 +19,10 @@
 #   RATTLE_REMOTE_IFACES        Space-separated remote `.rti` interface paths (optional)
 #   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtg` codegen interface paths (optional)
 #   RATTLE_DARWIN_IFACES        Space-separated local `.rti` interface paths (overrides darwin-lib/)
-#   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtc`/`.rtg` codegen interface paths (overrides darwin-lib/)
+#   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtg` codegen interface paths (overrides darwin-lib/)
 #   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls_all.o` to link (overrides darwin-lib/)
 #   (Auto-discovery: if `rattle/build/darwin-lib/` exists relative to this script,
-#    `*.rti`, `*.rtc`/`*.rtg`, `*.o`, and `darwin_syscalls_all.o` are picked up automatically.)
+#    `*.rti`, `*.rtg`, `*.o`, and `darwin_syscalls_all.o` are picked up automatically.)
 #   ANTT_BIN                    Local `antt` executable for `prove` (default: antt)
 #   SDKROOT                     macOS SDK path (default: $(xcrun --show-sdk-path))
 #   RATTLE_DARWIN_CACHE         Local cache dir (default: ${TMPDIR:-/tmp}/rattle-darwin-cache)
@@ -201,7 +201,7 @@ resolve_native_iface_args() {
       [[ -f "$p" ]] && args+=(--codegen-interface "$p")
     done
   elif [[ -d "$lib_dir" ]]; then
-    for p in "$lib_dir"/*.rtc "$lib_dir"/*.rtg; do
+    for p in "$lib_dir"/*.rtg; do
       [[ -f "$p" ]] && args+=(--codegen-interface "$p")
     done
   fi
