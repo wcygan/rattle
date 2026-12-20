@@ -2,10 +2,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The grammar of types, bounds, generic arguments and paths.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.base.specs.Text use Text
 from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
-from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Ast use Ast, Sort, to_many
 from Rattle.syntax.specs.Grammar.Words use
     abi, at_literal, at_name, at_path, at_plain_path, borrow_access, const_or_mut, lifetime, name
 from Rattle.syntax.specs.Lookahead use
@@ -19,7 +19,7 @@ from Rattle.syntax.types use
     End, Identifier, Lifetime, Number, OpenBlockLike, OpenExpression, OpenPath, OpenType
 from RattleLemmas.Text use codes
 from std.Bool use Bool, false, true
-from std.List use List, []
+from std.List use List, [], ◌∷◌
 from std.Option use none as None, some as Some
 
 -- `any_type`, one level deeper. `within` ties each such rule to its definition.
@@ -85,8 +85,17 @@ bound =
     ∣ "(" ⇒ trait_bound ~ ")"
     ∣ trait_bound
 
+unfoldable pub bounds_up_to : (clauses : Bool) (limit : ℕ) → Rule (List (Ast Sort.bound))
+bounds_up_to clauses zero inner input = None
+bounds_up_to clauses (suc limit) inner input =
+    (when (non (at_bound false)) (is [])
+      ∣ bound >>= λ first.
+        ("+" ⇒ bounds_up_to clauses limit ∣ when (non (at_bound clauses)) (is []) ∣ fail) >>= λ rest.
+        is (first ∷ rest))
+      inner input
+
 unfoldable pub bounds : (clauses : Bool) → Rule (Ast (Sort.many Sort.bound))
-bounds clauses = while (at_bound clauses) (bound <· separator "+" (non (at_bound clauses)))
+bounds clauses = is to_many · bounds_up_to clauses MAX_FILE_BYTES
 
 unfoldable pub argument : Rule (Ast Sort.argument)
 argument =

@@ -517,3 +517,35 @@ fn target_clause_after_impl_bounds() {
         _ => panic!("expected function: {binder}"),
     }
 }
+
+#[test]
+fn where_bounds_named_like_clause_keywords() {
+    for src in [
+        "fn f<T>() where T: spec {}",
+        "fn f<T>() where T: always {}",
+        "fn f<T>() where T: canceled {}",
+        "fn f<T>() where T: panics_only_if {}",
+        "fn f<T>() where T: total_if {}",
+        "fn f<T>() where T: Clone + spec {}",
+        "struct S<T> where T: spec {}",
+        "fn outer() { fn f<T>() where T: spec {} }",
+        "fn f<T, U>() where T: Clone, U: spec {}",
+    ] {
+        let file = syntax::parse_file(src);
+        assert!(file.errors().is_empty(), "{src}: {:?}", file.errors());
+    }
+
+    for src in [
+        "fn f<T>() where T: Clone spec { true } {}",
+        "fn f<T>() where T: spec + Clone spec { true } {}",
+        "fn f<T>() where T: spec spec { true } {}",
+    ] {
+        let file = syntax::parse_file(src);
+        assert!(file.errors().is_empty(), "{src}: {:?}", file.errors());
+        assert_eq!(file.items().len(), 1, "{src}");
+        match file.items().get(0).expect("it is there").kind() {
+            ItemKind::Function(function) => assert_eq!(function.clauses().len(), 1, "{src}"),
+            _ => panic!("expected function: {src}"),
+        }
+    }
+}

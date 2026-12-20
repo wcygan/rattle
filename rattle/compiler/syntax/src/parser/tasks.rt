@@ -187,10 +187,7 @@ fn step(parser: &mut Parser<'_>, task: Task)
         Task::ResultType => types::result_type(parser),
         Task::Annotation => types::annotation(parser),
         Task::BoundList(clauses) => types::bound_list(parser, clauses),
-        Task::MoreBounds(clauses, limit) => {
-            types::plus(parser, clauses);
-            types::bounds(parser, clauses, limit);
-        }
+        Task::MoreBounds(clauses, limit) => types::more_bounds(parser, clauses, limit),
         Task::TraitPath => types::trait_path(parser),
 
         Task::Pattern => patterns::pattern(parser),

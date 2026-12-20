@@ -90,11 +90,10 @@ unfolding bound_list
 parser-types-bound_list-returns known = (grind_qf, grind)
 
 pub parser-types-bounds-returns : goal.parser-types-bounds-returns-goal
-parser-types-bounds-returns known =
-    (grind_qf (
-        repeat_down known.args.limit (non (at_bound known.args.clauses))
-          (bound >> plus known.args.clauses) (state_of known.args.parser.old)),
-      grind)
+parser-types-bounds-returns known = (grind_qf, grind)
+
+pub parser-types-more_bounds-returns : goal.parser-types-more_bounds-returns-goal
+parser-types-more_bounds-returns known = (grind_qf, grind)
 
 pub parser-types-captures-returns-then-at_angle_end :
     goal.parser-types-captures-returns-then-at_angle_end-goal
