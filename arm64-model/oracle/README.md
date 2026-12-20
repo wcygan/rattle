@@ -7,8 +7,11 @@ Executes 32-bit AArch64 instruction words directly on Apple Silicon via `MAP_JIT
 ```bash
 cd arm64-model/oracle
 make test          # builds jit_runner and runs the full differential suite
+python3 check_antt_encodings.py  # 4-way check: Arm64/Encode.antt (via `antt check`) <-> encode.rt <-> Isa.lean <-> M-series hardware
 make clean         # removes compiled binary
 ```
+
+`check_antt_encodings.py` mounts `arm64-model/antt` in a temporary AnTT project, proves all 26 instruction encodings/round-trips/semantics with `antt check`, and executes every word on Apple Silicon via `jit_runner`.
 
 Standalone execution of raw 32-bit hex instruction words:
 
