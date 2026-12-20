@@ -7440,24 +7440,61 @@ fn lower_body<'a>(
                         }
                     }
                     VectorOp::AllOnesIf(inner) => {
-                        if let Rvalue::Binary(BinaryOp::Eq, _, lhs, rhs) = inner {
-                            let mut qoff = 0u32;
-                            while qoff < vec_sz {
-                                if let Operand::Copy(l_local) = lhs {
-                                    emit_load_slot_q_off(asm, VReg::V0, l_local, qoff, frame_state)?;
-                                } else {
-                                    emit_load_operand(asm, lhs, Reg::X9, frame_state)?;
-                                    asm.dup_v16b(VReg::V0, Reg::X9);
+                        if let Rvalue::Binary(op, _, lhs, rhs) = inner {
+                            if matches!(
+                                op,
+                                BinaryOp::Eq
+                                    | BinaryOp::Ne
+                                    | BinaryOp::Lt
+                                    | BinaryOp::Le
+                                    | BinaryOp::Gt
+                                    | BinaryOp::Ge
+                            ) {
+                                let mut qoff = 0u32;
+                                while qoff < vec_sz {
+                                    if let Operand::Copy(l_local) = lhs {
+                                        emit_load_slot_q_off(
+                                            asm,
+                                            VReg::V0,
+                                            l_local,
+                                            qoff,
+                                            frame_state,
+                                        )?;
+                                    } else {
+                                        emit_load_operand(asm, lhs, Reg::X9, frame_state)?;
+                                        asm.dup_v16b(VReg::V0, Reg::X9);
+                                    }
+                                    if let Operand::Copy(r_local) = rhs {
+                                        emit_load_slot_q_off(
+                                            asm,
+                                            VReg::V1,
+                                            r_local,
+                                            qoff,
+                                            frame_state,
+                                        )?;
+                                    } else {
+                                        emit_load_operand(asm, rhs, Reg::X9, frame_state)?;
+                                        asm.dup_v16b(VReg::V1, Reg::X9);
+                                    }
+                                    match op {
+                                        BinaryOp::Eq => asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1),
+                                        BinaryOp::Ne => {
+                                            asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                            asm.not_v16b(VReg::V0, VReg::V0);
+                                        }
+                                        BinaryOp::Lt => asm.cmhi_v16b(VReg::V0, VReg::V1, VReg::V0),
+                                        BinaryOp::Le => asm.cmhs_v16b(VReg::V0, VReg::V1, VReg::V0),
+                                        BinaryOp::Gt => asm.cmhi_v16b(VReg::V0, VReg::V0, VReg::V1),
+                                        BinaryOp::Ge => asm.cmhs_v16b(VReg::V0, VReg::V0, VReg::V1),
+                                        _ => {}
+                                    }
+                                    emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
+                                    qoff += 16;
                                 }
-                                if let Operand::Copy(r_local) = rhs {
-                                    emit_load_slot_q_off(asm, VReg::V1, r_local, qoff, frame_state)?;
-                                } else {
-                                    emit_load_operand(asm, rhs, Reg::X9, frame_state)?;
-                                    asm.dup_v16b(VReg::V1, Reg::X9);
-                                }
-                                asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
-                                emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
-                                qoff += 16;
+                            } else {
+                                asm.movz(Reg::X9, 0, 0)?;
+                                emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
+                                emit_store_slot_word(asm, Reg::X9, local, 8, frame_state)?;
                             }
                         } else {
                             asm.movz(Reg::X9, 0, 0)?;
@@ -7466,24 +7503,31 @@ fn lower_body<'a>(
                         }
                     }
                     VectorOp::EachLane(inner) => {
-                        if let Rvalue::Binary(BinaryOp::BitAnd, _, lhs, rhs) = inner {
+                        if let Rvalue::Binary(op, _, lhs, rhs) = inner {
                             if let (Operand::Copy(a), Operand::Copy(b)) = (lhs, rhs) {
                                 let mut qoff = 0u32;
                                 while qoff < vec_sz {
                                     emit_load_slot_q_off(asm, VReg::V0, a, qoff, frame_state)?;
                                     emit_load_slot_q_off(asm, VReg::V1, b, qoff, frame_state)?;
-                                    asm.and_v16b(VReg::V0, VReg::V0, VReg::V1);
-                                    emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
-                                    qoff += 16;
-                                }
-                            }
-                        } else if let Rvalue::Binary(BinaryOp::Eq, _, lhs, rhs) = inner {
-                            if let (Operand::Copy(a), Operand::Copy(b)) = (lhs, rhs) {
-                                let mut qoff = 0u32;
-                                while qoff < vec_sz {
-                                    emit_load_slot_q_off(asm, VReg::V0, a, qoff, frame_state)?;
-                                    emit_load_slot_q_off(asm, VReg::V1, b, qoff, frame_state)?;
-                                    asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                    match op {
+                                        BinaryOp::BitAnd => {
+                                            asm.and_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                        }
+                                        BinaryOp::BitOr => {
+                                            asm.orr_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                        }
+                                        BinaryOp::BitXor => {
+                                            asm.eor_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                        }
+                                        BinaryOp::Eq => {
+                                            asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                        }
+                                        BinaryOp::Ne => {
+                                            asm.cmeq_v16b(VReg::V0, VReg::V0, VReg::V1);
+                                            asm.not_v16b(VReg::V0, VReg::V0);
+                                        }
+                                        _ => {}
+                                    }
                                     emit_store_slot_q_off(asm, VReg::V0, local, qoff, frame_state)?;
                                     qoff += 16;
                                 }
