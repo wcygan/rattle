@@ -10467,9 +10467,7 @@ fn elem_stride_bytes(ty: Ty, terms: &[Term<'_>], registry: &TypeRegistry) -> u32
         if let Some(term) = terms.get(term_idx as usize) {
             match term {
                 Term::Array(elem_term_idx, _) | Term::Simd(elem_term_idx, _) => {
-                    if let Some(Term::Type(elem_ty)) = terms.get(*elem_term_idx as usize) {
-                        return layout::ty_size(*elem_ty, terms, registry);
-                    }
+                    return layout::ty_size(Ty::Term(*elem_term_idx), terms, registry);
                 }
                 Term::FixedArray(elem_ty, _) | Term::FixedSimd(elem_ty, _) => {
                     return layout::ty_size(*elem_ty, terms, registry);

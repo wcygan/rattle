@@ -803,22 +803,14 @@ pub fn field_offset(
 }
 
 /// Returns the discriminant value encoded for `variant` in a named enum `ty`.
-/// Uses `repr.discriminants[variant]` if present, otherwise `variant as u64`.
+/// Always returns the 0-based variant index to match x86 `baseline` and MIR
+/// `Statement::Switch` keys (e.g. `Ordering::Less = 0, Equal = 1, Greater = 2`).
 pub fn variant_discriminant(
-    ty: Ty,
+    _ty: Ty,
     variant: u32,
-    terms: &[Term<'_>],
-    registry: &TypeRegistry,
+    _terms: &[Term<'_>],
+    _registry: &TypeRegistry,
 ) -> u64 {
-    if let Ty::Term(term_idx) = ty {
-        if let Some(Term::Named(id, _)) = terms.get(term_idx as usize) {
-            if let Some(def) = registry.get(id) {
-                if let Some(d) = def.discriminants.get(variant as usize) {
-                    return *d as u64;
-                }
-            }
-        }
-    }
     variant as u64
 }
 
