@@ -22,5 +22,8 @@ clang -c -arch arm64 -O2 -o global_alloc_darwin.o \
 ## Status (2026-12-19)
 
 - Compiles to MIR (`rattle bodies`) with zero errors.
-- Links and executes natively on Apple Silicon: `Mach-O 64-bit executable arm64`, `x18_refs=0`, valid ad-hoc `codesign`, `elapsed_us=488`.
-- **Known `arm64_baseline` bug surfaced by dogfooding:** `str::lines()` (`core::slice::words::first_place`) skipped `\n` inside the 32-byte `qoff=16` half of `is_in_block` (bytes 31 and 58) while matching byte 75 (`qoff=0`), yielding `applied=4 keys=2` instead of `applied=6 keys=3`. Kept as a real-world regression target for the next `arm64_baseline` SIMD pass.
+- Links and executes natively on Apple Silicon: `Mach-O 64-bit executable arm64`, `x18_refs=0`, valid ad-hoc `codesign`.
+- Exact verified output after fixing dynamic `Term::Simd` handling in `arm64_baseline`:
+  ```
+  darwin_kv: applied=6 keys=3 target=aarch64-apple-darwin backend=arm64_baseline status=verified-mac has_temp=false elapsed_us=771
+  ```
