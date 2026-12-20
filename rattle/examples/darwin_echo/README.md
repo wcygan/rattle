@@ -12,7 +12,7 @@ A compact, contract-annotated Rattle networking demo for Apple Silicon (`aarch64
 
 ## Note on `std::os::darwin` & `kqueue` syscalls
 
-`library/std/src/os/darwin.rt` currently exports `kqueue`/`kevent` constants, structs, and pure little-endian encoders/decoders; direct `kqueue()`/`kevent()` C shims are not yet present in `runtime/darwin_syscalls/darwin_syscalls.c`. The socket transport in this demo uses `std::net` (which routes through `rattle_darwin_sys_{socket,bind,listen,accept4,connect,recvmsg,sendmsg}` on macOS), while `run_kqueue_selftest` exercises the `std::os::darwin` `sockaddr_in` and `kevent` readiness encoding/decoding layer directly.
+`library/std/src/os/darwin.rt` exports `kqueue`/`kevent` constants, structs, and pure little-endian encoders/decoders, and the `_rattle_darwin_sys_kqueue` and `_rattle_darwin_sys_kevent` C shims are now implemented and smoke-tested in `rattle/compiler/backend/runtime/darwin_syscalls/` (`-mmacosx-version-min=14.0`, zero `x18`/`svc`, `sizeof(struct kevent) == 32`). The socket transport in this demo uses `std::net` (which routes through `rattle_darwin_sys_{socket,bind,listen,accept4,connect,recvmsg,sendmsg}` on macOS), while `run_kqueue_selftest` exercises the `std::os::darwin` `sockaddr_in` and `kevent` readiness encoding/decoding layer directly.
 
 ## Build & Run (Apple Silicon)
 
