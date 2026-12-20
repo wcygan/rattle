@@ -3568,16 +3568,6 @@ fn scan_body_regalloc(
                             score_operand(aop, weight, scores);
                         }
                     }
-                    Rvalue::Intrinsic(Intrinsic::Transmute(_, _), args) => {
-                        disqualified.insert(local);
-                        for aop in args {
-                            if let Operand::Copy(src_l) = aop {
-                                disqualified.insert(src_l);
-                            } else {
-                                score_operand(aop, weight, scores);
-                            }
-                        }
-                    }
                     Rvalue::Intrinsic(_, args) => {
                         for aop in args {
                             score_operand(aop, weight, scores);
@@ -9848,52 +9838,6 @@ fn lower_assign<'a>(
             if let Some(&op) = arg_list.first() {
                 let sz = layout::ty_size(*from_ty, terms, registry);
                 if let Operand::Copy(src_local) = op {
-                    if !frame_state.promoted.contains_key(&local)
-                        && !frame_state.promoted.contains_key(&src_local)
-                    {
-                        if let Some(ti) = open_term_index(*from_ty, frame_state.generic_param_count) {
-                            let dst_off = frame_state.slot_offset(local);
-                            let src_off = frame_state.slot_offset(src_local);
-                            generic::emit_measure_from(
-                                asm,
-                                Reg::X11,
-                                GenericArg::Known(ti),
-                                false,
-                                frame_state.generic_param_count,
-                                terms,
-                                registry,
-                                frame_state.table_ptr_off,
-                                &mut |a, m_op, dst| emit_load_operand(a, m_op, dst, frame_state),
-                            )?;
-                            emit_lea_sp(asm, Reg::X9, dst_off)?;
-                            emit_lea_sp(asm, Reg::X10, src_off)?;
-                            return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X11);
-                        } else if let Ty::Term(ti) = *from_ty {
-                            if frame_state.table_ptr_off.is_some()
-                                && generic::term_layout_is_dynamic(
-                                    ti,
-                                    frame_state.generic_param_count,
-                                    terms,
-                                    registry,
-                                )
-                                && emit_dynamic_named_layout(
-                                    asm,
-                                    Reg::X14,
-                                    Reg::X15,
-                                    ti,
-                                    terms,
-                                    registry,
-                                    frame_state,
-                                )?
-                            {
-                                let dst_off = frame_state.slot_offset(local);
-                                let src_off = frame_state.slot_offset(src_local);
-                                emit_lea_sp(asm, Reg::X9, dst_off)?;
-                                emit_lea_sp(asm, Reg::X10, src_off)?;
-                                return emit_copy_bytes_dynamic(asm, Reg::X9, Reg::X10, Reg::X14);
-                            }
-                        }
-                    }
                     if sz > 16 {
                         let dst_off = frame_state.slot_offset(local);
                         let src_off = frame_state.slot_offset(src_local);
