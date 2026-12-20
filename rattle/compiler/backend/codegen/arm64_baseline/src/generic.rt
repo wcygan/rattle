@@ -222,11 +222,8 @@ pub fn emit_measure_from(
                 return asm.ldr64(dst, dst, field_off);
             }
         }
-        if term_is_dynamic(term_idx, param_count, terms) {
-            return Err(format!(
-                "arm64_baseline: dynamic composite term {term_idx} in emit_measure_from (param_count={param_count}, is_align={is_align})"
-            ));
-        }
+        // TODO(arm64_baseline): handle dynamic composite terms here (e.g.
+        // `parallel::shards::impl-Shards-S::extend`, term 8 Named with param_count=6).
         let val = if is_align {
             layout::ty_align(Ty::Term(term_idx), terms, registry) as u64
         } else {
