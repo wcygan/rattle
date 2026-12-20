@@ -4425,6 +4425,41 @@ pub fn compile_multi_lib_to_macho(bundles: &[&Bodies]) -> Result<Vec<u8>, String
     compile_multi_inner(bundles, &[], true, false)
 }
 
+fn record_fn_abi(
+    id: ItemId,
+    f: &Function<'_>,
+    registry: &TypeRegistry,
+    fn_open_params: &mut HashMap<ItemId, Vec<bool>>,
+    fn_open_results: &mut HashSet<ItemId>,
+    fn_sret_results: &mut HashSet<ItemId>,
+) {
+    let gp = f.generics.parameter_count;
+    let mut fn_terms: Vec<Term<'_>> = Vec::with_capacity((gp as usize) + f.generics.terms.len());
+    let mut k = 0u32;
+    while k < gp {
+        fn_terms.push(Term::Const(0));
+        k += 1;
+    }
+    for t in f.generics.terms.clone() {
+        fn_terms.push(t);
+    }
+    let flags: Vec<bool> = f
+        .parameters
+        .clone()
+        .map(|ty| ty_is_open_param(ty, gp, &fn_terms, registry))
+        .collect();
+    if flags.iter().any(|&b| b) {
+        fn_open_params.insert(id, flags);
+    }
+    let ret_is_open = ty_is_open_param(f.result, gp, &fn_terms, registry);
+    if ret_is_open {
+        fn_open_results.insert(id);
+    }
+    if ret_is_open || layout::ty_size(f.result, &fn_terms, registry) > 16 {
+        fn_sret_results.insert(id);
+    }
+}
+
 fn compile_multi_inner(
     bundles: &[&Bodies],
     layouts: &[&StoredUnit],
@@ -4450,6 +4485,7 @@ fn compile_multi_inner(
     let mut fn_open_params: HashMap<ItemId, Vec<bool>> = HashMap::new();
     let mut fn_open_results: HashSet<ItemId> = HashSet::new();
     let mut fn_sret_results: HashSet<ItemId> = HashSet::new();
+    let mut recorded_abi: HashSet<ItemId> = HashSet::new();
     for def in &all_funcs {
         by_id.insert(def.id, *def);
         let f_opt = if let Some(src) = &def.source {
@@ -4460,32 +4496,37 @@ fn compile_multi_inner(
             None
         };
         if let Some(f) = f_opt {
-            let gp = f.generics.parameter_count;
-            let mut fn_terms: Vec<Term<'_>> =
-                Vec::with_capacity((gp as usize) + f.generics.terms.len());
-            let mut k = 0u32;
-            while k < gp {
-                fn_terms.push(Term::Const(0));
-                k += 1;
+            record_fn_abi(
+                def.id,
+                &f,
+                &registry,
+                &mut fn_open_params,
+                &mut fn_open_results,
+                &mut fn_sret_results,
+            );
+            recorded_abi.insert(def.id);
+        }
+    }
+    for unit in layouts {
+        let funcs = unit.functions();
+        let mut fi = 0usize;
+        while fi < funcs.len() {
+            if let Some(named) = unit.load(funcs.at(fi)) {
+                let fid = named.id();
+                if !recorded_abi.contains(&fid) {
+                    let f = named.item().get();
+                    record_fn_abi(
+                        fid,
+                        &f,
+                        &registry,
+                        &mut fn_open_params,
+                        &mut fn_open_results,
+                        &mut fn_sret_results,
+                    );
+                    recorded_abi.insert(fid);
+                }
             }
-            for t in f.generics.terms.clone() {
-                fn_terms.push(t);
-            }
-            let flags: Vec<bool> = f
-                .parameters
-                .clone()
-                .map(|ty| ty_is_open_param(ty, gp, &fn_terms, &registry))
-                .collect();
-            if flags.iter().any(|&b| b) {
-                fn_open_params.insert(def.id, flags);
-            }
-            let ret_is_open = ty_is_open_param(f.result, gp, &fn_terms, &registry);
-            if ret_is_open {
-                fn_open_results.insert(def.id);
-            }
-            if ret_is_open || layout::ty_size(f.result, &fn_terms, &registry) > 16 {
-                fn_sret_results.insert(def.id);
-            }
+            fi += 1;
         }
     }
 
