@@ -10101,7 +10101,7 @@ fn emit_place_addr(
                         asm.add_reg(dst, dst, Reg::X14);
                         used_dyn = true;
                     }
-                } else if let (Some(ref id), Some(ref owned_args)) = (&cur_id, &cur_owned_args) {
+                } else if let (Some(id), Some(owned_args)) = (&cur_id, &cur_owned_args) {
                     if emit_dynamic_field_offset_named(
                         asm,
                         Reg::X14,
