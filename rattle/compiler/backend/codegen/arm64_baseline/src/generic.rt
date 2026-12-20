@@ -528,6 +528,20 @@ impl TablePool {
         }
     }
 
+    pub fn impl_term_named_args(
+        &self,
+        impl_id: ItemId,
+        term_idx: TermIndex,
+    ) -> Option<(ItemId, Vec<u32>, &[layout::OwnedTerm])> {
+        let info = self.impls.get(&impl_id)?;
+        match info.terms.get(term_idx as usize)? {
+            OwnedTerm::Named(nid, nargs) if !nargs.is_empty() => {
+                Some((*nid, nargs.clone(), &info.terms))
+            }
+            _ => None,
+        }
+    }
+
     pub fn all_method_ids(&self) -> HashSet<ItemId> {
         let mut out: HashSet<ItemId> = HashSet::new();
         for (_, info) in &self.impls {
@@ -734,6 +748,7 @@ impl TablePool {
             Impl(ItemId, Vec<u32>),
             ParentPart(ItemId, Vec<u32>, u32),
             ChainedPart(u32, u32),
+            ArgPart(u32, u32),
             Layout(u64, u64, u64),
             Const(u64),
         }
@@ -742,7 +757,9 @@ impl TablePool {
             match term {
                 OwnedTerm::Impl(pid, iargs) => Some(PartAction::Impl(*pid, iargs.clone())),
                 OwnedTerm::Part(w, p) => {
-                    if let Some(OwnedTerm::Impl(parent_pid, parent_iargs)) =
+                    if (*w as usize) < arg_syms.len() && !arg_syms[*w as usize].is_empty() {
+                        Some(PartAction::ArgPart(*w, *p))
+                    } else if let Some(OwnedTerm::Impl(parent_pid, parent_iargs)) =
                         inf.terms.get(*w as usize)
                     {
                         Some(PartAction::ParentPart(
@@ -822,6 +839,18 @@ impl TablePool {
                     registry,
                     depth + 1,
                 )
+            }
+            PartAction::ArgPart(w, p) => {
+                let p_sym = &arg_syms[w as usize];
+                let found = self
+                    .impl_part_syms
+                    .get(p_sym)
+                    .and_then(|v| v.get(p as usize))
+                    .cloned();
+                match found {
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => None,
+                }
             }
             PartAction::ChainedPart(w, p) => {
                 let p_sym = self.emit_owned_part_symbol(

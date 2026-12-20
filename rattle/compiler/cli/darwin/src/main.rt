@@ -277,7 +277,11 @@ fn run(opts: &Options) -> Result<(), String> {
             let antt_bin = std::env::var("ANTT_BIN").unwrap_or_else(|_| String::from("antt"));
             println!("ok: prepared proof session for `{}` ({modules} module(s))", opts.input);
             if opts.emit_plan {
-                println!("PLAN_ANTT\t{antt_bin}\tcheck\t{}", opts.input);
+                if opts.input.ends_with(".antt") {
+                    println!("PLAN_ANTT\t{antt_bin}\tcheck\t{}", opts.input);
+                } else {
+                    println!("note: run `{antt_bin} check` on the generated `.antt` obligations (proof emission not yet implemented in native driver)");
+                }
             } else {
                 println!("note: run `{antt_bin} check` on the generated `.antt` obligations (use `scripts/darwin-dev.sh prove` on macOS)");
             }

@@ -415,11 +415,7 @@ fn emit_dynamic_field_offset(
     }
     let arg_list: Vec<mir::TermIndex> = args.clone().collect();
     let mut has_open_prev = false;
-    let check_limit = if has_tag && field_idx == 0 {
-        1
-    } else {
-        field_idx
-    };
+    let check_limit = (field_idx + 1).min(fields.len() as u32);
     let mut chk = 0u32;
     while chk < check_limit {
         if let Some(Ty::Term(fi)) = fields.get(chk as usize) {
@@ -431,6 +427,7 @@ fn emit_dynamic_field_offset(
                         terms,
                         0,
                     )
+                    || generic::term_is_dynamic(arg_ti, frame_state.generic_param_count, terms)
                 {
                     has_open_prev = true;
                     break;
@@ -553,6 +550,51 @@ fn emit_dynamic_field_offset(
                     asm.ldr64(Reg::X12, Reg::X13, generic::TABLE_SIZE_OFF)?;
                     asm.add_reg(dst, dst, Reg::X12);
                     emitted_open = true;
+                } else if generic::term_is_dynamic(arg_ti, frame_state.generic_param_count, terms) {
+                    let inner_fs = FrameState {
+                        storage_offsets: HashMap::new(),
+                        local_offsets: HashMap::new(),
+                        local_tys: HashMap::new(),
+                        local_sizes: HashMap::new(),
+                        repeat_locals: HashMap::new(),
+                        option_locals: HashSet::new(),
+                        promoted: HashMap::new(),
+                        saved_pairs: frame_state.saved_pairs,
+                        with_runtime: frame_state.with_runtime,
+                        sret_ptr_off: frame_state.sret_ptr_off,
+                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(16)),
+                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                        impl_wrap_len: frame_state.impl_wrap_len,
+                        generic_param_count: frame_state.generic_param_count,
+                    };
+                    asm.stp_pre(dst, Reg::XZR, Reg::SP, -16)?;
+                    let ok = emit_dynamic_named_layout(
+                        asm,
+                        Reg::X14,
+                        Reg::X15,
+                        arg_ti,
+                        terms,
+                        registry,
+                        &inner_fs,
+                    )?;
+                    asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                    if ok {
+                        asm.mov_imm64(Reg::X12, 1)?;
+                        asm.cmp_reg(Reg::X15, Reg::X12);
+                        asm.csel(Reg::X15, Reg::X15, Reg::X12, Cond::CS);
+                        asm.add_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                        asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                        asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.add_reg(Reg::X11, Reg::X11, Reg::X14);
+                        asm.mov_reg(dst, Reg::X11)?;
+                        emitted_open = true;
+                    } else {
+                        asm.mov_reg(dst, Reg::X11)?;
+                    }
                 }
             } else if let Some((nid, sub_args)) = resolve_def_owned_named(*fi, def, &arg_list) {
                 let inner_fs = FrameState {
@@ -923,6 +965,50 @@ fn emit_dynamic_field_offset(
                     asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
                     asm.and_reg(dst, dst, Reg::X12);
                     aligned_open = true;
+                } else if generic::term_is_dynamic(arg_ti, frame_state.generic_param_count, terms) {
+                    let inner_fs = FrameState {
+                        storage_offsets: HashMap::new(),
+                        local_offsets: HashMap::new(),
+                        local_tys: HashMap::new(),
+                        local_sizes: HashMap::new(),
+                        repeat_locals: HashMap::new(),
+                        option_locals: HashSet::new(),
+                        promoted: HashMap::new(),
+                        saved_pairs: frame_state.saved_pairs,
+                        with_runtime: frame_state.with_runtime,
+                        sret_ptr_off: frame_state.sret_ptr_off,
+                        table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                        fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                        method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(16)),
+                        arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                        impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                        impl_wrap_len: frame_state.impl_wrap_len,
+                        generic_param_count: frame_state.generic_param_count,
+                    };
+                    asm.stp_pre(dst, Reg::XZR, Reg::SP, -16)?;
+                    let ok = emit_dynamic_named_layout(
+                        asm,
+                        Reg::X14,
+                        Reg::X15,
+                        arg_ti,
+                        terms,
+                        registry,
+                        &inner_fs,
+                    )?;
+                    asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                    if ok {
+                        asm.mov_imm64(Reg::X12, 1)?;
+                        asm.cmp_reg(Reg::X15, Reg::X12);
+                        asm.csel(Reg::X15, Reg::X15, Reg::X12, Cond::CS);
+                        asm.add_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                        asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                        asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                        asm.mov_reg(dst, Reg::X11)?;
+                        aligned_open = true;
+                    } else {
+                        asm.mov_reg(dst, Reg::X11)?;
+                    }
                 }
             } else if let Some((nid, sub_args)) = resolve_def_owned_named(fi, def, &arg_list) {
                 let inner_fs = FrameState {
@@ -951,6 +1037,60 @@ fn emit_dynamic_field_offset(
                     Reg::X15,
                     &nid,
                     &sub_args,
+                    terms,
+                    registry,
+                    &inner_fs,
+                    0,
+                )?;
+                asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                if ok {
+                    asm.mov_imm64(Reg::X12, 1)?;
+                    asm.cmp_reg(Reg::X15, Reg::X12);
+                    asm.csel(Reg::X15, Reg::X15, Reg::X12, Cond::CS);
+                    asm.add_reg(Reg::X11, Reg::X11, Reg::X15);
+                    asm.sub_imm(Reg::X11, Reg::X11, 1, false)?;
+                    asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                    asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                    asm.mov_reg(dst, Reg::X11)?;
+                    aligned_open = true;
+                } else {
+                    asm.mov_reg(dst, Reg::X11)?;
+                }
+            } else if owned_def_term_is_open(
+                fi,
+                def,
+                &arg_list,
+                frame_state.generic_param_count,
+                terms,
+                0,
+            ) {
+                let inner_fs = FrameState {
+                    storage_offsets: HashMap::new(),
+                    local_offsets: HashMap::new(),
+                    local_tys: HashMap::new(),
+                    local_sizes: HashMap::new(),
+                    repeat_locals: HashMap::new(),
+                    option_locals: HashSet::new(),
+                    promoted: HashMap::new(),
+                    saved_pairs: frame_state.saved_pairs,
+                    with_runtime: frame_state.with_runtime,
+                    sret_ptr_off: frame_state.sret_ptr_off,
+                    table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                    fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                    method_site_off: frame_state.method_site_off.map(|o| o.wrapping_add(16)),
+                    arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                    impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                    impl_wrap_len: frame_state.impl_wrap_len,
+                    generic_param_count: frame_state.generic_param_count,
+                };
+                asm.stp_pre(dst, Reg::XZR, Reg::SP, -16)?;
+                let ok = emit_dynamic_owned_def_term(
+                    asm,
+                    Reg::X14,
+                    Reg::X15,
+                    fi,
+                    def,
+                    &arg_list,
                     terms,
                     registry,
                     &inner_fs,
@@ -1232,6 +1372,52 @@ fn resolve_def_owned_named(
     }
 }
 
+#[derive(Drop)]
+enum OwnedArrayElem {
+    Arg(mir::TermIndex),
+    Named(ItemId, Vec<mir::TermIndex>),
+}
+
+#[derive(Drop)]
+enum OwnedArrayLen {
+    Const(u64),
+    Param(mir::TermIndex),
+}
+
+fn resolve_def_owned_array_full(
+    fi: u32,
+    def: &layout::OwnedTypeDef,
+    arg_list: &[mir::TermIndex],
+    terms: &[Term<'_>],
+    generic_param_count: u32,
+) -> Option<(OwnedArrayElem, OwnedArrayLen)> {
+    let Some(layout::OwnedTerm::Array(elem_ti, len_ti)) = def.terms.get(fi as usize) else {
+        return None;
+    };
+    let elem = if let Some(elem_arg) = resolve_def_field_arg(*elem_ti, def, arg_list) {
+        OwnedArrayElem::Arg(elem_arg)
+    } else if let Some((nid, sub_args)) = resolve_def_owned_named(*elem_ti, def, arg_list) {
+        OwnedArrayElem::Named(nid, sub_args)
+    } else {
+        return None;
+    };
+    let len = match def.terms.get(*len_ti as usize) {
+        Some(layout::OwnedTerm::Const(n)) => OwnedArrayLen::Const(*n),
+        _ => {
+            let len_arg = resolve_def_field_arg(*len_ti, def, arg_list)?;
+            if len_arg < generic_param_count {
+                OwnedArrayLen::Param(len_arg)
+            } else {
+                match terms.get(len_arg as usize) {
+                    Some(Term::Const(n)) => OwnedArrayLen::Const(*n),
+                    _ => return None,
+                }
+            }
+        }
+    };
+    Some((elem, len))
+}
+
 fn resolve_def_owned_array(
     fi: u32,
     def: &layout::OwnedTypeDef,
@@ -1260,6 +1446,273 @@ fn resolve_def_owned_array(
 /// Dynamically computes `(size, align)` of a `Term::Named(id, args)` whose generic args
 /// reference the caller's type parameters (`< generic_param_count`), storing `size` in
 /// `dst_size` and `align` in `dst_align`. Uses `X11`, `X12`, `X13` as scratch registers.
+/// Computes `(dst_size, dst_align)` at runtime for an `OwnedTerm::Named(nid, nargs)` inside
+/// an `impl` witness table's `parts`, where indices `< iargs_len` point to runtime table entries
+/// at `sp + site_off + idx * 8`. Preserves `X10`.
+fn emit_dynamic_impl_part_named(
+    asm: &mut Assembler,
+    dst_size: Reg,
+    dst_align: Reg,
+    nid: &ItemId,
+    nargs: &[u32],
+    impl_terms: &[layout::OwnedTerm],
+    site_off: u32,
+    iargs_len: usize,
+    registry: &TypeRegistry,
+    depth: u32,
+) -> Result<bool, String> {
+    if depth >= 6 {
+        return Ok(false);
+    }
+    let Some(def) = registry.get(nid) else {
+        return Ok(false);
+    };
+    let has_tag = def.variants.len() > 1 || def.tag_ty.is_some();
+    let tag_layout = if has_tag {
+        match def.tag_ty {
+            Some(int_ty) => layout::int_ty_layout(int_ty),
+            None => layout::Layout::new(8, 8),
+        }
+    } else {
+        layout::Layout::new(0, 1)
+    };
+    let tag_size = tag_layout.size as u64;
+    let tag_align = tag_layout.align.max(1) as u64;
+
+    let mut any_dynamic = false;
+    let check_term = |t_idx: u32, d: u32| -> bool {
+        let mut stack: Vec<(u32, u32)> = vec![(t_idx, d)];
+        while let Some((cur, cd)) = stack.pop() {
+            if (cur as usize) < iargs_len {
+                return true;
+            }
+            if cd >= 6 {
+                continue;
+            }
+            if let Some(layout::OwnedTerm::Named(_, sub_args)) = impl_terms.get(cur as usize) {
+                for &sa in sub_args {
+                    stack.push((sa, cd + 1));
+                }
+            }
+        }
+        false
+    };
+    for fields in &def.variants {
+        for &fty in fields {
+            if let Ty::Term(fi) = fty {
+                if let Some(&na) = nargs.get(fi as usize) {
+                    if check_term(na, depth) {
+                        any_dynamic = true;
+                        break;
+                    }
+                } else if let Some(layout::OwnedTerm::Named(_, sub_args)) =
+                    def.terms.get(fi as usize)
+                {
+                    for &sa in sub_args {
+                        if let Some(&na) = nargs.get(sa as usize) {
+                            if check_term(na, depth) {
+                                any_dynamic = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if any_dynamic {
+                break;
+            }
+        }
+        if any_dynamic {
+            break;
+        }
+    }
+    if !any_dynamic {
+        return Ok(false);
+    }
+
+    asm.mov_imm64(dst_size, tag_size)?;
+    asm.mov_imm64(dst_align, tag_align)?;
+
+    let emit_field_term = |asm: &mut Assembler,
+                           cur_sz: Reg,
+                           cur_al: Reg,
+                           na: u32,
+                           site: u32|
+     -> Result<bool, String> {
+        if (na as usize) < iargs_len {
+            emit_load_sp_off(asm, Reg::X13, site.wrapping_add(na.wrapping_mul(8)))?;
+            asm.ldr64(Reg::X12, Reg::X13, generic::TABLE_ALIGN_OFF)?;
+            let keep_lbl = asm.create_label();
+            asm.cmp_reg(Reg::X12, cur_al);
+            asm.b_cond(Cond::LE, keep_lbl);
+            asm.mov_reg(cur_al, Reg::X12)?;
+            asm.define_label(keep_lbl)?;
+            asm.mov_imm64(Reg::X11, 1)?;
+            asm.cmp_reg(Reg::X12, Reg::X11);
+            asm.csel(Reg::X12, Reg::X12, Reg::X11, Cond::CS);
+            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+            asm.add_reg(cur_sz, cur_sz, Reg::X11);
+            asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
+            asm.and_reg(cur_sz, cur_sz, Reg::X12);
+            asm.ldr64(Reg::X12, Reg::X13, generic::TABLE_SIZE_OFF)?;
+            asm.add_reg(cur_sz, cur_sz, Reg::X12);
+            Ok(true)
+        } else if let Some(layout::OwnedTerm::Named(snid, snargs)) = impl_terms.get(na as usize) {
+            if check_term(na, depth + 1) {
+                asm.stp_pre(cur_sz, cur_al, Reg::SP, -16)?;
+                let ok = emit_dynamic_impl_part_named(
+                    asm,
+                    Reg::X14,
+                    Reg::X15,
+                    snid,
+                    snargs,
+                    impl_terms,
+                    site.wrapping_add(16),
+                    iargs_len,
+                    registry,
+                    depth + 1,
+                )?;
+                asm.ldp_post(cur_sz, cur_al, Reg::SP, 16)?;
+                if ok {
+                    let keep_lbl = asm.create_label();
+                    asm.cmp_reg(Reg::X15, cur_al);
+                    asm.b_cond(Cond::LE, keep_lbl);
+                    asm.mov_reg(cur_al, Reg::X15)?;
+                    asm.define_label(keep_lbl)?;
+                    asm.mov_imm64(Reg::X11, 1)?;
+                    asm.cmp_reg(Reg::X15, Reg::X11);
+                    asm.csel(Reg::X15, Reg::X15, Reg::X11, Cond::CS);
+                    asm.sub_imm(Reg::X11, Reg::X15, 1, false)?;
+                    asm.add_reg(cur_sz, cur_sz, Reg::X11);
+                    asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                    asm.and_reg(cur_sz, cur_sz, Reg::X15);
+                    asm.add_reg(cur_sz, cur_sz, Reg::X14);
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        } else {
+            Ok(false)
+        }
+    };
+
+    if def.variants.len() <= 1 {
+        if let Some(fields) = def.variants.first() {
+            for &fty in fields {
+                let mut handled = false;
+                if let Ty::Term(fi) = fty {
+                    if let Some(&na) = nargs.get(fi as usize) {
+                        handled = emit_field_term(asm, dst_size, dst_align, na, site_off)?;
+                    }
+                }
+                if !handled {
+                    let fl = match fty {
+                        Ty::Term(fi) => match nargs.get(fi as usize) {
+                            Some(&na) => match impl_terms.get(na as usize) {
+                                Some(ot) => layout::owned_term_layout_depth_with_args(
+                                    ot,
+                                    impl_terms,
+                                    &[],
+                                    &[],
+                                    registry,
+                                    0,
+                                ),
+                                None => layout::def_field_layout(def, Ty::Term(fi), registry),
+                            },
+                            None => layout::def_field_layout(def, Ty::Term(fi), registry),
+                        },
+                        other => layout::ty_layout(other, &[], registry),
+                    };
+                    let al = fl.align.max(1) as u64;
+                    let keep_lbl = asm.create_label();
+                    asm.mov_imm64(Reg::X12, al)?;
+                    asm.cmp_reg(Reg::X12, dst_align);
+                    asm.b_cond(Cond::LE, keep_lbl);
+                    asm.mov_reg(dst_align, Reg::X12)?;
+                    asm.define_label(keep_lbl)?;
+                    asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                    asm.add_reg(dst_size, dst_size, Reg::X11);
+                    asm.mov_imm64(Reg::X12, 0u64.wrapping_sub(al))?;
+                    asm.and_reg(dst_size, dst_size, Reg::X12);
+                    asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                    asm.add_reg(dst_size, dst_size, Reg::X12);
+                }
+            }
+        }
+        // Final align_up(dst_size, dst_align)
+        asm.mov_imm64(Reg::X11, 1)?;
+        asm.cmp_reg(dst_align, Reg::X11);
+        asm.csel(dst_align, dst_align, Reg::X11, Cond::CS);
+        asm.sub_imm(Reg::X11, dst_align, 1, false)?;
+        asm.add_reg(dst_size, dst_size, Reg::X11);
+        asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
+        asm.and_reg(dst_size, dst_size, Reg::X12);
+        return Ok(true);
+    }
+
+    // Multi-variant enum: max size across variants, then align_up(max_size, max_align).
+    for fields in &def.variants {
+        asm.mov_imm64(Reg::X13, tag_size)?;
+        asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
+        asm.mov_reg(dst_size, Reg::X13)?;
+        asm.mov_imm64(dst_align, tag_align)?;
+        for &fty in fields {
+            let mut handled = false;
+            if let Ty::Term(fi) = fty {
+                if let Some(&na) = nargs.get(fi as usize) {
+                    handled = emit_field_term(asm, dst_size, dst_align, na, site_off.wrapping_add(16))?;
+                }
+            }
+            if !handled {
+                let fl = match fty {
+                    Ty::Term(fi) => match nargs.get(fi as usize) {
+                        Some(&na) => match impl_terms.get(na as usize) {
+                            Some(ot) => layout::owned_term_layout_depth_with_args(
+                                ot,
+                                impl_terms,
+                                &[],
+                                &[],
+                                registry,
+                                0,
+                            ),
+                            None => layout::def_field_layout(def, Ty::Term(fi), registry),
+                        },
+                        None => layout::def_field_layout(def, Ty::Term(fi), registry),
+                    },
+                    other => layout::ty_layout(other, &[], registry),
+                };
+                let al = fl.align.max(1) as u64;
+                let keep_lbl = asm.create_label();
+                asm.mov_imm64(Reg::X12, al)?;
+                asm.cmp_reg(Reg::X12, dst_align);
+                asm.b_cond(Cond::LE, keep_lbl);
+                asm.mov_reg(dst_align, Reg::X12)?;
+                asm.define_label(keep_lbl)?;
+                asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
+                asm.add_reg(dst_size, dst_size, Reg::X11);
+                asm.mov_imm64(Reg::X12, 0u64.wrapping_sub(al))?;
+                asm.and_reg(dst_size, dst_size, Reg::X12);
+                asm.mov_imm64(Reg::X12, fl.size as u64)?;
+                asm.add_reg(dst_size, dst_size, Reg::X12);
+            }
+        }
+        asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+        // max(dst_size, X11) and max(dst_align, X12)
+        asm.cmp_reg(dst_size, Reg::X11);
+        asm.csel(dst_size, dst_size, Reg::X11, Cond::HI);
+        asm.cmp_reg(dst_align, Reg::X12);
+        asm.csel(dst_align, dst_align, Reg::X12, Cond::HI);
+    }
+    asm.mov_imm64(Reg::X11, 1)?;
+    asm.cmp_reg(dst_align, Reg::X11);
+    asm.csel(dst_align, dst_align, Reg::X11, Cond::CS);
+    asm.sub_imm(Reg::X11, dst_align, 1, false)?;
+    asm.add_reg(dst_size, dst_size, Reg::X11);
+    asm.sub_reg(Reg::X12, Reg::XZR, dst_align);
+    asm.and_reg(dst_size, dst_size, Reg::X12);
+    Ok(true)
+}
+
 fn emit_dynamic_named_layout(
     asm: &mut Assembler,
     dst_size: Reg,
@@ -1429,12 +1882,24 @@ fn emit_dynamic_named_with_args(
                         generic::term_is_dynamic(sa, frame_state.generic_param_count, terms)
                     });
                 }
-                if let Some((elem_arg, _)) = resolve_def_owned_array(fi, def, arg_list, terms) {
-                    return generic::term_is_dynamic(
-                        elem_arg,
-                        frame_state.generic_param_count,
-                        terms,
-                    );
+                if let Some((elem, len)) = resolve_def_owned_array_full(
+                    fi,
+                    def,
+                    arg_list,
+                    terms,
+                    frame_state.generic_param_count,
+                ) {
+                    if matches!(len, OwnedArrayLen::Param(_)) {
+                        return true;
+                    }
+                    return match elem {
+                        OwnedArrayElem::Arg(ea) => {
+                            generic::term_is_dynamic(ea, frame_state.generic_param_count, terms)
+                        }
+                        OwnedArrayElem::Named(_, sub_args) => sub_args.iter().any(|&sa| {
+                            generic::term_is_dynamic(sa, frame_state.generic_param_count, terms)
+                        }),
+                    };
                 }
             }
             false
@@ -1621,45 +2086,125 @@ fn emit_dynamic_named_with_args(
                             asm.mov_reg(dst_size, Reg::X11)?;
                             asm.mov_reg(dst_align, Reg::X12)?;
                         }
-                    } else if let Some((elem_arg, len_val)) =
-                        resolve_def_owned_array(fi, def, arg_list, terms)
-                    {
-                        if elem_arg < frame_state.generic_param_count {
-                            generic::emit_measure_from(
-                                asm,
-                                Reg::X12,
-                                GenericArg::Known(elem_arg),
-                                true,
-                                frame_state.generic_param_count,
-                                terms,
-                                registry,
-                                frame_state.table_ptr_off,
-                                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
-                            )?;
+                    } else if let Some((elem, len)) = resolve_def_owned_array_full(
+                        fi,
+                        def,
+                        arg_list,
+                        terms,
+                        frame_state.generic_param_count,
+                    ) {
+                        let gp = frame_state.generic_param_count;
+                        let inner_fs = FrameState {
+                            storage_offsets: HashMap::new(),
+                            local_offsets: HashMap::new(),
+                            local_tys: HashMap::new(),
+                            local_sizes: HashMap::new(),
+                            repeat_locals: HashMap::new(),
+                            option_locals: HashSet::new(),
+                            promoted: HashMap::new(),
+                            saved_pairs: frame_state.saved_pairs,
+                            with_runtime: frame_state.with_runtime,
+                            sret_ptr_off: frame_state.sret_ptr_off,
+                            table_ptr_off: frame_state.table_ptr_off.map(|o| o.wrapping_add(16)),
+                            fwd_site_off: frame_state.fwd_site_off.map(|o| o.wrapping_add(16)),
+                            method_site_off: frame_state
+                                .method_site_off
+                                .map(|o| o.wrapping_add(16)),
+                            arg_tmp_off: frame_state.arg_tmp_off.wrapping_add(16),
+                            impl_wrap_off: frame_state.impl_wrap_off.map(|o| o.wrapping_add(16)),
+                            impl_wrap_len: frame_state.impl_wrap_len,
+                            generic_param_count: frame_state.generic_param_count,
+                        };
+                        asm.stp_pre(dst_size, dst_align, Reg::SP, -16)?;
+                        let got_elem = match &elem {
+                            OwnedArrayElem::Arg(ea) if *ea < gp => {
+                                generic::emit_measure_from(
+                                    asm,
+                                    Reg::X14,
+                                    GenericArg::Known(*ea),
+                                    false,
+                                    gp,
+                                    terms,
+                                    registry,
+                                    inner_fs.table_ptr_off,
+                                    &mut |a, op, d| emit_load_operand(a, op, d, &inner_fs),
+                                )?;
+                                generic::emit_measure_from(
+                                    asm,
+                                    Reg::X15,
+                                    GenericArg::Known(*ea),
+                                    true,
+                                    gp,
+                                    terms,
+                                    registry,
+                                    inner_fs.table_ptr_off,
+                                    &mut |a, op, d| emit_load_operand(a, op, d, &inner_fs),
+                                )?;
+                                true
+                            }
+                            OwnedArrayElem::Arg(ea) => {
+                                if emit_dynamic_named_layout(
+                                    asm, Reg::X14, Reg::X15, *ea, terms, registry, &inner_fs,
+                                )? {
+                                    true
+                                } else {
+                                    let el = layout::ty_layout(Ty::Term(*ea), terms, registry);
+                                    asm.mov_imm64(Reg::X14, el.size as u64)?;
+                                    asm.mov_imm64(Reg::X15, el.align.max(1) as u64)?;
+                                    true
+                                }
+                            }
+                            OwnedArrayElem::Named(nid, sub_args) => {
+                                emit_dynamic_named_with_args(
+                                    asm,
+                                    Reg::X14,
+                                    Reg::X15,
+                                    nid,
+                                    sub_args,
+                                    terms,
+                                    registry,
+                                    &inner_fs,
+                                    depth + 1,
+                                )?
+                            }
+                        };
+                        if got_elem {
+                            match len {
+                                OwnedArrayLen::Const(n) => {
+                                    asm.mov_imm64(Reg::X11, n)?;
+                                }
+                                OwnedArrayLen::Param(len_arg) => {
+                                    generic::emit_load_table_slot(
+                                        asm,
+                                        Reg::X11,
+                                        len_arg,
+                                        inner_fs.table_ptr_off,
+                                    )?;
+                                    asm.ldr64(Reg::X11, Reg::X11, 0)?;
+                                }
+                            }
+                            // X14 = elem_size, X15 = elem_align, X11 = len
+                            asm.mul(Reg::X14, Reg::X14, Reg::X11);
+                            asm.ldp_post(Reg::X11, Reg::X12, Reg::SP, 16)?;
+                            // X11 = outer_dst_size, X12 = outer_dst_align
+                            asm.mov_imm64(Reg::X13, 1)?;
+                            asm.cmp_reg(Reg::X15, Reg::X13);
+                            asm.csel(Reg::X15, Reg::X15, Reg::X13, Cond::CS);
                             let keep_lbl = asm.create_label();
-                            asm.cmp_reg(Reg::X12, dst_align);
+                            asm.cmp_reg(Reg::X15, Reg::X12);
                             asm.b_cond(Cond::LE, keep_lbl);
-                            asm.mov_reg(dst_align, Reg::X12)?;
+                            asm.mov_reg(Reg::X12, Reg::X15)?;
                             asm.define_label(keep_lbl)?;
-                            asm.sub_imm(Reg::X11, Reg::X12, 1, false)?;
-                            asm.add_reg(dst_size, dst_size, Reg::X11);
-                            asm.sub_reg(Reg::X12, Reg::XZR, Reg::X12);
-                            asm.and_reg(dst_size, dst_size, Reg::X12);
-                            generic::emit_measure_from(
-                                asm,
-                                Reg::X12,
-                                GenericArg::Known(elem_arg),
-                                false,
-                                frame_state.generic_param_count,
-                                terms,
-                                registry,
-                                frame_state.table_ptr_off,
-                                &mut |a, op, d| emit_load_operand(a, op, d, frame_state),
-                            )?;
-                            asm.mov_imm64(Reg::X11, len_val)?;
-                            asm.mul(Reg::X12, Reg::X12, Reg::X11);
-                            asm.add_reg(dst_size, dst_size, Reg::X12);
+                            asm.sub_imm(Reg::X13, Reg::X15, 1, false)?;
+                            asm.add_reg(Reg::X11, Reg::X11, Reg::X13);
+                            asm.sub_reg(Reg::X15, Reg::XZR, Reg::X15);
+                            asm.and_reg(Reg::X11, Reg::X11, Reg::X15);
+                            asm.add_reg(Reg::X11, Reg::X11, Reg::X14);
+                            asm.mov_reg(dst_size, Reg::X11)?;
+                            asm.mov_reg(dst_align, Reg::X12)?;
                             handled_open = true;
+                        } else {
+                            asm.ldp_post(dst_size, dst_align, Reg::SP, 16)?;
                         }
                     }
                 }
@@ -5016,7 +5561,174 @@ fn lower_body<'a>(
                                                                     Reg::X11,
                                                                     sub_tbl_off,
                                                                 )?;
+                                                            } else if let Some((
+                                                                nid,
+                                                                nargs,
+                                                                impl_terms,
+                                                            )) = tables
+                                                                .impl_term_named_args(*impl_id, pt)
+                                                            {
+                                                                let mut built_part = false;
+                                                                if wrap_cursor.wrapping_add(32)
+                                                                    <= frame_state.impl_wrap_len
+                                                                {
+                                                                    let part_tbl_off = frame_state
+                                                                        .impl_wrap_off
+                                                                        .unwrap_or(0)
+                                                                        .wrapping_add(wrap_cursor);
+                                                                    let ok =
+                                                                        emit_dynamic_impl_part_named(
+                                                                            asm,
+                                                                            Reg::X14,
+                                                                            Reg::X15,
+                                                                            &nid,
+                                                                            &nargs,
+                                                                            impl_terms,
+                                                                            site_off,
+                                                                            iargs.len(),
+                                                                            registry,
+                                                                            0,
+                                                                        )?;
+                                                                    if ok {
+                                                                        wrap_cursor = wrap_cursor
+                                                                            .wrapping_add(32);
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X14,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_SIZE_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X15,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_ALIGN_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        asm.mov_imm64(
+                                                                            Reg::X11,
+                                                                            nid.to_bits(),
+                                                                        )?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_ID_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        asm.mov_imm64(Reg::X11, 0)?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_WITNESS_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        emit_lea_sp(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off,
+                                                                        )?;
+                                                                        built_part = true;
+                                                                    }
+                                                                }
+                                                                if !built_part {
+                                                                    asm.ldr64(
+                                                                        Reg::X12,
+                                                                        Reg::X10,
+                                                                        generic::TABLE_WITNESS_OFF,
+                                                                    )?;
+                                                                    asm.ldr64(
+                                                                        Reg::X11,
+                                                                        Reg::X12,
+                                                                        (pi as u32).wrapping_mul(8),
+                                                                    )?;
+                                                                }
                                                             } else {
+                                                                asm.ldr64(
+                                                                    Reg::X12,
+                                                                    Reg::X10,
+                                                                    generic::TABLE_WITNESS_OFF,
+                                                                )?;
+                                                                asm.ldr64(
+                                                                    Reg::X11,
+                                                                    Reg::X12,
+                                                                    (pi as u32).wrapping_mul(8),
+                                                                )?;
+                                                            }
+                                                        } else if let Some((nid, nargs, impl_terms)) =
+                                                            tables.impl_term_named_args(*impl_id, pt)
+                                                        {
+                                                            let mut built_part = false;
+                                                            if wrap_cursor.wrapping_add(32)
+                                                                <= frame_state.impl_wrap_len
+                                                            {
+                                                                let part_tbl_off = frame_state
+                                                                    .impl_wrap_off
+                                                                    .unwrap_or(0)
+                                                                    .wrapping_add(wrap_cursor);
+                                                                let ok = emit_dynamic_impl_part_named(
+                                                                    asm,
+                                                                    Reg::X14,
+                                                                    Reg::X15,
+                                                                    &nid,
+                                                                    &nargs,
+                                                                    impl_terms,
+                                                                    site_off,
+                                                                    iargs.len(),
+                                                                    registry,
+                                                                    0,
+                                                                )?;
+                                                                if ok {
+                                                                    wrap_cursor = wrap_cursor
+                                                                        .wrapping_add(32);
+                                                                    emit_store_sp_off(
+                                                                        asm,
+                                                                        Reg::X14,
+                                                                        part_tbl_off.wrapping_add(
+                                                                            generic::TABLE_SIZE_OFF,
+                                                                        ),
+                                                                    )?;
+                                                                    emit_store_sp_off(
+                                                                        asm,
+                                                                        Reg::X15,
+                                                                        part_tbl_off.wrapping_add(
+                                                                            generic::TABLE_ALIGN_OFF,
+                                                                        ),
+                                                                    )?;
+                                                                    asm.mov_imm64(
+                                                                        Reg::X11,
+                                                                        nid.to_bits(),
+                                                                    )?;
+                                                                    emit_store_sp_off(
+                                                                        asm,
+                                                                        Reg::X11,
+                                                                        part_tbl_off.wrapping_add(
+                                                                            generic::TABLE_ID_OFF,
+                                                                        ),
+                                                                    )?;
+                                                                    asm.mov_imm64(Reg::X11, 0)?;
+                                                                    emit_store_sp_off(
+                                                                        asm,
+                                                                        Reg::X11,
+                                                                        part_tbl_off.wrapping_add(
+                                                                            generic::TABLE_WITNESS_OFF,
+                                                                        ),
+                                                                    )?;
+                                                                    emit_lea_sp(
+                                                                        asm,
+                                                                        Reg::X11,
+                                                                        part_tbl_off,
+                                                                    )?;
+                                                                    built_part = true;
+                                                                }
+                                                            }
+                                                            if !built_part {
                                                                 asm.ldr64(
                                                                     Reg::X12,
                                                                     Reg::X10,
@@ -6146,6 +6858,94 @@ fn lower_body<'a>(
                                                                         sub_tbl_off,
                                                                     )?;
                                                                 } else {
+                                                                    asm.ldr64(
+                                                                        Reg::X12,
+                                                                        Reg::X10,
+                                                                        generic::TABLE_WITNESS_OFF,
+                                                                    )?;
+                                                                    asm.ldr64(
+                                                                        Reg::X11,
+                                                                        Reg::X12,
+                                                                        (pi as u32).wrapping_mul(8),
+                                                                    )?;
+                                                                }
+                                                            } else if let Some((
+                                                                nid,
+                                                                nargs,
+                                                                impl_terms,
+                                                            )) = tables
+                                                                .impl_term_named_args(*impl_id, pt)
+                                                            {
+                                                                let mut built_part = false;
+                                                                if wrap_cursor.wrapping_add(32)
+                                                                    <= frame_state.impl_wrap_len
+                                                                {
+                                                                    let part_tbl_off = frame_state
+                                                                        .impl_wrap_off
+                                                                        .unwrap_or(0)
+                                                                        .wrapping_add(wrap_cursor);
+                                                                    let ok =
+                                                                        emit_dynamic_impl_part_named(
+                                                                            asm,
+                                                                            Reg::X14,
+                                                                            Reg::X15,
+                                                                            &nid,
+                                                                            &nargs,
+                                                                            impl_terms,
+                                                                            site_off,
+                                                                            iargs.len(),
+                                                                            registry,
+                                                                            0,
+                                                                        )?;
+                                                                    if ok {
+                                                                        wrap_cursor = wrap_cursor
+                                                                            .wrapping_add(32);
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X14,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_SIZE_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X15,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_ALIGN_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        asm.mov_imm64(
+                                                                            Reg::X11,
+                                                                            nid.to_bits(),
+                                                                        )?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_ID_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        asm.mov_imm64(Reg::X11, 0)?;
+                                                                        emit_store_sp_off(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off
+                                                                                .wrapping_add(
+                                                                                    generic::TABLE_WITNESS_OFF,
+                                                                                ),
+                                                                        )?;
+                                                                        emit_lea_sp(
+                                                                            asm,
+                                                                            Reg::X11,
+                                                                            part_tbl_off,
+                                                                        )?;
+                                                                        built_part = true;
+                                                                    }
+                                                                }
+                                                                if !built_part {
                                                                     asm.ldr64(
                                                                         Reg::X12,
                                                                         Reg::X10,
