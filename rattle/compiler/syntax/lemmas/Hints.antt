@@ -15,8 +15,8 @@ from std.Path use refl, ◌≡◌
 pub after_bracket_step : (limit : ℕ) (input : Input)
     → after_bracket limit input ≡ (
         if limit == 0 then None
-        else if at_stray input then None
         else if next "]" input then Some (after_token input)
+        else if at_stray input then None
         else after_bracket (limit - 1) (after_token input))
 unfolding after_bracket
 after_bracket_step zero input = refl

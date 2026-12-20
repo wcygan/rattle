@@ -49,7 +49,7 @@ unfoldable pub attributes : Rule (Ast (Sort.many Sort.attribute))
 attributes = while (next "#") attribute
 
 abbrev pub maybe_bounds : Rule (Ast (Sort.many Sort.bound))
-maybe_bounds = ":" ⇒ bounds ∣ is Ast.nil
+maybe_bounds = ":" ⇒ bounds false ∣ is Ast.nil
 
 abbrev pub at_level : Test
 at_level = at_word (codes "level") and second_is Identifier
@@ -72,7 +72,7 @@ predicate =
       · binder
       · (when (at Lifetime) (is Ast.lifetime_argument · any_token) ∣ is Ast.type_argument · type)
       ~ ":"
-      · bounds
+      · bounds true
 
 abbrev pub at_where_end : Test
 at_where_end = at_list_end OpenBrace or at OpenBlock or next ";" or next "=" or at_clause

@@ -88,14 +88,14 @@ fn skip_bracket(tokens: &mut Lexer<'_>) -> bool
     ensures input { tokens.new.input ≡ tokens.old.input }
 {
     for _ in 0..MAX_FILE_BYTES {
+        if is_at(tokens, CloseBracket) {
+            tokens.advance(tokens.token_len());
+            return true;
+        }
         if at_stray(tokens) {
             return false;
         }
-        let is_last = is_at(tokens, CloseBracket);
         tokens.advance(tokens.token_len());
-        if is_last {
-            return true;
-        }
     }
     false
 }
@@ -152,6 +152,7 @@ fn at_prefix(tokens: &Lexer<'_>) -> bool
         && !(is_at(tokens, Eq)
             || is_at(tokens, OpenParen)
             || is_at(tokens, Comma)
+            || is_at(tokens, CloseBracket)
             || is_at(tokens, OpenExpression))
 }
 

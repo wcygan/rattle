@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.syntax.specs.Hints use at_hinted_call
 from Rattle.syntax.specs.Input use size
 from Rattle.syntax.specs.Lookahead use
-    Test, at, at_byte, at_list_end, at_word, non, second_is, third_is, ◌and◌, ◌or◌
+    Test, at, at_byte, at_list_end, at_word, holds, non, second_is, third_is, ◌and◌, ◌or◌
 from Rattle.syntax.types use
     And, AndAnd, Async, Bang, CloseBrace, CloseBracket, CloseFragment, CloseParen, Colon,
     ColonColon, Comma, Const, Crate, Do, Dot, DotDot, DotDotEq, End, Ensures, Enum, Eq, Extern,
@@ -16,6 +16,7 @@ from Rattle.syntax.types use
     Star, Static, Struct, Super, Trait, True, TypeKeyword, Underscore, Unsafe, Use, While
 from RattleLemmas.Text use codes
 from native.Bool use leb
+from std.Bool use Bool
 
 abbrev pub at_name : Test
 at_name = at Identifier or at SelfValue or at SelfType or at Crate or at Super
@@ -70,14 +71,14 @@ at_clause =
 abbrev pub at_logic : Test
 at_logic = at_word (codes "logic") and second_is Identifier
 
-abbrev pub at_bound : Test
-at_bound =
+abbrev pub at_bound : (clauses : Bool) → Test
+at_bound clauses =
     at Lifetime
     or at OpenParen
     or at Question
-    or at For
+    or at For and second_is Lt
     or at Use and second_is Lt
-    or at_plain_path and non at_clause and non at_logic
+    or at_plain_path and non (holds clauses and at_clause) and non at_logic
 
 abbrev pub at_binding : Test
 at_binding = at Ref or at Mut or at_pin

@@ -26,7 +26,7 @@ from Rattle.syntax.types use
     Mod, Mut, OpenBrace, OpenBracket, OpenParen, OpenPath, Pound, Pub, Question, Quoted, SelfValue,
     Semicolon, Star, Static, Struct, Trait, TypeKeyword, Underscore, Unsafe, Use, Where,
     form-Form as Form, token-TokenKind as TokenKind
-from std.Bool use false
+from std.Bool use false, true
 
 abbrev pub attribute_name : Rule
 attribute_name =
@@ -51,7 +51,7 @@ unfoldable pub attribute_list : Rule
 attribute_list = node Form.List attributes
 
 unfoldable pub optional_bounds : Rule
-optional_bounds = optional Colon bound_list
+optional_bounds = optional Colon (bound_list false)
 
 abbrev pub const_default : Rule
 const_default = optional Eq generic_argument
@@ -82,7 +82,7 @@ predicate = marked λ start.
     ∣ binder
       >> (at Lifetime ⇒ keep ∣ ty)
       >> expect Colon
-      >> bound_list
+      >> bound_list true
       >> close start Form.Predicate
 
 unfoldable pub where_comma : Rule

@@ -461,3 +461,59 @@ fn many_clauses_fit_on_a_line() {
     let text = format!("fn f() {};", "requires { a } ".repeat(400_000));
     assert!(syntax::parse_file(&text).errors().is_empty());
 }
+
+#[test]
+fn hints_before_quoted_literals() {
+    for src in [
+        "fn f(c: char) -> i32 { match c { #[allow(unreachable_patterns)] 'a' => 1, _ => 0 } }",
+        "fn f(c: u8) -> i32 { match c { #[allow(unreachable_patterns)] b'a' => 1, _ => 0 } }",
+        "fn f(s: &str) -> i32 { match s { #[allow(unreachable_patterns)] \"a\" => 1, _ => 0 } }",
+        "fn f(s: &str) -> i32 { match s { #[allow(unreachable_patterns)] r\"a\" => 1, _ => 0 } }",
+        "fn f(n: i32) -> i32 { match n { #[allow(unreachable_patterns)] 1 => 1, _ => 0 } }",
+        "fn f() -> char { #[allow(unused)] 'a' }",
+    ] {
+        let file = syntax::parse_file(src);
+        assert!(file.errors().is_empty(), "{src}: {:?}", file.errors());
+    }
+}
+
+#[test]
+fn supertraits_named_like_clause_keywords() {
+    for src in [
+        "trait Shown: spec {}",
+        "trait Shown: always {}",
+        "trait Shown: canceled {}",
+        "trait Shown: panics_only_if {}",
+        "trait Shown: total_if {}",
+        "trait Shown: spec + Sized {}",
+        "type Alias: spec;",
+    ] {
+        let file = syntax::parse_file(src);
+        assert!(file.errors().is_empty(), "{src}: {:?}", file.errors());
+    }
+}
+
+#[test]
+fn target_clause_after_impl_bounds() {
+    for src in [
+        "fn f() -> impl Copy for \"x86-64-v3\" { .. } { 1 }",
+        "fn f() -> impl Copy ensures { .. } { 1 }",
+        "fn f() -> u8 for \"x86-64-v3\" { .. } { 1 }",
+    ] {
+        let file = syntax::parse_file(src);
+        assert!(file.errors().is_empty(), "{src}: {:?}", file.errors());
+        assert_eq!(file.items().len(), 1, "{src}");
+        match file.items().get(0).expect("it is there").kind() {
+            ItemKind::Function(function) => assert_eq!(function.clauses().len(), 1, "{src}"),
+            _ => panic!("expected function: {src}"),
+        }
+    }
+
+    let binder = "fn f() -> impl for<'a> Fn(&'a u8) { 1 }";
+    let file = syntax::parse_file(binder);
+    assert!(file.errors().is_empty(), "{binder}: {:?}", file.errors());
+    match file.items().get(0).expect("it is there").kind() {
+        ItemKind::Function(function) => assert!(function.clauses().is_empty(), "{binder}"),
+        _ => panic!("expected function: {binder}"),
+    }
+}

@@ -18,7 +18,7 @@ from Rattle.syntax.specs.TheConstants use operator-ASSIGNMENT as ASSIGNMENT
 from Rattle.syntax.types use
     End, Identifier, Lifetime, Number, OpenBlockLike, OpenExpression, OpenPath, OpenType
 from RattleLemmas.Text use codes
-from std.Bool use Bool, true
+from std.Bool use Bool, false, true
 from std.List use List, []
 from std.Option use none as None, some as Some
 
@@ -59,14 +59,14 @@ binder =
 abbrev pub at_logic : Test
 at_logic = at_word (codes "logic") and second_is Identifier
 
-abbrev pub at_bound : Test
-at_bound =
+abbrev pub at_bound : (clauses : Bool) → Test
+at_bound clauses =
     at Lifetime
     or next "("
     or next "?"
-    or next "for"
+    or next "for" and second "<"
     or next "use" and second "<"
-    or at_plain_path and non at_clause and non at_logic
+    or at_plain_path and non (holds clauses and at_clause) and non at_logic
 
 abbrev pub captures : Rule (List Text)
 captures =
@@ -85,8 +85,8 @@ bound =
     ∣ "(" ⇒ trait_bound ~ ")"
     ∣ trait_bound
 
-unfoldable pub bounds : Rule (Ast (Sort.many Sort.bound))
-bounds = while at_bound (bound <· separator "+" (non at_bound))
+unfoldable pub bounds : (clauses : Bool) → Rule (Ast (Sort.many Sort.bound))
+bounds clauses = while (at_bound clauses) (bound <· separator "+" (non (at_bound clauses)))
 
 unfoldable pub argument : Rule (Ast Sort.argument)
 argument =
@@ -99,7 +99,7 @@ argument =
     ∣ fragment OpenExpression (is Ast.const_argument · expr)
     ∣ type >>= λ it.
         "=" ⇒ is (Ast.generic_associated_type it) · type
-        ∣ ":" ⇒ is (Ast.associated_bound it) · bounds
+        ∣ ":" ⇒ is (Ast.associated_bound it) · bounds false
         ∣ is (Ast.type_argument it)
 
 abbrev pub angle_arguments : Rule (Ast (Sort.many Sort.argument))
@@ -155,7 +155,7 @@ any_type =
     ∣ "[" ⇒ (
         type >>= λ element.
         (";" ⇒ is (Ast.array_type element) · array_length ∣ is (Ast.slice_type element)) ~ "]")
-    ∣ "dyn" ⇒ is Ast.dyn_type · bounds
+    ∣ "dyn" ⇒ is Ast.dyn_type · bounds true
     ∣ when (next "fn" or next "for" or next "unsafe" or next "extern") (
         is Ast.fn_type
         · binder
@@ -169,4 +169,4 @@ any_type =
     ∣ "!" ⇒ is Ast.never_type
     ∣ "_" ⇒ is Ast.inferred_type
     ∣ fragment OpenType type
-    ∣ is Ast.impl_type ~ "impl" · bounds
+    ∣ is Ast.impl_type ~ "impl" · bounds true

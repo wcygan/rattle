@@ -19,7 +19,7 @@ from Rattle.syntax.types use
     Eq, Extern, Fn, For, Identifier, Impl, Lifetime, Lt, Minus, Mut, Number, OpenBlockLike,
     OpenBracket, OpenExpression, OpenParen, OpenPath, OpenType, Plus, Question, Quoted, Semicolon,
     Star, Underscore, Unsafe, Use, form-Form as Form
-from std.Bool use Bool, true
+from std.Bool use Bool, false, true
 
 unfoldable pub name : Rule
 name = at_name ⇒ keep ∣ fail
@@ -88,22 +88,22 @@ bound =
     ∣ after OpenParen (trait_bound >> expect CloseParen)
     ∣ trait_bound
 
-unfoldable pub plus : Rule
-plus = after Plus nothing ∣ at_bound ⇒ fail ∣ nothing
+unfoldable pub plus : (clauses : Bool) → Rule
+plus clauses = after Plus nothing ∣ at_bound clauses ⇒ fail ∣ nothing
 
-abbrev pub bounds_up_to : (limit : ℕ) → Rule
-bounds_up_to limit = repeat limit (non at_bound) (bound >> plus)
+abbrev pub bounds_up_to : (clauses : Bool) (limit : ℕ) → Rule
+bounds_up_to clauses limit = repeat limit (non (at_bound clauses)) (bound >> plus clauses)
 
-abbrev pub bounds : Rule
-bounds = bounds_up_to MAX_FILE_BYTES
+abbrev pub bounds : (clauses : Bool) → Rule
+bounds clauses = bounds_up_to clauses MAX_FILE_BYTES
 
-unfoldable pub bound_list : Rule
-bound_list = node Form.List bounds
+unfoldable pub bound_list : (clauses : Bool) → Rule
+bound_list clauses = node Form.List (bounds clauses)
 
 abbrev pub after_type_argument : (start : Mark) → Rule
 after_type_argument start =
     after Eq (ty >> close start Form.GenericAssociatedType)
-    ∣ after Colon (bound_list >> close start Form.AssociatedBound)
+    ∣ after Colon (bound_list false >> close start Form.AssociatedBound)
     ∣ nothing
 
 unfoldable pub generic_argument : Rule
@@ -196,10 +196,10 @@ unfoldable pub array_type : Rule
 array_type = marked λ start. expect OpenBracket >> ty >> array_type_rest start
 
 unfoldable pub dyn_type : Rule
-dyn_type = node Form.DynType (expect Dyn >> bound_list)
+dyn_type = node Form.DynType (expect Dyn >> bound_list true)
 
 unfoldable pub impl_type : Rule
-impl_type = node Form.ImplType (expect Impl >> bound_list)
+impl_type = node Form.ImplType (expect Impl >> bound_list true)
 
 abbrev pub fn_input : Rule
 fn_input = (at_input_name ⇒ skip >> skip ∣ nothing) >> ty

@@ -56,9 +56,9 @@ parser-hints-skip_bracket-returns-then-at_stray-clause-rest known = grind_qf (
     after_bracket_step (MAX_FILE_BYTES - known.loop-tokens.for-counter)
       known.loop-tokens.tokens.rest)
 
-pub parser-hints-skip_bracket-returns-then-is_last-clause-rest :
-    goal.parser-hints-skip_bracket-returns-then-is_last-clause-rest-goal
-parser-hints-skip_bracket-returns-then-is_last-clause-rest known = grind_qf (
+pub parser-hints-skip_bracket-returns-then-is_at-clause-rest :
+    goal.parser-hints-skip_bracket-returns-then-is_at-clause-rest-goal
+parser-hints-skip_bracket-returns-then-is_at-clause-rest known = grind_qf (
     after_bracket_step (MAX_FILE_BYTES - known.loop-tokens.for-counter)
       known.loop-tokens.tokens.rest)
 

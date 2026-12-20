@@ -98,7 +98,7 @@ pub(super) fn optional_bounds(parser: &mut Parser<'_>)
     ensures { Parses optional_bounds parser.old parser.new }
 {
     if parser.eat(Colon) {
-        parser.run(Task::BoundList)
+        parser.run(Task::BoundList(false))
     } else {
         parser.absent()
     }
@@ -193,7 +193,7 @@ fn predicate(parser: &mut Parser<'_>)
         parser.run(Task::Type)
     }
     parser.expect(Colon);
-    parser.run(Task::BoundList);
+    parser.run(Task::BoundList(true));
     parser.close(start, Form::Predicate);
 }
 
