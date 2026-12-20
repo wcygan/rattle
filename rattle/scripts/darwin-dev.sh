@@ -5,8 +5,8 @@
 # darwin-dev.sh — One-command check / prove / build / run loop for Rattle on Apple Silicon.
 #
 # Mode selection:
-#   1. If a local native `rattle-darwin` binary is available (via RATTLE_DARWIN_BIN or PATH),
-#      it is invoked directly.
+#   1. If a local native `rattle-darwin` binary is available (via RATTLE_DARWIN_BIN,
+#      `rattle/build/rattle-darwin` relative to this script, or PATH), it is invoked directly.
 #   2. Otherwise, falls back to remote `rattle bodies` + `arm64_compile` over SSH
 #      (configured via RATTLE_REMOTE_HOST) + local `antt` + local `/usr/bin/ld`.
 #
@@ -66,6 +66,13 @@ crate_name_of() {
 find_native_cli() {
   if [[ -n "${RATTLE_DARWIN_BIN:-}" && -x "${RATTLE_DARWIN_BIN}" ]]; then
     printf '%s' "${RATTLE_DARWIN_BIN}"
+    return 0
+  fi
+  local script_dir repo_bin
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  repo_bin="${script_dir}/../build/rattle-darwin"
+  if [[ -x "${repo_bin}" ]]; then
+    printf '%s' "${repo_bin}"
     return 0
   fi
   if command -v rattle-darwin >/dev/null 2>&1; then
@@ -181,11 +188,96 @@ main() {
   local rc=0
   if native_cli="$(find_native_cli)"; then
     case "$cmd" in
-      check) "$native_cli" check "$src" "$@" || rc=$? ;;
-      prove) "$native_cli" prove "$src" "$@" || rc=$? ;;
-      build) "$native_cli" build "$src" "$@" || rc=$? ;;
-      run)   "$native_cli" run "$src" "$@" || rc=$? ;;
-      *)     usage ;;
+      check)
+        "$native_cli" check "$src" "$@" || rc=$?
+        ;;
+      prove)
+        local antt_extra=("$@")
+        local plan
+        if plan="$("$native_cli" prove "$src" --emit-plan)"; then
+          local line tag tool
+          while IFS= read -r line; do
+            if [[ "$line" == PLAN_ANTT$'\t'* ]]; then
+              IFS=$'\t' read -r -a parts <<< "$line"
+              tool="${ANTT_BIN:-${parts[1]}}"
+              if command -v "$tool" >/dev/null 2>&1 || [[ -x "$tool" ]]; then
+                "$tool" "${parts[@]:2}" ${antt_extra[@]+"${antt_extra[@]}"} || rc=$?
+              else
+                echo "note: antt not found (set ANTT_BIN=/path/to/antt); skipping proof check" >&2
+              fi
+            else
+              printf '%s\n' "$line"
+            fi
+          done <<< "$plan"
+        else
+          rc=$?
+        fi
+        ;;
+      build)
+        local extra_build_args=()
+        if command -v xcrun >/dev/null 2>&1 || [[ -n "${SDKROOT:-}" ]]; then
+          extra_build_args+=(--sdk "$(resolve_sdk)")
+        fi
+        if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
+          extra_build_args+=(--syscalls "${DARWIN_SYSCALLS_O}")
+        fi
+        local plan
+        if plan="$("$native_cli" build "$src" --emit-plan ${extra_build_args[@]+"${extra_build_args[@]}"} "$@")"; then
+          local line
+          while IFS= read -r line; do
+            if [[ "$line" == PLAN_LD$'\t'* ]]; then
+              IFS=$'\t' read -r -a parts <<< "$line"
+              "${parts[1]}" "${parts[@]:2}" || rc=$?
+            else
+              printf '%s\n' "$line"
+            fi
+          done <<< "$plan"
+        else
+          rc=$?
+        fi
+        ;;
+      run)
+        local prog_args=() cli_args=()
+        while [[ $# -gt 0 ]]; do
+          if [[ "$1" == "--" ]]; then
+            shift
+            prog_args=("$@")
+            break
+          fi
+          cli_args+=("$1")
+          shift
+        done
+        if command -v xcrun >/dev/null 2>&1 || [[ -n "${SDKROOT:-}" ]]; then
+          cli_args+=(--sdk "$(resolve_sdk)")
+        fi
+        if [[ -n "${DARWIN_SYSCALLS_O:-}" && -f "${DARWIN_SYSCALLS_O}" ]]; then
+          cli_args+=(--syscalls "${DARWIN_SYSCALLS_O}")
+        fi
+        local plan
+        if plan="$("$native_cli" run "$src" --emit-plan ${cli_args[@]+"${cli_args[@]}"})"; then
+          local line
+          while IFS= read -r line; do
+            if [[ "$line" == PLAN_LD$'\t'* ]]; then
+              IFS=$'\t' read -r -a parts <<< "$line"
+              "${parts[1]}" "${parts[@]:2}" || { rc=$?; break; }
+            elif [[ "$line" == PLAN_EXEC$'\t'* ]]; then
+              IFS=$'\t' read -r -a parts <<< "$line"
+              if [[ ${#prog_args[@]} -gt 0 ]]; then
+                "${parts[1]}" "${prog_args[@]}" || rc=$?
+              else
+                "${parts[1]}" || rc=$?
+              fi
+            else
+              printf '%s\n' "$line"
+            fi
+          done <<< "$plan"
+        else
+          rc=$?
+        fi
+        ;;
+      *)
+        usage
+        ;;
     esac
   else
     local crate

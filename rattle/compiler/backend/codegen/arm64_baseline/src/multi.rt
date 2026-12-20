@@ -383,12 +383,66 @@ fn encode_constant(
                 relocs.push((off, crate::generic::mangle_term_table_symbol(*term_idx)));
             }
         }
-        Constant::Aggregate(_, _variant, fields) => {
-            if let Some(raw_bytes) = fields.as_bytes() {
+        Constant::Aggregate(agg_ty, variant, fields) => {
+            let start = out.len();
+            let agg_size = ty_layout(*agg_ty, terms, registry).size as usize;
+            let is_enum = crate::layout::is_tagged_enum(*agg_ty, terms, registry);
+            if !is_enum && let Some(raw_bytes) = fields.as_bytes() {
                 out.extend_from_slice(raw_bytes);
+                while out.len() < start + agg_size {
+                    out.push(0);
+                }
             } else {
+                if is_enum {
+                    let disc =
+                        crate::layout::variant_discriminant(*agg_ty, *variant, terms, registry);
+                    let tag_sz = match agg_ty {
+                        Ty::Term(ti) => match terms.get(*ti as usize) {
+                            Some(Term::Named(id, _)) => registry
+                                .get(id)
+                                .and_then(|d| d.tag_ty)
+                                .map(|it| crate::layout::int_ty_layout(it).size)
+                                .unwrap_or(8),
+                            _ => 8,
+                        },
+                        _ => 8,
+                    };
+                    match tag_sz {
+                        1 => out.push(disc as u8),
+                        2 => out.extend_from_slice(&(disc as u16).to_le_bytes()),
+                        4 => out.extend_from_slice(&(disc as u32).to_le_bytes()),
+                        _ => out.extend_from_slice(&disc.to_le_bytes()),
+                    }
+                }
+                let mut fidx = 0u32;
                 for item in fields.clone() {
-                    encode_constant(&item, ty, terms, registry, out, relocs);
+                    let foff = if let Ty::Term(ti) = *agg_ty {
+                        match terms.get(ti as usize) {
+                            Some(Term::FixedArray(elem_ty, _)) => {
+                                (fidx as usize)
+                                    * (ty_layout(*elem_ty, terms, registry).size as usize)
+                            }
+                            Some(Term::Array(elem_ti, _)) => {
+                                (fidx as usize)
+                                    * (ty_layout(Ty::Term(*elem_ti), terms, registry).size as usize)
+                            }
+                            _ => crate::layout::field_offset(
+                                *agg_ty, *variant, fidx, terms, registry,
+                            ) as usize,
+                        }
+                    } else {
+                        crate::layout::field_offset(*agg_ty, *variant, fidx, terms, registry)
+                            as usize
+                    };
+                    let target = start + foff;
+                    while out.len() < target {
+                        out.push(0);
+                    }
+                    encode_constant(&item, *agg_ty, terms, registry, out, relocs);
+                    fidx += 1;
+                }
+                while out.len() < start + agg_size {
+                    out.push(0);
                 }
             }
         }
