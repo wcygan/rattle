@@ -222,8 +222,13 @@ pub fn emit_measure_from(
                 return asm.ldr64(dst, dst, field_off);
             }
         }
-        // TODO(arm64_baseline): handle dynamic composite terms here (e.g.
-        // `parallel::shards::impl-Shards-S::extend`, term 8 Named with param_count=6).
+        if table_ptr_off.is_some()
+            && term_layout_is_dynamic(term_idx, param_count, terms, registry)
+        {
+            return Err(format!(
+                "arm64_baseline: emit_measure_from reached dynamic composite term {term_idx} (param_count={param_count}, is_align={is_align})"
+            ));
+        }
         let val = if is_align {
             layout::ty_align(Ty::Term(term_idx), terms, registry) as u64
         } else {
@@ -353,6 +358,170 @@ pub fn term_is_dynamic(term_idx: TermIndex, param_count: u32, terms: &[Term<'_>]
         }
     }
     false
+}
+
+/// Returns `true` if the byte layout (size/align) of `term_idx` can depend on
+/// any generic parameter `< param_count`.
+///
+/// Unlike [`term_is_dynamic`], this inspects `TypeRegistry` fields for
+/// `Term::Named` so pointer/handle wrappers whose fields are all concrete (e.g.
+/// `{ ptr: NonNull, len: usize }`, whose layout is fixed regardless of `T`) do
+/// not trigger false positives. Missing definitions and depth overflows return
+/// `true` conservatively.
+pub fn term_layout_is_dynamic(
+    term_idx: TermIndex,
+    param_count: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> bool {
+    if !term_is_dynamic(term_idx, param_count, terms) {
+        return false;
+    }
+    term_layout_is_dynamic_depth(term_idx, param_count, terms, registry, 0)
+}
+
+fn term_layout_is_dynamic_depth(
+    term_idx: TermIndex,
+    param_count: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> bool {
+    if param_count == 0 {
+        return false;
+    }
+    if term_idx < param_count {
+        return true;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    match terms.get(term_idx as usize) {
+        Some(Term::Named(id, args)) => {
+            let Some(def) = registry.get(id) else {
+                return true;
+            };
+            let arg_list: Vec<TermIndex> = args.clone().collect();
+            if arg_list.is_empty() {
+                return false;
+            }
+            def.variants.iter().any(|fields| {
+                fields.iter().any(|&fty| {
+                    if let Ty::Term(fi) = fty {
+                        owned_def_term_layout_is_dynamic(
+                            fi,
+                            &def.terms,
+                            &arg_list,
+                            param_count,
+                            terms,
+                            registry,
+                            depth + 1,
+                        )
+                    } else {
+                        false
+                    }
+                })
+            })
+        }
+        Some(Term::Type(Ty::Term(t)))
+        | Some(Term::MaybeUninit(Ty::Term(t)))
+        | Some(Term::FixedArray(Ty::Term(t), _))
+        | Some(Term::FixedSimd(Ty::Term(t), _)) => {
+            term_layout_is_dynamic_depth(*t, param_count, terms, registry, depth + 1)
+        }
+        Some(Term::Type(_))
+        | Some(Term::MaybeUninit(_))
+        | Some(Term::FixedArray(_, _))
+        | Some(Term::FixedSimd(_, _))
+        | Some(Term::Const(_)) => false,
+        Some(Term::Array(a, b)) | Some(Term::Simd(a, b)) => {
+            term_is_dynamic(*b, param_count, terms)
+                || term_layout_is_dynamic_depth(*a, param_count, terms, registry, depth + 1)
+        }
+        _ => term_is_dynamic(term_idx, param_count, terms),
+    }
+}
+
+fn owned_def_term_layout_is_dynamic(
+    fi: u32,
+    def_terms: &[OwnedTerm],
+    arg_list: &[TermIndex],
+    param_count: u32,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+    depth: u32,
+) -> bool {
+    if depth >= 8 {
+        return true;
+    }
+    if let Some(&arg_ti) = arg_list.get(fi as usize) {
+        return term_layout_is_dynamic_depth(arg_ti, param_count, terms, registry, depth + 1);
+    }
+    match def_terms.get(fi as usize) {
+        Some(OwnedTerm::Type(Ty::Term(t)))
+        | Some(OwnedTerm::MaybeUninit(Ty::Term(t)))
+        | Some(OwnedTerm::FixedArray(Ty::Term(t), _))
+        | Some(OwnedTerm::FixedSimd(Ty::Term(t), _)) => {
+            owned_def_term_layout_is_dynamic(
+                *t,
+                def_terms,
+                arg_list,
+                param_count,
+                terms,
+                registry,
+                depth + 1,
+            )
+        }
+        Some(OwnedTerm::Type(_))
+        | Some(OwnedTerm::MaybeUninit(_))
+        | Some(OwnedTerm::FixedArray(_, _))
+        | Some(OwnedTerm::FixedSimd(_, _))
+        | Some(OwnedTerm::Const(_)) => false,
+        Some(OwnedTerm::Array(a, b)) | Some(OwnedTerm::Simd(a, b)) => {
+            owned_def_term_layout_is_dynamic(
+                *a,
+                def_terms,
+                arg_list,
+                param_count,
+                terms,
+                registry,
+                depth + 1,
+            ) || owned_def_term_layout_is_dynamic(
+                *b,
+                def_terms,
+                arg_list,
+                param_count,
+                terms,
+                registry,
+                depth + 1,
+            )
+        }
+        Some(OwnedTerm::Named(sub_id, sub_args)) => {
+            let Some(sub_def) = registry.get(sub_id) else {
+                return true;
+            };
+            // Conservatively check whether any sub-arg referencing a caller param
+            // affects the nested type's layout.
+            let any_arg_dyn = sub_args.iter().any(|&sa| {
+                owned_def_term_layout_is_dynamic(
+                    sa,
+                    def_terms,
+                    arg_list,
+                    param_count,
+                    terms,
+                    registry,
+                    depth + 1,
+                )
+            });
+            if !any_arg_dyn {
+                return false;
+            }
+            sub_def.variants.iter().any(|fields| {
+                fields.iter().any(|&fty| matches!(fty, Ty::Term(_)))
+            })
+        }
+        _ => true,
+    }
 }
 
 /// Computes a deterministic 64-bit FNV-1a type identifier for a concrete `Term`.
