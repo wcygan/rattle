@@ -6,6 +6,7 @@ pub mod Base
 pub mod Decode
 pub mod Encode
 pub mod Insn
+pub mod Proofs
 pub mod Semantics
 pub mod State
 from Arm64.Base use add64, bits, msb64, slice, sub64, u32, u5, u64, u8

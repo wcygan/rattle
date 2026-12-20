@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal Apple AAPCS64 safety invariants:
+--   1. Reserved platform register `x18` preservation (`uses_x18`, `preserves_x18`).
+--   2. 16-byte stack pointer alignment preservation (`sp_safe`, `preserves_sp_aligned`).
+from Arm64.Base use add64, bits, sub64, u5, u64
+from Arm64.Decode use decode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.Semantics use step, step_insn
+from Arm64.State use
+    PreservesX18, Regs, SpAligned16, State, read_gpr, read_gpr_sp, read_u32, write_gpr, write_gpr_sp
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌≢◌
+from std.Option use map, some, some_inj
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- True iff `i` writes `x18` (or touches `x18` as a pair load/store target).
+unfoldable pub uses_x18 : Insn → Bool
+uses_x18 (Insn.Movz rd _ _) = eqb rd 18
+uses_x18 (Insn.Movk rd _ _) = eqb rd 18
+uses_x18 (Insn.AddImm rd _ _ _) = eqb rd 18
+uses_x18 (Insn.SubImm rd _ _ _) = eqb rd 18
+uses_x18 (Insn.AddReg rd _ _) = eqb rd 18
+uses_x18 (Insn.SubReg rd _ _) = eqb rd 18
+uses_x18 (Insn.SubsReg rd _ _) = eqb rd 18
+uses_x18 (Insn.Mul rd _ _) = eqb rd 18
+uses_x18 (Insn.AndReg rd _ _) = eqb rd 18
+uses_x18 (Insn.OrrReg rd _ _) = eqb rd 18
+uses_x18 (Insn.EorReg rd _ _) = eqb rd 18
+uses_x18 (Insn.Ldr64 rt _ _) = eqb rt 18
+uses_x18 (Insn.Str64 _ _ _) = false
+uses_x18 (Insn.Ldrb rt _ _) = eqb rt 18
+uses_x18 (Insn.Strb _ _ _) = false
+uses_x18 (Insn.Stp64 rt1 rt2 _ _) = eqb rt1 18 || eqb rt2 18
+uses_x18 (Insn.Ldp64 rt1 rt2 _ _) = eqb rt1 18 || eqb rt2 18
+uses_x18 (Insn.Adrp rd _) = eqb rd 18
+uses_x18 (Insn.B _) = false
+uses_x18 (Insn.BCond _ _) = false
+uses_x18 (Insn.Cbz _ _) = false
+uses_x18 (Insn.Cbnz _ _) = false
+uses_x18 (Insn.Bl _) = false
+uses_x18 (Insn.Blr _) = false
+uses_x18 Insn.Ret = false
+uses_x18 Insn.Nop = false
+
+-- True iff `i` preserves 16-byte stack pointer alignment:
+-- non-SP instructions never touch `sp`, while `AddImm`/`SubImm` targeting `sp` (reg 31)
+-- must take `sp` as source and add/subtract a multiple of 16 (`shift12 = true` scales by 4096).
+unfoldable pub sp_safe : Insn → Bool
+sp_safe (Insn.Movz _ _ _) = true
+sp_safe (Insn.Movk _ _ _) = true
+sp_safe (Insn.AddImm rd rn imm12 shift12) =
+    cond (eqb rd 31) (eqb rn 31 && (shift12 || eqb (imm12 % 16) 0)) true
+sp_safe (Insn.SubImm rd rn imm12 shift12) =
+    cond (eqb rd 31) (eqb rn 31 && (shift12 || eqb (imm12 % 16) 0)) true
+sp_safe (Insn.AddReg _ _ _) = true
+sp_safe (Insn.SubReg _ _ _) = true
+sp_safe (Insn.SubsReg _ _ _) = true
+sp_safe (Insn.Mul _ _ _) = true
+sp_safe (Insn.AndReg _ _ _) = true
+sp_safe (Insn.OrrReg _ _ _) = true
+sp_safe (Insn.EorReg _ _ _) = true
+sp_safe (Insn.Ldr64 _ _ _) = true
+sp_safe (Insn.Str64 _ _ _) = true
+sp_safe (Insn.Ldrb _ _ _) = true
+sp_safe (Insn.Strb _ _ _) = true
+sp_safe (Insn.Stp64 _ _ _ _) = true
+sp_safe (Insn.Ldp64 _ _ _ _) = true
+sp_safe (Insn.Adrp _ _) = true
+sp_safe (Insn.B _) = true
+sp_safe (Insn.BCond _ _) = true
+sp_safe (Insn.Cbz _ _) = true
+sp_safe (Insn.Cbnz _ _) = true
+sp_safe (Insn.Bl _) = true
+sp_safe (Insn.Blr _) = true
+sp_safe Insn.Ret = true
+sp_safe Insn.Nop = true
+
+-- Helper lemmas on register file writes and modular 16-byte alignment.
+pub write_gpr_ne :
+    (r : Regs) (rd v i : ℕ) → rd < 32 → i < 32 → i ≢ rd → (write_gpr r rd v).gpr i ≡ r.gpr i
+unfolding write_gpr u5
+write_gpr_ne r rd v i hrd hi hne = grind
+
+pub write_gpr_sp_ne :
+    (r : Regs) (rd v i : ℕ) → rd < 32 → i < 32 → i ≢ rd → (write_gpr_sp r rd v).gpr i ≡ r.gpr i
+unfolding write_gpr_sp write_gpr u5
+write_gpr_sp_ne r rd v i hrd hi hne = grind
+
+pub write_gpr_preserves_sp : (r : Regs) (rd v : ℕ) → (write_gpr r rd v).sp ≡ r.sp
+unfolding write_gpr
+write_gpr_preserves_sp r rd v = grind
+
+pub write_gpr_sp_preserves_sp :
+    (r : Regs) (rd v : ℕ) → rd < 32 → rd ≢ 31 → (write_gpr_sp r rd v).sp ≡ r.sp
+unfolding write_gpr_sp write_gpr u5
+write_gpr_sp_preserves_sp r rd v hrd hne = grind
+
+pub u64_aligned16 : (a : ℕ) → a % 16 ≡ 0 → u64 a % 16 ≡ 0
+unfolding u64
+u64_aligned16 a ha = omega
+
+pub add64_aligned16 : (a b : ℕ) → a % 16 ≡ 0 → b % 16 ≡ 0 → add64 a b % 16 ≡ 0
+unfolding add64
+add64_aligned16 a b ha hb = omega
+
+pub sub64_aligned16 : (a b : ℕ) → a % 16 ≡ 0 → b % 16 ≡ 0 → sub64 a b % 16 ≡ 0
+unfolding sub64 u64
+sub64_aligned16 a b ha hb = omega
+
+-- Universal Apple AAPCS64 `x18` preservation theorem (total `step_insn`).
+pub preserves_x18 : (i : Insn) (s : State)
+    → InsnWf i
+    → uses_x18 i ≡ false
+    → (step_insn i s).regs.gpr 18 ≡ s.regs.gpr 18
+unfolding step_insn uses_x18
+preserves_x18 (Insn.Movz rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.Movk rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.AddImm rd _ _ _) s wf h = write_gpr_sp_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.SubImm rd _ _ _) s wf h = write_gpr_sp_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.AddReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.SubReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.SubsReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.Mul rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.AndReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.OrrReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.EorReg rd _ _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.Ldr64 rt _ _) s wf h = write_gpr_ne s.regs rt _ 18 wf.0 omega grind
+preserves_x18 (Insn.Str64 _ _ _) s wf h = refl
+preserves_x18 (Insn.Ldrb rt _ _) s wf h = write_gpr_ne s.regs rt _ 18 wf.0 omega grind
+preserves_x18 (Insn.Strb _ _ _) s wf h = refl
+preserves_x18 (Insn.Stp64 _ _ _ _) s wf h = refl
+preserves_x18 (Insn.Ldp64 rt1 rt2 rn imm7) s wf h =
+    write_gpr_ne (write_gpr s.regs rt1 _) rt2 _ 18 wf.1 omega grind
+    ∙ write_gpr_ne s.regs rt1 _ 18 wf.0 omega grind
+preserves_x18 (Insn.Adrp rd _) s wf h = write_gpr_ne s.regs rd _ 18 wf.0 omega grind
+preserves_x18 (Insn.B _) s wf h = refl
+preserves_x18 (Insn.BCond _ _) s wf h = refl
+preserves_x18 (Insn.Cbz _ _) s wf h = refl
+preserves_x18 (Insn.Cbnz _ _) s wf h = refl
+preserves_x18 (Insn.Bl _) s wf h = write_gpr_ne s.regs 30 _ 18 omega omega omega
+preserves_x18 (Insn.Blr _) s wf h = write_gpr_ne s.regs 30 _ 18 omega omega omega
+preserves_x18 Insn.Ret s wf h = refl
+preserves_x18 Insn.Nop s wf h = refl
+
+-- Relational form: given `step_insn i s ≡ s'`.
+pub preserves_x18_eq : (i : Insn) (s s' : State)
+    → InsnWf i
+    → uses_x18 i ≡ false
+    → step_insn i s ≡ s'
+    → s'.regs.gpr 18 ≡ s.regs.gpr 18
+preserves_x18_eq i s s' wf h eq = rw (← eq) (preserves_x18 i s wf h)
+
+-- Architectural predicate form matching `Arm64.State.PreservesX18`.
+pub preserves_x18_abi :
+    (i : Insn) (s : State) → InsnWf i → uses_x18 i ≡ false → PreservesX18 s (step_insn i s)
+unfolding read_gpr u5
+preserves_x18_abi i s wf h = ap u64 (preserves_x18 i s wf h)
+
+-- Helper lemmas for `AddImm` and `SubImm` stack alignment preservation.
+add_imm_sp_aligned : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.AddImm rd rn imm12 shift12)
+    → sp_safe (Insn.AddImm rd rn imm12 shift12) ≡ true
+    → SpAligned16 s
+    → SpAligned16 (step_insn (Insn.AddImm rd rn imm12 shift12) s)
+unfolding step_insn sp_safe write_gpr_sp write_gpr read_gpr_sp add64 bits u5 u64
+add_imm_sp_aligned rd rn imm12 false s wf hs hsp = grind
+add_imm_sp_aligned rd rn imm12 true s wf hs hsp = grind
+
+sub_imm_sp_aligned : (rd rn imm12 : ℕ) (shift12 : Bool) (s : State)
+    → InsnWf (Insn.SubImm rd rn imm12 shift12)
+    → sp_safe (Insn.SubImm rd rn imm12 shift12) ≡ true
+    → SpAligned16 s
+    → SpAligned16 (step_insn (Insn.SubImm rd rn imm12 shift12) s)
+unfolding step_insn sp_safe write_gpr_sp write_gpr read_gpr_sp sub64 bits u5 u64
+sub_imm_sp_aligned rd rn imm12 false s wf hs hsp = grind
+sub_imm_sp_aligned rd rn imm12 true s wf hs hsp = grind
+
+-- Universal Apple AAPCS64 16-byte stack alignment preservation theorem (total `step_insn`).
+pub preserves_sp_aligned : (i : Insn) (s : State)
+    → InsnWf i
+    → sp_safe i ≡ true
+    → SpAligned16 s
+    → SpAligned16 (step_insn i s)
+unfolding step_insn
+preserves_sp_aligned (Insn.Movz rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.Movk rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.AddImm rd rn imm12 shift12) s wf hs hsp =
+    add_imm_sp_aligned rd rn imm12 shift12 s wf hs hsp
+preserves_sp_aligned (Insn.SubImm rd rn imm12 shift12) s wf hs hsp =
+    sub_imm_sp_aligned rd rn imm12 shift12 s wf hs hsp
+preserves_sp_aligned (Insn.AddReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.SubReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.SubsReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.Mul rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.AndReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.OrrReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.EorReg rd _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.Ldr64 rt _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rt _) hsp
+preserves_sp_aligned (Insn.Str64 _ _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Ldrb rt _ _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rt _) hsp
+preserves_sp_aligned (Insn.Strb _ _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Stp64 _ _ _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Ldp64 rt1 rt2 _ _) s wf hs hsp =
+    rw (write_gpr_preserves_sp (write_gpr s.regs rt1 _) rt2 _, write_gpr_preserves_sp s.regs rt1 _)
+      hsp
+preserves_sp_aligned (Insn.Adrp rd _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs rd _) hsp
+preserves_sp_aligned (Insn.B _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.BCond _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Cbz _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Cbnz _ _) s wf hs hsp = hsp
+preserves_sp_aligned (Insn.Bl _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs 30 _) hsp
+preserves_sp_aligned (Insn.Blr _) s wf hs hsp = rw (write_gpr_preserves_sp s.regs 30 _) hsp
+preserves_sp_aligned Insn.Ret s wf hs hsp = hsp
+preserves_sp_aligned Insn.Nop s wf hs hsp = hsp
+
+-- Relational form: given `step_insn i s ≡ s'`.
+pub preserves_sp_aligned_eq : (i : Insn) (s s' : State)
+    → InsnWf i
+    → sp_safe i ≡ true
+    → SpAligned16 s
+    → step_insn i s ≡ s'
+    → SpAligned16 s'
+preserves_sp_aligned_eq i s s' wf hs hsp eq = rw (← eq) (preserves_sp_aligned i s wf hs hsp)
+
+-- Lifted fetch-decode-execute (`step`) forms.
+pub step_preserves_x18 : (i : Insn) (s s' : State)
+    → decode (read_u32 s.mem s.regs.pc) ≡ some i
+    → InsnWf i
+    → uses_x18 i ≡ false
+    → step s ≡ some s'
+    → s'.regs.gpr 18 ≡ s.regs.gpr 18
+unfolding step
+step_preserves_x18 i s s' hdec wf hx hstep =
+    let hstep' : some (step_insn i s) ≡ some s' = sym (ap (map λ j. step_insn j s) hdec) ∙ hstep in
+    preserves_x18_eq i s s' wf hx (some_inj.0 hstep')
+
+pub step_preserves_sp_aligned : (i : Insn) (s s' : State)
+    → decode (read_u32 s.mem s.regs.pc) ≡ some i
+    → InsnWf i
+    → sp_safe i ≡ true
+    → SpAligned16 s
+    → step s ≡ some s'
+    → SpAligned16 s'
+unfolding step
+step_preserves_sp_aligned i s s' hdec wf hs hsp hstep =
+    let hstep' : some (step_insn i s) ≡ some s' = sym (ap (map λ j. step_insn j s) hdec) ∙ hstep in
+    preserves_sp_aligned_eq i s s' wf hs hsp (some_inj.0 hstep')

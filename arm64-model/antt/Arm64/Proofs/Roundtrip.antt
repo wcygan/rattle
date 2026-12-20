@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal encode/decode roundtrip proofs for all 26 core Stage-0 AArch64 instructions.
+from Arm64.Base use bits, slice, u32
+from Arm64.Decode use decode
+from Arm64.Encode use encode
+from Arm64.Insn use Insn, InsnWf
+from Arm64.State use Cond, cond_code, cond_of_nat
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- Condition-code encoding roundtrip and 4-bit range bound.
+pub cond_of_nat_code : (c : Cond) → cond_of_nat (cond_code c) ≡ some c
+unfolding cond_code cond_of_nat
+cond_of_nat_code Cond.EQ = refl
+cond_of_nat_code Cond.NE = refl
+cond_of_nat_code Cond.CS = refl
+cond_of_nat_code Cond.CC = refl
+cond_of_nat_code Cond.MI = refl
+cond_of_nat_code Cond.PL = refl
+cond_of_nat_code Cond.VS = refl
+cond_of_nat_code Cond.VC = refl
+cond_of_nat_code Cond.HI = refl
+cond_of_nat_code Cond.LS = refl
+cond_of_nat_code Cond.GE = refl
+cond_of_nat_code Cond.LT = refl
+cond_of_nat_code Cond.GT = refl
+cond_of_nat_code Cond.LE = refl
+cond_of_nat_code Cond.AL = refl
+
+pub cond_code_lt : (c : Cond) → cond_code c < 16
+unfolding cond_code
+cond_code_lt Cond.EQ = omega
+cond_code_lt Cond.NE = omega
+cond_code_lt Cond.CS = omega
+cond_code_lt Cond.CC = omega
+cond_code_lt Cond.MI = omega
+cond_code_lt Cond.PL = omega
+cond_code_lt Cond.VS = omega
+cond_code_lt Cond.VC = omega
+cond_code_lt Cond.HI = omega
+cond_code_lt Cond.LS = omega
+cond_code_lt Cond.GE = omega
+cond_code_lt Cond.LT = omega
+cond_code_lt Cond.GT = omega
+cond_code_lt Cond.LE = omega
+cond_code_lt Cond.AL = omega
+
+-- Per-constructor roundtrip lemmas (all 26 instructions).
+pub decode_encode_movz : (rd imm16 hw : ℕ)
+    → InsnWf (Insn.Movz rd imm16 hw)
+    → decode (encode (Insn.Movz rd imm16 hw)) ≡ some (Insn.Movz rd imm16 hw)
+unfolding decode encode bits slice u32
+decode_encode_movz rd imm16 hw wf = grind
+
+pub decode_encode_movk : (rd imm16 hw : ℕ)
+    → InsnWf (Insn.Movk rd imm16 hw)
+    → decode (encode (Insn.Movk rd imm16 hw)) ≡ some (Insn.Movk rd imm16 hw)
+unfolding decode encode bits slice u32
+decode_encode_movk rd imm16 hw wf = grind
+
+pub decode_encode_add_imm : (rd rn imm12 : ℕ) (shift12 : Bool)
+    → InsnWf (Insn.AddImm rd rn imm12 shift12)
+    → decode (encode (Insn.AddImm rd rn imm12 shift12)) ≡ some (Insn.AddImm rd rn imm12 shift12)
+unfolding decode encode bits slice u32
+decode_encode_add_imm rd rn imm12 false wf = grind
+decode_encode_add_imm rd rn imm12 true wf = grind
+
+pub decode_encode_sub_imm : (rd rn imm12 : ℕ) (shift12 : Bool)
+    → InsnWf (Insn.SubImm rd rn imm12 shift12)
+    → decode (encode (Insn.SubImm rd rn imm12 shift12)) ≡ some (Insn.SubImm rd rn imm12 shift12)
+unfolding decode encode bits slice u32
+decode_encode_sub_imm rd rn imm12 false wf = grind
+decode_encode_sub_imm rd rn imm12 true wf = grind
+
+pub decode_encode_add_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.AddReg rd rn rm)
+    → decode (encode (Insn.AddReg rd rn rm)) ≡ some (Insn.AddReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_add_reg rd rn rm wf = grind
+
+pub decode_encode_sub_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.SubReg rd rn rm)
+    → decode (encode (Insn.SubReg rd rn rm)) ≡ some (Insn.SubReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_sub_reg rd rn rm wf = grind
+
+pub decode_encode_subs_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.SubsReg rd rn rm)
+    → decode (encode (Insn.SubsReg rd rn rm)) ≡ some (Insn.SubsReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_subs_reg rd rn rm wf = grind
+
+pub decode_encode_mul : (rd rn rm : ℕ)
+    → InsnWf (Insn.Mul rd rn rm)
+    → decode (encode (Insn.Mul rd rn rm)) ≡ some (Insn.Mul rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_mul rd rn rm wf = grind
+
+pub decode_encode_and_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.AndReg rd rn rm)
+    → decode (encode (Insn.AndReg rd rn rm)) ≡ some (Insn.AndReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_and_reg rd rn rm wf = grind
+
+pub decode_encode_orr_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.OrrReg rd rn rm)
+    → decode (encode (Insn.OrrReg rd rn rm)) ≡ some (Insn.OrrReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_orr_reg rd rn rm wf = grind
+
+pub decode_encode_eor_reg : (rd rn rm : ℕ)
+    → InsnWf (Insn.EorReg rd rn rm)
+    → decode (encode (Insn.EorReg rd rn rm)) ≡ some (Insn.EorReg rd rn rm)
+unfolding decode encode bits slice u32
+decode_encode_eor_reg rd rn rm wf = grind
+
+pub decode_encode_ldr64 : (rt rn imm12 : ℕ)
+    → InsnWf (Insn.Ldr64 rt rn imm12)
+    → decode (encode (Insn.Ldr64 rt rn imm12)) ≡ some (Insn.Ldr64 rt rn imm12)
+unfolding decode encode bits slice u32
+decode_encode_ldr64 rt rn imm12 wf = grind
+
+pub decode_encode_str64 : (rt rn imm12 : ℕ)
+    → InsnWf (Insn.Str64 rt rn imm12)
+    → decode (encode (Insn.Str64 rt rn imm12)) ≡ some (Insn.Str64 rt rn imm12)
+unfolding decode encode bits slice u32
+decode_encode_str64 rt rn imm12 wf = grind
+
+pub decode_encode_ldrb : (rt rn imm12 : ℕ)
+    → InsnWf (Insn.Ldrb rt rn imm12)
+    → decode (encode (Insn.Ldrb rt rn imm12)) ≡ some (Insn.Ldrb rt rn imm12)
+unfolding decode encode bits slice u32
+decode_encode_ldrb rt rn imm12 wf = grind
+
+pub decode_encode_strb : (rt rn imm12 : ℕ)
+    → InsnWf (Insn.Strb rt rn imm12)
+    → decode (encode (Insn.Strb rt rn imm12)) ≡ some (Insn.Strb rt rn imm12)
+unfolding decode encode bits slice u32
+decode_encode_strb rt rn imm12 wf = grind
+
+pub decode_encode_stp64 : (rt1 rt2 rn imm7 : ℕ)
+    → InsnWf (Insn.Stp64 rt1 rt2 rn imm7)
+    → decode (encode (Insn.Stp64 rt1 rt2 rn imm7)) ≡ some (Insn.Stp64 rt1 rt2 rn imm7)
+unfolding decode encode bits slice u32
+decode_encode_stp64 rt1 rt2 rn imm7 wf = grind
+
+pub decode_encode_ldp64 : (rt1 rt2 rn imm7 : ℕ)
+    → InsnWf (Insn.Ldp64 rt1 rt2 rn imm7)
+    → decode (encode (Insn.Ldp64 rt1 rt2 rn imm7)) ≡ some (Insn.Ldp64 rt1 rt2 rn imm7)
+unfolding decode encode bits slice u32
+decode_encode_ldp64 rt1 rt2 rn imm7 wf = grind
+
+pub decode_encode_adrp : (rd imm21 : ℕ)
+    → InsnWf (Insn.Adrp rd imm21)
+    → decode (encode (Insn.Adrp rd imm21)) ≡ some (Insn.Adrp rd imm21)
+unfolding decode encode bits slice u32
+decode_encode_adrp rd imm21 wf = grind
+
+pub decode_encode_b :
+    (imm26 : ℕ) → InsnWf (Insn.B imm26) → decode (encode (Insn.B imm26)) ≡ some (Insn.B imm26)
+unfolding decode encode bits slice u32
+decode_encode_b imm26 wf = grind
+
+pub decode_encode_bcond : (c : Cond) (imm19 : ℕ)
+    → InsnWf (Insn.BCond c imm19)
+    → decode (encode (Insn.BCond c imm19)) ≡ some (Insn.BCond c imm19)
+unfolding decode encode bits slice u32
+decode_encode_bcond c imm19 wf = grind (cond_code_lt c, cond_of_nat_code c)
+
+pub decode_encode_cbz : (rt imm19 : ℕ)
+    → InsnWf (Insn.Cbz rt imm19)
+    → decode (encode (Insn.Cbz rt imm19)) ≡ some (Insn.Cbz rt imm19)
+unfolding decode encode bits slice u32
+decode_encode_cbz rt imm19 wf = grind
+
+pub decode_encode_cbnz : (rt imm19 : ℕ)
+    → InsnWf (Insn.Cbnz rt imm19)
+    → decode (encode (Insn.Cbnz rt imm19)) ≡ some (Insn.Cbnz rt imm19)
+unfolding decode encode bits slice u32
+decode_encode_cbnz rt imm19 wf = grind
+
+pub decode_encode_bl :
+    (imm26 : ℕ) → InsnWf (Insn.Bl imm26) → decode (encode (Insn.Bl imm26)) ≡ some (Insn.Bl imm26)
+unfolding decode encode bits slice u32
+decode_encode_bl imm26 wf = grind
+
+pub decode_encode_blr :
+    (rn : ℕ) → InsnWf (Insn.Blr rn) → decode (encode (Insn.Blr rn)) ≡ some (Insn.Blr rn)
+unfolding decode encode bits slice u32
+decode_encode_blr rn wf = grind
+
+pub decode_encode_ret : decode (encode Insn.Ret) ≡ some Insn.Ret
+unfolding decode encode u32
+decode_encode_ret = refl
+
+pub decode_encode_nop : decode (encode Insn.Nop) ≡ some Insn.Nop
+unfolding decode encode u32
+decode_encode_nop = refl
+
+-- Universal encode/decode roundtrip theorem over all 26 core instructions.
+pub decode_encode : (i : Insn) → InsnWf i → decode (encode i) ≡ some i
+decode_encode (Insn.Movz rd imm16 hw) wf = decode_encode_movz rd imm16 hw wf
+decode_encode (Insn.Movk rd imm16 hw) wf = decode_encode_movk rd imm16 hw wf
+decode_encode (Insn.AddImm rd rn imm12 shift12) wf = decode_encode_add_imm rd rn imm12 shift12 wf
+decode_encode (Insn.SubImm rd rn imm12 shift12) wf = decode_encode_sub_imm rd rn imm12 shift12 wf
+decode_encode (Insn.AddReg rd rn rm) wf = decode_encode_add_reg rd rn rm wf
+decode_encode (Insn.SubReg rd rn rm) wf = decode_encode_sub_reg rd rn rm wf
+decode_encode (Insn.SubsReg rd rn rm) wf = decode_encode_subs_reg rd rn rm wf
+decode_encode (Insn.Mul rd rn rm) wf = decode_encode_mul rd rn rm wf
+decode_encode (Insn.AndReg rd rn rm) wf = decode_encode_and_reg rd rn rm wf
+decode_encode (Insn.OrrReg rd rn rm) wf = decode_encode_orr_reg rd rn rm wf
+decode_encode (Insn.EorReg rd rn rm) wf = decode_encode_eor_reg rd rn rm wf
+decode_encode (Insn.Ldr64 rt rn imm12) wf = decode_encode_ldr64 rt rn imm12 wf
+decode_encode (Insn.Str64 rt rn imm12) wf = decode_encode_str64 rt rn imm12 wf
+decode_encode (Insn.Ldrb rt rn imm12) wf = decode_encode_ldrb rt rn imm12 wf
+decode_encode (Insn.Strb rt rn imm12) wf = decode_encode_strb rt rn imm12 wf
+decode_encode (Insn.Stp64 rt1 rt2 rn imm7) wf = decode_encode_stp64 rt1 rt2 rn imm7 wf
+decode_encode (Insn.Ldp64 rt1 rt2 rn imm7) wf = decode_encode_ldp64 rt1 rt2 rn imm7 wf
+decode_encode (Insn.Adrp rd imm21) wf = decode_encode_adrp rd imm21 wf
+decode_encode (Insn.B imm26) wf = decode_encode_b imm26 wf
+decode_encode (Insn.BCond c imm19) wf = decode_encode_bcond c imm19 wf
+decode_encode (Insn.Cbz rt imm19) wf = decode_encode_cbz rt imm19 wf
+decode_encode (Insn.Cbnz rt imm19) wf = decode_encode_cbnz rt imm19 wf
+decode_encode (Insn.Bl imm26) wf = decode_encode_bl imm26 wf
+decode_encode (Insn.Blr rn) wf = decode_encode_blr rn wf
+decode_encode Insn.Ret _ = decode_encode_ret
+decode_encode Insn.Nop _ = decode_encode_nop
