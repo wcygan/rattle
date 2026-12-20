@@ -7,11 +7,14 @@
 # Verifies:
 #   1. Valid ad-hoc/Apple code signature (`codesign -v`).
 #   2. Zero Apple-reserved `x18`/`w18` register references in disassembly (`objdump -d`).
-#   3. The 34-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases).
+#   3. The 35-case self-hosted `rattle-darwin check` probe matrix (positive & negative cases),
+#      plus an optional `darwin_kv` stdlib check when `rattle/build/darwin-lib/std.rti` exists.
 #
 # Environment variables (no hostnames or machine paths are hardcoded):
 #   RATTLE_DARWIN_BIN   Path to `rattle-darwin` executable
 #                       (default: <repo>/rattle/build/rattle-darwin)
+#   DARWIN_LIB_DIR      Path to prebuilt `darwin-lib/` interfaces (`*.rti`/`*.rtc`)
+#                       (default: <repo>/rattle/build/darwin-lib)
 #   SMOKE_WORKDIR       Optional scratch directory (defaults to a fresh mktemp dir,
 #                       cleaned up on exit unless KEEP_SMOKE_WORKDIR=1)
 #   KEEP_SMOKE_WORKDIR  Set to 1 to retain generated `.rt` probes and logs
@@ -22,6 +25,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_rattle_dir="$(cd "${script_dir}/.." && pwd)"
 RATTLE_DARWIN_BIN="${RATTLE_DARWIN_BIN:-${repo_rattle_dir}/build/rattle-darwin}"
+DARWIN_LIB_DIR="${DARWIN_LIB_DIR:-${repo_rattle_dir}/build/darwin-lib}"
 SMOKE_TIMEOUT_SECS="${SMOKE_TIMEOUT_SECS:-5}"
 
 if [[ ! -x "${RATTLE_DARWIN_BIN}" ]]; then
@@ -112,7 +116,7 @@ else
   failures=$((failures + 1))
 fi
 
-# 3. Generate the 34-case self-hosted probe matrix
+# 3. Generate the 35-case self-hosted probe matrix
 run_probe() {
   local name="$1"
   local expect_rc="$2"
@@ -145,7 +149,7 @@ run_probe() {
   passed=$((passed + 1))
 }
 
-echo "==> Running 34-case self-hosted probe matrix"
+echo "==> Running 35-case self-hosted probe matrix"
 
 run_probe "one" 0 "" \
 'fn main() {}'
@@ -276,6 +280,36 @@ run_probe "match_line" 1 "Borrows(NotConsumed" \
 
 run_probe "rec_const_fn" 0 "" \
 'const fn fact(n: u64) -> u64 { if n <= 1 { 1 } else { n * fact(n - 1) } } const F5: u64 = fact(5);'
+
+run_probe "double_ref_liveness" 0 "" \
+'fn take_ref(x: &&i32) -> bool { true } fn main() { let v: i32 = 1; let a = &v; let b = take_ref(&(&v)); let _ = (a, b); }'
+
+# 4. Optional `darwin_kv` stdlib check probe (runs only when darwin-lib/std.rti exists)
+darwin_kv_src="${repo_rattle_dir}/examples/darwin_kv/src/main.rt"
+if [[ -f "${DARWIN_LIB_DIR}/std.rti" && -f "${darwin_kv_src}" ]]; then
+  echo "==> Running optional darwin_kv stdlib check probe"
+  kv_args=()
+  for p in "${DARWIN_LIB_DIR}"/*.rti; do
+    [[ -f "${p}" ]] && kv_args+=(--interface "${p}")
+  done
+  for p in "${DARWIN_LIB_DIR}"/*.rtc; do
+    [[ -f "${p}" ]] && kv_args+=(--codegen-interface "${p}")
+  done
+  kv_log="${SMOKE_WORKDIR}/darwin_kv_check.log"
+  kv_rc=0
+  run_with_timeout "$((SMOKE_TIMEOUT_SECS * 4))" \
+    "${RATTLE_DARWIN_BIN}" check "${darwin_kv_src}" "${kv_args[@]}" >"${kv_log}" 2>&1 || kv_rc=$?
+  if [[ "${kv_rc}" -eq 0 ]]; then
+    echo "  [PASS] darwin_kv_check (rc=0)"
+    passed=$((passed + 1))
+  else
+    echo "  [FAIL] darwin_kv_check (expected rc=0, got rc=${kv_rc})"
+    sed 's/^/         /' "${kv_log}" | head -n 5
+    failures=$((failures + 1))
+  fi
+else
+  echo "==> Skipping optional darwin_kv check probe (${DARWIN_LIB_DIR}/std.rti not present)"
+fi
 
 t_end="$(date +%s)"
 elapsed="$((t_end - t_start))"
