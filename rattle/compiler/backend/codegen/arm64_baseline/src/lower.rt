@@ -9421,7 +9421,7 @@ fn lower_assign<'a>(
                         emit_lea_sp(asm, Reg::X10, src_off)?;
                         return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, sz, pending_relocs);
                     }
-                    if sz == 16 && !frame_state.promoted.contains_key(&local) {
+                    if sz > 8 && sz <= 16 && !frame_state.promoted.contains_key(&local) {
                         emit_load_slot_word(asm, Reg::X9, src_local, 0, frame_state)?;
                         emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
                         if !frame_state.promoted.contains_key(&src_local) {
@@ -9909,7 +9909,7 @@ fn lower_assign<'a>(
                     }
                 }
                 let dst_sz = layout::ty_size(dst_ty, terms, registry);
-                if dst_sz > 16 {
+                if dst_sz > 8 && dst_sz != 16 {
                     let dst_off = frame_state.slot_offset(local);
                     emit_lea_sp(asm, Reg::X9, dst_off)?;
                     emit_lea_sp(asm, Reg::X10, total_off)?;
@@ -10487,7 +10487,7 @@ fn lower_assign<'a>(
                         emit_lea_sp(asm, Reg::X10, src_off)?;
                         return emit_copy_bytes_inline(asm, Reg::X9, Reg::X10, sz, pending_relocs);
                     }
-                    if sz == 16 {
+                    if sz > 8 && sz <= 16 {
                         emit_load_slot_word(asm, Reg::X9, src_local, 0, frame_state)?;
                         emit_store_slot_word(asm, Reg::X9, local, 0, frame_state)?;
                         emit_load_slot_word(asm, Reg::X9, src_local, 8, frame_state)?;
