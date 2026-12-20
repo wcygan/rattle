@@ -5068,12 +5068,361 @@ fn scan_body_calls(body: Body<'_>, out: &mut Vec<ItemId>) {
     }
 }
 
+fn touch_local(
+    local: u32,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    if let Some((first, last)) = intervals.get(&local).copied() {
+        let nf = if pos < first { pos } else { first };
+        let nl = if pos > last { pos } else { last };
+        intervals.insert(local, (nf, nl));
+    } else {
+        intervals.insert(local, (pos, pos));
+    }
+    let depth = loop_touched.len();
+    if depth > 0 {
+        loop_touched[depth - 1].insert(local);
+    }
+}
+
+fn touch_operand(
+    op: Operand,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    if let Operand::Copy(l) = op {
+        touch_local(l, pos, intervals, loop_touched);
+    }
+}
+
+fn touch_generic_arg(
+    garg: GenericArg,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    match garg {
+        GenericArg::Known(_) => {}
+        GenericArg::FromTable(op) | GenericArg::TablePart(op, _) => {
+            touch_operand(op, pos, intervals, loop_touched);
+        }
+    }
+}
+
+fn touch_place(
+    place: &Place<'_>,
+    pos: u32,
+    is_addr_taken: bool,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    pinned: &mut HashSet<u32>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    if is_addr_taken {
+        if let Operand::Copy(l) = place.pointer {
+            pinned.insert(l);
+        }
+    }
+    touch_operand(place.pointer, pos, intervals, loop_touched);
+    for proj in place.projections.clone() {
+        match proj {
+            Projection::Element(op) | Projection::Further(op) => {
+                touch_operand(op, pos, intervals, loop_touched);
+            }
+            Projection::Field(_, _) | Projection::Unaligned => {}
+        }
+    }
+}
+
+fn touch_mask(
+    mask: mir::Mask,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    match mask {
+        mir::Mask::TrueLanes(op)
+        | mir::Mask::TopBits(op)
+        | mir::Mask::SetBits(op)
+        | mir::Mask::FirstLanes(op) => {
+            touch_operand(op, pos, intervals, loop_touched);
+        }
+    }
+}
+
+fn touch_func_ref(
+    func_ref: &FunctionRef<'_>,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    match func_ref {
+        FunctionRef::Function(_, gargs) => {
+            for g in gargs.clone() {
+                touch_generic_arg(g, pos, intervals, loop_touched);
+            }
+        }
+        FunctionRef::Method(wit, _, _, gargs) => {
+            touch_generic_arg(*wit, pos, intervals, loop_touched);
+            for g in gargs.clone() {
+                touch_generic_arg(g, pos, intervals, loop_touched);
+            }
+        }
+        FunctionRef::Indirect(op) | FunctionRef::IndirectC(op) => {
+            touch_operand(*op, pos, intervals, loop_touched);
+        }
+    }
+}
+
+fn touch_rvalue(
+    rvalue: &Rvalue<'_>,
+    pos: u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    pinned: &mut HashSet<u32>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    match rvalue {
+        Rvalue::Operand(op)
+        | Rvalue::Unary(_, _, op)
+        | Rvalue::Cast(_, _, op)
+        | Rvalue::TruncatingCast(_, _, op)
+        | Rvalue::SaturatingCast(_, _, op)
+        | Rvalue::BitCast(_, _, op)
+        | Rvalue::RoundingCast(_, _, _, op)
+        | Rvalue::ChooseBits(_, op)
+        | Rvalue::Extract(op, _, _)
+        | Rvalue::VariantOf(op) => {
+            touch_operand(*op, pos, intervals, loop_touched);
+        }
+        Rvalue::Binary(_, _, lhs, rhs) => {
+            touch_operand(*lhs, pos, intervals, loop_touched);
+            touch_operand(*rhs, pos, intervals, loop_touched);
+        }
+        Rvalue::MulAdd(_, _, a, b, c) => {
+            touch_operand(*a, pos, intervals, loop_touched);
+            touch_operand(*b, pos, intervals, loop_touched);
+            touch_operand(*c, pos, intervals, loop_touched);
+        }
+        Rvalue::Construct(_, _, fields) => {
+            for fop in fields.clone() {
+                touch_operand(fop, pos, intervals, loop_touched);
+            }
+        }
+        Rvalue::Load(place) => {
+            touch_place(place, pos, false, intervals, pinned, loop_touched);
+        }
+        Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
+            touch_place(place, pos, true, intervals, pinned, loop_touched);
+        }
+        Rvalue::SizeFrom(g) | Rvalue::AlignFrom(g) => {
+            touch_generic_arg(*g, pos, intervals, loop_touched);
+        }
+        Rvalue::IsSame(a, b) => {
+            touch_generic_arg(*a, pos, intervals, loop_touched);
+            touch_generic_arg(*b, pos, intervals, loop_touched);
+        }
+        Rvalue::FunctionPointer(fref) => {
+            touch_func_ref(fref, pos, intervals, loop_touched);
+        }
+        Rvalue::Intrinsic(_, args) => {
+            for aop in args.clone() {
+                touch_operand(aop, pos, intervals, loop_touched);
+            }
+        }
+        Rvalue::SizeOf(_)
+        | Rvalue::AlignOf(_)
+        | Rvalue::ConstValue(_)
+        | Rvalue::CFunctionPointer(_)
+        | Rvalue::TablePointer(_)
+        | Rvalue::StaticPointer(_)
+        | Rvalue::ThreadLocalPointer(_) => {}
+    }
+}
+
+fn scan_local_intervals(
+    body: Body<'_>,
+    pos: &mut u32,
+    intervals: &mut HashMap<u32, (u32, u32)>,
+    pinned: &mut HashSet<u32>,
+    loop_touched: &mut Vec<HashSet<u32>>,
+) {
+    for stmt in body {
+        let cur = *pos;
+        *pos = cur.wrapping_add(1);
+        match stmt {
+            Statement::Assign(local, rvalue) => {
+                touch_local(local, cur, intervals, loop_touched);
+                touch_rvalue(&rvalue, cur, intervals, pinned, loop_touched);
+            }
+            Statement::Store(place, src_op) => {
+                touch_place(&place, cur, false, intervals, pinned, loop_touched);
+                touch_operand(src_op, cur, intervals, loop_touched);
+            }
+            Statement::Vector(local, vec_op) => {
+                touch_local(local, cur, intervals, loop_touched);
+                match vec_op {
+                    VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
+                        touch_rvalue(&inner, cur, intervals, pinned, loop_touched);
+                    }
+                    VectorOp::LaneIndices => {}
+                    VectorOp::Select(mask, a, b) => {
+                        touch_mask(mask, cur, intervals, loop_touched);
+                        touch_operand(a, cur, intervals, loop_touched);
+                        touch_operand(b, cur, intervals, loop_touched);
+                    }
+                    VectorOp::Fold(_, a, b)
+                    | VectorOp::GetLane(a, b)
+                    | VectorOp::Shuffle(a, b, _)
+                    | VectorOp::Swizzle(_, a, b)
+                    | VectorOp::Sha256Rounds(a, b) => {
+                        touch_operand(a, cur, intervals, loop_touched);
+                        touch_operand(b, cur, intervals, loop_touched);
+                    }
+                    VectorOp::SetLane(a, b, c) | VectorOp::ShuffleBy(a, b, c) => {
+                        touch_operand(a, cur, intervals, loop_touched);
+                        touch_operand(b, cur, intervals, loop_touched);
+                        touch_operand(c, cur, intervals, loop_touched);
+                    }
+                    VectorOp::ToBools(mask) => {
+                        touch_mask(mask, cur, intervals, loop_touched);
+                    }
+                    VectorOp::ToBitmask(a)
+                    | VectorOp::FromArray(a)
+                    | VectorOp::ToArray(a)
+                    | VectorOp::Reinterpret(a)
+                    | VectorOp::Sha256Schedule(a) => {
+                        touch_operand(a, cur, intervals, loop_touched);
+                    }
+                    VectorOp::MaskedLoad(mask, a, b)
+                    | VectorOp::Gather(mask, a, b)
+                    | VectorOp::MaskedStore(mask, a, b)
+                    | VectorOp::Scatter(mask, a, b) => {
+                        touch_mask(mask, cur, intervals, loop_touched);
+                        touch_operand(a, cur, intervals, loop_touched);
+                        touch_operand(b, cur, intervals, loop_touched);
+                    }
+                }
+            }
+            Statement::Bulk(local, _, args) => {
+                touch_local(local, cur, intervals, loop_touched);
+                for aop in args {
+                    touch_operand(aop, cur, intervals, loop_touched);
+                }
+            }
+            Statement::Call(local, func_ref, args) => {
+                touch_local(local, cur, intervals, loop_touched);
+                touch_func_ref(&func_ref, cur, intervals, loop_touched);
+                for aop in args {
+                    touch_operand(aop, cur, intervals, loop_touched);
+                }
+            }
+            Statement::ReadConstant(local, garg, _, _) => {
+                touch_local(local, cur, intervals, loop_touched);
+                touch_generic_arg(garg, cur, intervals, loop_touched);
+            }
+            Statement::WithStorage(ptr_local, _, inner) => {
+                touch_local(ptr_local, cur, intervals, loop_touched);
+                scan_local_intervals(inner, pos, intervals, pinned, loop_touched);
+            }
+            Statement::WithWitness(wit_op, _, _, _, inner) => {
+                touch_operand(wit_op, cur, intervals, loop_touched);
+                scan_local_intervals(inner, pos, intervals, pinned, loop_touched);
+            }
+            Statement::Cond(cond_op, then_b, else_b) => {
+                touch_operand(cond_op, cur, intervals, loop_touched);
+                scan_local_intervals(then_b, pos, intervals, pinned, loop_touched);
+                scan_local_intervals(else_b, pos, intervals, pinned, loop_touched);
+            }
+            Statement::Switch(disc, arms, default_b) => {
+                touch_operand(disc, cur, intervals, loop_touched);
+                for arm in arms {
+                    scan_local_intervals(arm.body, pos, intervals, pinned, loop_touched);
+                }
+                scan_local_intervals(default_b, pos, intervals, pinned, loop_touched);
+            }
+            Statement::Block(inner) => {
+                scan_local_intervals(inner, pos, intervals, pinned, loop_touched);
+            }
+            Statement::Loop(inner) => {
+                let loop_start = cur;
+                loop_touched.push(HashSet::new());
+                scan_local_intervals(inner, pos, intervals, pinned, loop_touched);
+                let loop_end = *pos;
+                let touched = match loop_touched.pop() {
+                    Some(t) => t,
+                    None => HashSet::new(),
+                };
+                let parent_depth = loop_touched.len();
+                for l in touched {
+                    if let Some((first, last)) = intervals.get(&l).copied() {
+                        let nf = if loop_start < first { loop_start } else { first };
+                        let nl = if loop_end > last { loop_end } else { last };
+                        intervals.insert(l, (nf, nl));
+                    }
+                    if parent_depth > 0 {
+                        loop_touched[parent_depth - 1].insert(l);
+                    }
+                }
+            }
+            Statement::Return(op) => {
+                touch_operand(op, cur, intervals, loop_touched);
+            }
+            Statement::Exit(_)
+            | Statement::Label(_)
+            | Statement::Abort(_)
+            | Statement::Unreachable => {}
+        }
+    }
+}
+
+fn find_free_slot_offset(
+    placed_sorted: &[(u32, u32, u32, u32)],
+    size: u32,
+    first_pos: u32,
+    last_pos: u32,
+) -> u32 {
+    let mut candidate = 0u32;
+    let mut i = 0usize;
+    while i < placed_sorted.len() {
+        let (p_off, p_end, p_first, p_last) = placed_sorted[i];
+        let life_overlaps = !(p_last < first_pos || last_pos < p_first);
+        if life_overlaps {
+            if candidate.wrapping_add(size) <= p_off {
+                return candidate;
+            }
+            let next = layout::align_up_u32(p_end, 16);
+            if next > candidate {
+                candidate = next;
+            }
+        }
+        i += 1;
+    }
+    candidate
+}
+
+fn insert_placed_sorted(
+    placed_sorted: &mut Vec<(u32, u32, u32, u32)>,
+    entry: (u32, u32, u32, u32),
+) {
+    placed_sorted.push(entry);
+    let mut idx = placed_sorted.len() - 1;
+    while idx > 0 && placed_sorted[idx - 1].0 > entry.0 {
+        let prev = placed_sorted[idx - 1];
+        placed_sorted[idx] = prev;
+        idx -= 1;
+    }
+    placed_sorted[idx] = entry;
+}
+
 fn scan_with_storage(
     body: Body<'_>,
     terms: &[Term<'_>],
     registry: &TypeRegistry,
     generic_param_count: u32,
     cursor: &mut u32,
+    max_cursor: &mut u32,
     offsets: &mut HashMap<u32, u32>,
 ) -> Result<(), String> {
     for stmt in body {
@@ -5090,24 +5439,84 @@ fn scan_with_storage(
                     }
                 };
                 let alloc = layout::align_up_u32(sz.max(1), 16);
-                offsets.insert(ptr_local, *cursor);
-                *cursor += alloc;
-                scan_with_storage(inner, terms, registry, generic_param_count, cursor, offsets)?;
+                let saved = *cursor;
+                offsets.insert(ptr_local, saved);
+                *cursor = saved + alloc;
+                if *cursor > *max_cursor {
+                    *max_cursor = *cursor;
+                }
+                scan_with_storage(
+                    inner,
+                    terms,
+                    registry,
+                    generic_param_count,
+                    cursor,
+                    max_cursor,
+                    offsets,
+                )?;
+                *cursor = saved;
             }
             Statement::Block(inner)
             | Statement::Loop(inner)
             | Statement::WithWitness(_, _, _, _, inner) => {
-                scan_with_storage(inner, terms, registry, generic_param_count, cursor, offsets)?;
+                scan_with_storage(
+                    inner,
+                    terms,
+                    registry,
+                    generic_param_count,
+                    cursor,
+                    max_cursor,
+                    offsets,
+                )?;
             }
             Statement::Cond(_, then_b, else_b) => {
-                scan_with_storage(then_b, terms, registry, generic_param_count, cursor, offsets)?;
-                scan_with_storage(else_b, terms, registry, generic_param_count, cursor, offsets)?;
+                let saved = *cursor;
+                scan_with_storage(
+                    then_b,
+                    terms,
+                    registry,
+                    generic_param_count,
+                    cursor,
+                    max_cursor,
+                    offsets,
+                )?;
+                *cursor = saved;
+                scan_with_storage(
+                    else_b,
+                    terms,
+                    registry,
+                    generic_param_count,
+                    cursor,
+                    max_cursor,
+                    offsets,
+                )?;
+                *cursor = saved;
             }
             Statement::Switch(_, arms, default_b) => {
+                let saved = *cursor;
                 for arm in arms {
-                    scan_with_storage(arm.body, terms, registry, generic_param_count, cursor, offsets)?;
+                    *cursor = saved;
+                    scan_with_storage(
+                        arm.body,
+                        terms,
+                        registry,
+                        generic_param_count,
+                        cursor,
+                        max_cursor,
+                        offsets,
+                    )?;
                 }
-                scan_with_storage(default_b, terms, registry, generic_param_count, cursor, offsets)?;
+                *cursor = saved;
+                scan_with_storage(
+                    default_b,
+                    terms,
+                    registry,
+                    generic_param_count,
+                    cursor,
+                    max_cursor,
+                    offsets,
+                )?;
+                *cursor = saved;
             }
             _ => {}
         }
@@ -5477,25 +5886,8 @@ fn lower_function(
         l_idx += 1;
     }
 
-    let mut v_idx = 0usize;
-    while v_idx < vars.len() {
-        let local = (param_count + v_idx) as u32;
-        let ty = vars[v_idx];
-        let sz = if ty_is_open_param(ty, f.generics.parameter_count, &terms, registry) {
-            OPEN_TERM_SLOT_SIZE
-        } else {
-            layout::ty_size(ty, &terms, registry).max(16)
-        };
-        let slot_bytes = layout::align_up_u32(sz, 16);
-        local_offsets.insert(local, frame_cursor);
-        local_tys.insert(local, ty);
-        local_sizes.insert(local, slot_bytes);
-        frame_cursor += slot_bytes;
-        v_idx += 1;
-    }
-
-    // Reserve hidden return buffer pointer slot (`x8`) if returning a large aggregate (>16 bytes)
-    // or an open generic type parameter `Ty::Term(t)`.
+    // Reserve hidden return buffer pointer slot (`x8`) and generic site/witness table slot (`x17`)
+    // immediately after parameters so they are isolated from any dynamic local writes below.
     let ret_size = layout::ty_size(f.result, &terms, registry);
     let sret_ptr_off = if ret_size > 16
         || ty_is_open_param(f.result, f.generics.parameter_count, &terms, registry)
@@ -5507,7 +5899,6 @@ fn lower_function(
         None
     };
 
-    // Reserve generic site/witness table slot (`x17`) if the function has generic parameters.
     let table_ptr_off = if f.generics.parameter_count > 0 {
         let off = frame_cursor;
         frame_cursor += 16;
@@ -5515,6 +5906,68 @@ fn lower_function(
     } else {
         None
     };
+
+    // Compact `vars` via unused-local elision and conservative AST live-interval slot coalescing
+    // (keeping parameters and address-taken locals strictly disjoint).
+    let mut scan_pos = 0u32;
+    let mut local_intervals: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut pinned_locals: HashSet<u32> = HashSet::new();
+    let mut loop_touched: Vec<HashSet<u32>> = Vec::new();
+    scan_local_intervals(
+        f.body.clone(),
+        &mut scan_pos,
+        &mut local_intervals,
+        &mut pinned_locals,
+        &mut loop_touched,
+    );
+
+    let mut var_items: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut v_idx = 0usize;
+    while v_idx < vars.len() {
+        let local = (param_count + v_idx) as u32;
+        let ty = vars[v_idx];
+        let sz = if ty_is_open_param(ty, f.generics.parameter_count, &terms, registry) {
+            OPEN_TERM_SLOT_SIZE
+        } else {
+            layout::ty_size(ty, &terms, registry).max(16)
+        };
+        let slot_bytes = layout::align_up_u32(sz, 16);
+        local_tys.insert(local, ty);
+        local_sizes.insert(local, slot_bytes);
+        if let Some((first_p, last_p)) = local_intervals.get(&local).copied() {
+            // Coalesce large (>= 16 KiB) open-generic/aggregate locals with disjoint AST lifetimes;
+            // keep small locals strictly disjoint in ascending MIR order.
+            let (eff_first, eff_last) =
+                if slot_bytes < OPEN_TERM_SLOT_SIZE || pinned_locals.contains(&local) {
+                    (0u32, u32::MAX)
+                } else {
+                    (first_p, last_p)
+                };
+            var_items.push((local, slot_bytes, eff_first, eff_last));
+        } else {
+            // Keep unreferenced locals disjointly allocated if no interval was recorded.
+            var_items.push((local, slot_bytes, 0u32, u32::MAX));
+        }
+        v_idx += 1;
+    }
+
+    // Place `vars` in ascending local order (preserving MIR neighbor ordering for small dynamic
+    // locals) and coalesce any local whose conservative AST interval is strictly disjoint.
+    // (16 KiB open-generic buffers still reuse the exact same slot whenever disjoint.)
+
+    let var_base = frame_cursor;
+    let mut placed_vars: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut max_var_end = 0u32;
+    for (local, slot_bytes, first_p, last_p) in var_items {
+        let rel_off = find_free_slot_offset(&placed_vars, slot_bytes, first_p, last_p);
+        let rel_end = rel_off + slot_bytes;
+        if rel_end > max_var_end {
+            max_var_end = rel_end;
+        }
+        insert_placed_sorted(&mut placed_vars, (rel_off, rel_end, first_p, last_p));
+        local_offsets.insert(local, var_base + rel_off);
+    }
+    frame_cursor = var_base + max_var_end;
 
     // Reserve reusable buffer for forwarding dynamic site tables at generic call sites.
     let max_fwd_args = scan_max_generic_args(f.body.clone());
@@ -5554,14 +6007,17 @@ fn lower_function(
     frame_cursor += 64;
 
     let mut storage_offsets = HashMap::new();
+    let mut storage_max = frame_cursor;
     scan_with_storage(
         f.body.clone(),
         &terms,
         registry,
         f.generics.parameter_count,
         &mut frame_cursor,
+        &mut storage_max,
         &mut storage_offsets,
     )?;
+    frame_cursor = storage_max;
     let frame_size = layout::align_up_u32(frame_cursor, 16);
 
     let (promoted, saved_pairs) = select_promoted_locals(f.body.clone(), &local_sizes);
