@@ -667,12 +667,43 @@ pub fn field_named_id(
     None
 }
 
+/// Extracts concrete layout and const arguments for a `Term::Named` from `terms`.
+pub fn term_named_args_info(
+    ty: Ty,
+    terms: &[Term<'_>],
+    registry: &TypeRegistry,
+) -> (Vec<Layout>, Vec<Option<u64>>) {
+    let Ty::Term(term_idx) = ty else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(Term::Named(_, args)) = terms.get(term_idx as usize) else {
+        return (Vec::new(), Vec::new());
+    };
+    let arg_layouts: Vec<Layout> = args
+        .clone()
+        .map(|ai| match terms.get(ai as usize) {
+            Some(t) => term_layout_depth(t, terms, registry, 1),
+            None => Layout::new(8, 8),
+        })
+        .collect();
+    let arg_consts: Vec<Option<u64>> = args
+        .clone()
+        .map(|ai| match terms.get(ai as usize) {
+            Some(Term::Const(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    (arg_layouts, arg_consts)
+}
+
 /// Returns the byte offset of `(variant, field_idx)` within a named type looked up directly
-/// by `ItemId` in `registry`.
-pub fn field_offset_by_id(
+/// by `ItemId` in `registry`, substituting the caller's resolved `arg_layouts`/`arg_consts`.
+pub fn field_offset_by_id_with_args(
     id: &ItemId,
     variant: u32,
     field_idx: u32,
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
     registry: &TypeRegistry,
 ) -> u32 {
     let Some(def) = registry.get(id) else {
@@ -694,17 +725,103 @@ pub fn field_offset_by_id(
     let mut i = 0u32;
     while i < field_idx {
         if let Some(fty) = fields.get(i as usize) {
-            let fl = owned_ty_layout_depth(*fty, &def.terms, registry, 0);
+            let fl = owned_ty_layout_depth_with_args(
+                *fty,
+                &def.terms,
+                arg_layouts,
+                arg_consts,
+                registry,
+                0,
+            );
             cursor = align_up_u32(cursor, fl.align);
             cursor = cursor.wrapping_add(fl.size);
         }
         i += 1;
     }
     if let Some(fty) = fields.get(field_idx as usize) {
-        let fl = owned_ty_layout_depth(*fty, &def.terms, registry, 0);
+        let fl = owned_ty_layout_depth_with_args(
+            *fty,
+            &def.terms,
+            arg_layouts,
+            arg_consts,
+            registry,
+            0,
+        );
         cursor = align_up_u32(cursor, fl.align);
     }
     cursor
+}
+
+/// Returns the byte offset of `(variant, field_idx)` within a named type looked up directly
+/// by `ItemId` in `registry`.
+pub fn field_offset_by_id(
+    id: &ItemId,
+    variant: u32,
+    field_idx: u32,
+    registry: &TypeRegistry,
+) -> u32 {
+    field_offset_by_id_with_args(id, variant, field_idx, &[], &[], registry)
+}
+
+/// Steps from a named type `(id, arg_layouts, arg_consts)` to the named type and resolved
+/// layout/const arguments of field `(variant, field_idx)`.
+pub fn field_step_named_with_args(
+    id: &ItemId,
+    variant: u32,
+    field_idx: u32,
+    arg_layouts: &[Layout],
+    arg_consts: &[Option<u64>],
+    registry: &TypeRegistry,
+) -> (Option<ItemId>, Vec<Layout>, Vec<Option<u64>>) {
+    let Some(def) = registry.get(id) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let Some(fields) = def.variants.get(variant as usize) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let Some(&fty) = fields.get(field_idx as usize) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let Ty::Term(fi) = fty else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let Some(OwnedTerm::Named(child_id, child_args)) = def.terms.get(fi as usize) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let sub_layouts: Vec<Layout> = child_args
+        .iter()
+        .map(|&ai| {
+            if (ai as usize) < arg_layouts.len() {
+                arg_layouts[ai as usize]
+            } else {
+                match def.terms.get(ai as usize) {
+                    Some(t) => owned_term_layout_depth_with_args(
+                        t,
+                        &def.terms,
+                        arg_layouts,
+                        arg_consts,
+                        registry,
+                        1,
+                    ),
+                    None => Layout::new(8, 8),
+                }
+            }
+        })
+        .collect();
+    let sub_consts: Vec<Option<u64>> = child_args
+        .iter()
+        .map(|&ai| {
+            if let Some(c) = arg_consts.get(ai as usize) {
+                *c
+            } else {
+                match def.terms.get(ai as usize) {
+                    Some(OwnedTerm::Const(n)) => Some(*n),
+                    _ => None,
+                }
+            }
+        })
+        .collect();
+    (Some(*child_id), sub_layouts, sub_consts)
 }
 
 /// Steps from a named type `id` to the `ItemId` of field `(variant, field_idx)` if named.

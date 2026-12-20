@@ -10582,6 +10582,8 @@ fn emit_place_addr(
         },
         _ => None,
     };
+    let (mut cur_arg_layouts, mut cur_arg_consts) =
+        layout::term_named_args_info(place.ty, terms, registry);
     let mut cur_owned_args: Option<Vec<mir::TermIndex>> = None;
     let mut cur_elem_stride: Option<u32> = None;
     let mut cur_elem_dyn: Option<mir::TermIndex> = None;
@@ -10623,10 +10625,15 @@ fn emit_place_addr(
                     let off = if let Some(ty) = cur_ty {
                         layout::field_offset(ty, variant, field_idx, terms, registry)
                     } else {
-                        match cur_id {
-                            Some(ref id) => {
-                                layout::field_offset_by_id(id, variant, field_idx, registry)
-                            }
+                        match &cur_id {
+                            Some(id) => layout::field_offset_by_id_with_args(
+                                id,
+                                variant,
+                                field_idx,
+                                &cur_arg_layouts,
+                                &cur_arg_consts,
+                                registry,
+                            ),
                             None => field_idx.wrapping_mul(8),
                         }
                     };
@@ -10723,19 +10730,36 @@ fn emit_place_addr(
                     _ => None,
                 };
                 let next_owned_id = next_owned_named.as_ref().map(|(nid, _)| *nid);
-                cur_id = match next_ty {
-                    Some(Ty::Term(nti)) => match terms.get(nti as usize) {
-                        Some(Term::Named(nid, _)) => Some(*nid),
-                        _ => None,
-                    },
-                    Some(_) => None,
-                    None => next_owned_id.or_else(|| match cur_id {
-                        Some(ref id) => {
-                            layout::field_named_id_by_id(id, variant, field_idx, registry)
-                        }
-                        None => None,
-                    }),
-                };
+                match next_ty {
+                    Some(nty) => {
+                        cur_id = match nty {
+                            Ty::Term(nti) => match terms.get(nti as usize) {
+                                Some(Term::Named(nid, _)) => Some(*nid),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let (al, ac) = layout::term_named_args_info(nty, terms, registry);
+                        cur_arg_layouts = al;
+                        cur_arg_consts = ac;
+                    }
+                    None => {
+                        let (step_id, step_layouts, step_consts) = match &cur_id {
+                            Some(id) => layout::field_step_named_with_args(
+                                id,
+                                variant,
+                                field_idx,
+                                &cur_arg_layouts,
+                                &cur_arg_consts,
+                                registry,
+                            ),
+                            None => (None, Vec::new(), Vec::new()),
+                        };
+                        cur_id = step_id.or(next_owned_id);
+                        cur_arg_layouts = step_layouts;
+                        cur_arg_consts = step_consts;
+                    }
+                }
                 cur_owned_args = next_owned_named.map(|(_, sub_args)| sub_args);
                 cur_ty = next_ty;
             }
