@@ -255,6 +255,9 @@ int64_t rattle_darwin_sys_select(int32_t nfds, void *readfds, void *writefds, vo
                                  void *timeout);
 int64_t rattle_darwin_sys_pselect6(int32_t nfds, void *readfds, void *writefds, void *exceptfds,
                                    const void *timeout, const void *sigmask);
+int64_t rattle_darwin_sys_kqueue(void);
+int64_t rattle_darwin_sys_kevent(int32_t kq, const void *changelist, int32_t nchanges,
+                                 void *eventlist, int32_t nevents, const void *timeout);
 
 int64_t rattle_darwin_sys_getsockopt_broadcast(int32_t fd, int32_t level, int32_t opt, void *val,
                                                uint32_t *len);

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -55,6 +56,7 @@ _Static_assert(offsetof(struct rattle_linux_stat, st_blocks) == 64, "st_blocks o
 _Static_assert(offsetof(struct rattle_linux_stat, st_atime_sec) == 72, "st_atime offset");
 _Static_assert(offsetof(struct rattle_linux_stat, st_mtime_sec) == 88, "st_mtime offset");
 _Static_assert(offsetof(struct rattle_linux_stat, st_ctime_sec) == 104, "st_ctime offset");
+_Static_assert(sizeof(struct kevent) == 32, "Darwin struct kevent must be 32 bytes");
 
 /* --- Internal helpers: errno, flags, dirfd, stat, sockaddr, signals --- */
 
@@ -2072,6 +2074,29 @@ int64_t rattle_darwin_sys_pselect6(int32_t nfds, void *readfds, void *writefds, 
     }
     int r =
         pselect((int)nfds, (fd_set *)readfds, (fd_set *)writefds, (fd_set *)exceptfds, tsp, NULL);
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_kqueue(void) {
+    int r = kqueue();
+    return (r < 0) ? ret_errno() : (int64_t)r;
+}
+
+int64_t rattle_darwin_sys_kevent(int32_t kq, const void *changelist, int32_t nchanges,
+                                 void *eventlist, int32_t nevents, const void *timeout) {
+    struct timespec ts;
+    const struct timespec *tsp = NULL;
+    if (timeout != NULL) {
+        int64_t sec = 0;
+        int64_t nsec = 0;
+        memcpy(&sec, (const uint8_t *)timeout, 8);
+        memcpy(&nsec, (const uint8_t *)timeout + 8, 8);
+        ts.tv_sec = (time_t)sec;
+        ts.tv_nsec = (long)nsec;
+        tsp = &ts;
+    }
+    int r = kevent((int)kq, (const struct kevent *)changelist, (int)nchanges,
+                   (struct kevent *)eventlist, (int)nevents, tsp);
     return (r < 0) ? ret_errno() : (int64_t)r;
 }
 
