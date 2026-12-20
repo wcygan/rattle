@@ -167,13 +167,13 @@ main() {
   else
     echo "  interfaces (--interface):     <none>"
   fi
-  if [[ ${#installed_rtg[@]} -gt 0 ]]; then
-    echo "  codegen (--codegen-interface): ${installed_rtg[*]}"
+  if [[ ${#installed_rtc[@]} -gt 0 ]]; then
+    echo "  codegen (--codegen-interface): ${installed_rtc[*]}"
   else
     echo "  codegen (--codegen-interface): <none>"
   fi
-  if [[ ${#installed_rtc[@]} -gt 0 ]]; then
-    echo "  copied only (not auto-passed): ${installed_rtc[*]}"
+  if [[ ${#installed_rtg[@]} -gt 0 ]]; then
+    echo "  copied only (bodies, not auto-passed): ${installed_rtg[*]}"
   fi
   if [[ ${#installed_obj[@]} -gt 0 ]]; then
     echo "  extra objects (link):         ${installed_obj[*]}"
