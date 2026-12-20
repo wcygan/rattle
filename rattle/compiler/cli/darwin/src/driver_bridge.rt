@@ -186,11 +186,13 @@ pub fn compile_macho_object(bodies: &Bodies, with_runtime: bool) -> Result<Vec<u
 }
 
 /// Compiles `bodies` into an ARM64 Mach-O relocatable object file, seeding
-/// `TypeRegistry` from dependency `--codegen-interface` (`.rtc`) layouts so
-/// cross-crate aggregates (e.g. `String`, `Vec`) get exact AAPCS64 sret/layout sizing.
-pub fn compile_macho_object_with_layouts(
+/// `TypeRegistry` from dependency `--codegen-interface` (`.rtc`) layouts and
+/// cross-crate function ABI from dependency `--abi-bodies` (`.rtg`) bundles so
+/// cross-crate aggregates and generic functions get exact AAPCS64 witness/sret ABI.
+pub fn compile_macho_object_with_layouts_and_abi(
     bodies: &Bodies,
     layouts: &[Layouts],
+    abi_bodies: &[Bodies],
     with_runtime: bool,
 ) -> Result<Vec<u8>, String> {
     let mut units: Vec<&StoredUnit> = Vec::new();
@@ -199,7 +201,23 @@ pub fn compile_macho_object_with_layouts(
             units.push(&**unit);
         }
     }
-    arm64_baseline::compile_to_macho_with_layouts(bodies, &units, with_runtime)
+    let mut abi_refs: Vec<&Bodies> = Vec::with_capacity(abi_bodies.len());
+    for b in abi_bodies {
+        abi_refs.push(b);
+    }
+    arm64_baseline::compile_to_macho_with_layouts_and_abi(bodies, &units, &abi_refs, with_runtime)
+}
+
+/// Loads dependency `.rtg` (`Kind::Bodies`) files for cross-crate function ABI seeding.
+#[unconfined]
+pub fn load_abi_bodies(paths: &[String]) -> Result<Vec<Bodies>, String> {
+    let mut out: Vec<Bodies> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = fs::read(path)
+            .map_err(|err| format!("can't read ABI bodies `{path}`: {err}"))?;
+        out.push(decode_bodies(path, raw)?);
+    }
+    Ok(out)
 }
 
 /// Emits the Darwin ARM64 runtime Mach-O object (`_rattle_main` entry).
@@ -354,4 +372,27 @@ fn decode_layouts(path: &str, raw: Vec<u8>) -> Result<Layouts, String> {
     let unit = StoredUnit::from_vec(raw, start, &checksums)
         .ok_or_else(|| format!("{path}: damaged `.rtc` payload"))?;
     Ok(Layouts::Stored(Arc::new(unit)))
+}
+
+fn split_limits_prefix(file: &[u8]) -> Option<(CompilationConfig, &[u8])> {
+    let size = encoding::to_bytes(&CompilationConfig::default()).len();
+    let (first, rest) = file.split_at_checked(size)?;
+    Some((encoding::from_bytes(first).ok()?, rest))
+}
+
+fn decode_bodies(path: &str, raw: Vec<u8>) -> Result<Bodies, String> {
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| format!("{path}: damaged `.rtg` directory"))?,
+        None => raw.as_slice(),
+    };
+    let (header, rest) =
+        Header::split(bytes).ok_or_else(|| format!("{path}: invalid `.rtg` header"))?;
+    if header.kind != b"bodies" {
+        return Err(wrong_kind(path, header.kind, "bodies"));
+    }
+    let (_, rest) = file_header::split_versions(rest)
+        .ok_or_else(|| format!("{path}: damaged `.rtg` versions"))?;
+    let (_, rest) =
+        split_limits_prefix(rest).ok_or_else(|| format!("{path}: damaged `.rtg` limits"))?;
+    encoding::from_bytes(rest).map_err(|_| format!("{path}: damaged `.rtg` payload"))
 }

@@ -32,6 +32,7 @@ options:
   --crate-name <name>             crate name (defaults to file stem)
   --interface <file.rti>          dependency interface (repeatable)
   --codegen-interface <file.rtc>  dependency codegen interface (repeatable)
+  --abi-bodies <file.rtg>         dependency exported bodies for cross-crate ABI (repeatable)
   --sdk <path>                    macOS SDK path for /usr/bin/ld
   --syscalls <darwin_syscalls.o>  optional Darwin syscall shim object to link
   --emit-runtime <runtime.o>      also emit Darwin runtime Mach-O object
@@ -57,6 +58,7 @@ struct Options {
     crate_name: Option<String>,
     interfaces: Vec<String>,
     codegen_interfaces: Vec<String>,
+    abi_bodies: Vec<String>,
     sdk: Option<String>,
     syscalls_obj: Option<String>,
     emit_runtime: Option<String>,
@@ -116,6 +118,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut crate_name: Option<String> = None;
     let mut interfaces: Vec<String> = Vec::new();
     let mut codegen_interfaces: Vec<String> = Vec::new();
+    let mut abi_bodies: Vec<String> = Vec::new();
     let mut sdk: Option<String> = None;
     let mut syscalls_obj: Option<String> = None;
     let mut emit_runtime: Option<String> = None;
@@ -154,6 +157,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             i += 1;
         } else if let Some(val) = arg.strip_prefix("--codegen-interface=") {
             codegen_interfaces.push(String::from(val));
+            i += 1;
+        } else if arg == "--abi-bodies" {
+            i += 1;
+            abi_bodies.push(next_value(args, i, arg)?);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--abi-bodies=") {
+            abi_bodies.push(String::from(val));
             i += 1;
         } else if arg == "--sdk" {
             i += 1;
@@ -219,6 +229,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         crate_name,
         interfaces,
         codegen_interfaces,
+        abi_bodies,
         sdk,
         syscalls_obj,
         emit_runtime,
@@ -314,7 +325,13 @@ fn build_cmd(
         .unwrap_or_else(|| format!("{out_path}.runtime.o"));
 
     let (bodies, layouts) = driver_bridge::lower_to_bodies_with_layouts(cfg, pool)?;
-    let obj_bytes = driver_bridge::compile_macho_object_with_layouts(&bodies, &layouts, true)?;
+    let abi_bodies = driver_bridge::load_abi_bodies(&opts.abi_bodies)?;
+    let obj_bytes = driver_bridge::compile_macho_object_with_layouts_and_abi(
+        &bodies,
+        &layouts,
+        &abi_bodies,
+        true,
+    )?;
     fs::write(&obj_path, &obj_bytes)
         .map_err(|err| format!("can't write object `{obj_path}`: {err}"))?;
 

@@ -13,7 +13,7 @@ use mir_library::{Declared, StoredUnit};
 use std::collections::HashMap;
 
 /// Maximum recursion depth guarding against malformed cyclic MIR type graphs.
-const MAX_LAYOUT_DEPTH: u32 = 128;
+const MAX_LAYOUT_DEPTH: u32 = 16;
 
 /// Maximum recursion depth for resolved generic argument trees.
 const MAX_ARG_TREE_DEPTH: u32 = 12;

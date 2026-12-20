@@ -28,5 +28,5 @@ pub mod wide;
 pub use lower::{
     compile_demo_hello, compile_lib_to_macho, compile_multi_lib_to_macho, compile_multi_to_macho,
     compile_multi_to_macho_with_runtime, compile_to_macho, compile_to_macho_with_layouts,
-    compile_to_macho_with_runtime,
+    compile_to_macho_with_layouts_and_abi, compile_to_macho_with_runtime,
 };

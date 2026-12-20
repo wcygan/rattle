@@ -20,6 +20,7 @@
 #   RATTLE_REMOTE_CG_IFACES     Space-separated remote `.rtc` codegen interface paths (optional)
 #   RATTLE_DARWIN_IFACES        Space-separated local `.rti` interface paths (overrides darwin-lib/)
 #   RATTLE_DARWIN_CG_IFACES     Space-separated local `.rtc` codegen interface paths (overrides darwin-lib/)
+#   RATTLE_DARWIN_ABI_BODIES    Space-separated local `.rtg` exported body paths for ABI seeding (overrides darwin-lib/)
 #   DARWIN_SYSCALLS_O           Optional local `darwin_syscalls_all.o` to link (overrides darwin-lib/)
 #   (Auto-discovery: if `rattle/build/darwin-lib/` exists relative to this script,
 #    `*.rti`, `*.rtc`, extra `*.o` (excluding `darwin_syscalls_all.o` and
@@ -213,6 +214,26 @@ resolve_native_iface_args() {
   fi
 }
 
+resolve_native_abi_args() {
+  local -a args=()
+  local p lib_dir
+  lib_dir="$(darwin_lib_dir)"
+
+  if [[ -n "${RATTLE_DARWIN_ABI_BODIES:-}" ]]; then
+    for p in ${RATTLE_DARWIN_ABI_BODIES}; do
+      [[ -f "$p" ]] && args+=(--abi-bodies "$p")
+    done
+  elif [[ -d "$lib_dir" ]]; then
+    for p in "$lib_dir"/*.rtg; do
+      [[ -f "$p" ]] && args+=(--abi-bodies "$p")
+    done
+  fi
+
+  if [[ ${#args[@]} -gt 0 ]]; then
+    printf '%s\n' "${args[@]}"
+  fi
+}
+
 resolve_darwin_lib_objects() {
   local lib_dir p base
   lib_dir="$(darwin_lib_dir)"
@@ -318,6 +339,10 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && extra_build_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local abi_arg=""
+        while IFS= read -r abi_arg; do
+          [[ -n "$abi_arg" ]] && extra_build_args+=("$abi_arg")
+        done < <(resolve_native_abi_args)
         local lib_objs=()
         local lib_obj=""
         while IFS= read -r lib_obj; do
@@ -360,6 +385,10 @@ main() {
         while IFS= read -r iface_arg; do
           [[ -n "$iface_arg" ]] && cli_args+=("$iface_arg")
         done < <(resolve_native_iface_args)
+        local abi_arg=""
+        while IFS= read -r abi_arg; do
+          [[ -n "$abi_arg" ]] && cli_args+=("$abi_arg")
+        done < <(resolve_native_abi_args)
         local lib_objs=()
         local lib_obj=""
         while IFS= read -r lib_obj; do
