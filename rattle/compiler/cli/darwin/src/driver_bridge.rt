@@ -33,6 +33,184 @@ pub struct SessionConfig {
     pub max_type_depth: u32,
 }
 
+/// Prebuilt Darwin library artifacts discovered in a `darwin-lib/` directory.
+#[derive(Drop)]
+pub struct DiscoveredLib {
+    pub dir: String,
+    pub interfaces: Vec<String>,
+    pub codegen_interfaces: Vec<String>,
+    pub abi_bodies: Vec<String>,
+    pub syscalls_obj: Option<String>,
+    pub extra_objects: Vec<String>,
+}
+
+/// Returns the parent directory of `path`, or `None` if it has no `/`.
+pub fn parent_dir(path: &str) -> Option<&str> {
+    let (dir, _) = path.rsplit_once('/')?;
+    if dir.is_empty() {
+        Some("/")
+    } else {
+        Some(dir)
+    }
+}
+
+#[unconfined]
+fn path_exists(path: &str) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+#[unconfined]
+fn is_darwin_lib_dir(dir: &str) -> bool {
+    path_exists(&format!("{dir}/std.rti"))
+        || path_exists(&format!("{dir}/core.rti"))
+        || path_exists(&format!("{dir}/darwin_syscalls_all.o"))
+}
+
+/// Discovers prebuilt `darwin-lib/` artifacts (`core..std` `.rti`/`.rtc`/`.rtg`,
+/// `darwin_syscalls_all.o`, and `darwin_stdlib.o`).
+///
+/// Search order:
+///   1. `explicit_dir` (`--darwin-lib <dir>`)
+///   2. `RATTLE_DARWIN_LIB_DIR` environment variable
+///   3. `<exe_dir>/darwin-lib` (derived from `argv[0]`)
+///   4. `./rattle/build/darwin-lib`
+///   5. `./build/darwin-lib`
+#[unconfined]
+pub fn discover_darwin_lib(explicit_dir: Option<&str>, exe_path: &str) -> Option<DiscoveredLib> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(dir) = explicit_dir {
+        if !dir.is_empty() {
+            candidates.push(String::from(dir));
+        }
+    }
+    if let Ok(env_dir) = std::env::var("RATTLE_DARWIN_LIB_DIR") {
+        if !env_dir.is_empty() {
+            candidates.push(env_dir);
+        }
+    }
+    if let Some(exe_dir) = parent_dir(exe_path) {
+        candidates.push(format!("{exe_dir}/darwin-lib"));
+    }
+    candidates.push(String::from("./rattle/build/darwin-lib"));
+    candidates.push(String::from("./build/darwin-lib"));
+
+    let mut chosen: Option<String> = None;
+    for candidate in &candidates {
+        if is_darwin_lib_dir(candidate.as_str()) {
+            chosen = Some(candidate.clone());
+            break;
+        }
+    }
+    let dir = chosen?;
+
+    let crates = ["core", "global", "heap", "access", "alloc", "os", "std"];
+    let mut interfaces: Vec<String> = Vec::new();
+    let mut codegen_interfaces: Vec<String> = Vec::new();
+    let mut abi_bodies: Vec<String> = Vec::new();
+    for name in crates {
+        let rti = format!("{dir}/{name}.rti");
+        if path_exists(rti.as_str()) {
+            interfaces.push(rti);
+        }
+        let rtc = format!("{dir}/{name}.rtc");
+        if path_exists(rtc.as_str()) {
+            codegen_interfaces.push(rtc);
+        }
+        let rtg = format!("{dir}/{name}.rtg");
+        if path_exists(rtg.as_str()) {
+            abi_bodies.push(rtg);
+        }
+    }
+
+    let syscalls_candidate = format!("{dir}/darwin_syscalls_all.o");
+    let syscalls_obj = if path_exists(syscalls_candidate.as_str()) {
+        Some(syscalls_candidate)
+    } else {
+        None
+    };
+
+    let mut extra_objects: Vec<String> = Vec::new();
+    let stdlib_candidate = format!("{dir}/darwin_stdlib.o");
+    if path_exists(stdlib_candidate.as_str()) {
+        extra_objects.push(stdlib_candidate);
+    }
+
+    Some(DiscoveredLib {
+        dir,
+        interfaces,
+        codegen_interfaces,
+        abi_bodies,
+        syscalls_obj,
+        extra_objects,
+    })
+}
+
+/// Discovers the `antt` proof-checker executable path.
+///
+/// Search order: `ANTT_BIN`, `<exe_dir>/antt`, `./antt/target/release/antt`,
+/// `../antt/target/release/antt`, falling back to `"antt"` on `PATH`.
+#[unconfined]
+pub fn discover_antt_bin(exe_path: &str) -> String {
+    if let Ok(env_bin) = std::env::var("ANTT_BIN") {
+        if !env_bin.is_empty() {
+            return env_bin;
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(exe_dir) = parent_dir(exe_path) {
+        candidates.push(format!("{exe_dir}/antt"));
+        if let Some(build_parent) = parent_dir(exe_dir) {
+            if let Some(repo_root) = parent_dir(build_parent) {
+                candidates.push(format!("{repo_root}/antt/target/release/antt"));
+            }
+        }
+    }
+    candidates.push(String::from("./antt/target/release/antt"));
+    candidates.push(String::from("../antt/target/release/antt"));
+    for candidate in &candidates {
+        if path_exists(candidate.as_str()) {
+            return candidate.clone();
+        }
+    }
+    String::from("antt")
+}
+
+/// Discovers `.antt` proof files associated with `input_path`.
+///
+/// For an `.antt` input, returns `[input_path]`. For a `.rt` input, checks the
+/// crate root (the file's parent, or its grandparent when the file sits in `src/`)
+/// for `specs/Lib.antt`, `proofs/Invariants.antt`, and `proofs/Lib.antt`.
+#[unconfined]
+pub fn discover_proof_files(input_path: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    if input_path.ends_with(".antt") {
+        found.push(String::from(input_path));
+        return found;
+    }
+    let Some(dir) = parent_dir(input_path) else {
+        return found;
+    };
+    let crate_root = if dir == "src" {
+        "."
+    } else if let Some(parent) = dir.strip_suffix("/src") {
+        if parent.is_empty() { "/" } else { parent }
+    } else {
+        dir
+    };
+    let rels = ["specs/Lib.antt", "proofs/Invariants.antt", "proofs/Lib.antt"];
+    for rel in rels {
+        let candidate = if crate_root == "." {
+            String::from(rel)
+        } else {
+            format!("{crate_root}/{rel}")
+        };
+        if path_exists(candidate.as_str()) {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
 /// Opens a `driver::Session` for `cfg.root_file`, loading any prebuilt `.rti`/`.rtc`
 /// dependency interfaces.
 #[unconfined]
